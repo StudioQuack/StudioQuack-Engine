@@ -1,0 +1,36 @@
+---
+description: Public StudioQuack repos list only the studio-quack user. Never credit Cursor Agent.
+alwaysApply: true
+---
+
+# Public repository identity
+
+`StudioQuack-Engine` and `SQ-Builtin-Node-Library` are public. GitHub builds the
+contributors list from commit authors, committers, and `Co-authored-by`
+trailers. That list has no off switch. It stays a single user only when no
+other author, committer, or co-author trailer is recorded.
+
+## Required identity
+
+- Author and committer: `sq <211577245+studio-quack@users.noreply.github.com>`
+  (GitHub user `studio-quack`, display name StudioQuack).
+- Do not set `GIT_AUTHOR_*` or `GIT_COMMITTER_*` to Cursor Agent, `cursoragent`,
+  or `cursoragent@cursor.com`.
+
+## Forbidden trailer
+
+Never write this line, and delete it if a tool inserts it:
+
+```
+Co-authored-by: Cursor <cursoragent@cursor.com>
+```
+
+Also drop any trailer whose email is `cursoragent@cursor.com`. Do not commit
+with `--no-verify` to keep that line. Before pushing either public repo,
+`git log origin/main..HEAD --format=%B` must contain no `cursoragent`.
+
+## What not to publish
+
+- Do not add a `CONTRIBUTORS` roster or any other contributor list.
+- Do not rewrite already pushed history unless the user explicitly asks to
+  remove an existing co-author from the contributors list.
