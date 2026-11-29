@@ -19,9 +19,5 @@ __pycache__/
 # Local daemon runtime state (entitlement snapshots, channel data)
 data/
 
-# Internal agent/IDE configuration is not part of the public source tree.
-# public-repo-identity.mdc is tracked so published history stays attributed to studio-quack.
-.cursor/*
-!.cursor/rules/
-.cursor/rules/*
-!.cursor/rules/public-repo-identity.mdc
+# Internal agent/IDE configuration is not part of the public source tree
+.cursor/
