@@ -49,7 +49,7 @@
         <maven.compiler.release>25</maven.compiler.release>
         <maven-compiler-plugin.version>3.16.0</maven-compiler-plugin.version>
         <activiti.version>9.0.0</activiti.version>
-        <bouncycastle.version>1.83</bouncycastle.version>
+        <bouncycastle.version>1.84</bouncycastle.version>
         <lombok.version>1.18.48</lombok.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     </properties>
