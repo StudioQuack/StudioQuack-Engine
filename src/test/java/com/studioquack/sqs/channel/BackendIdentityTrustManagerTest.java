@@ -77,6 +77,34 @@ class BackendIdentityTrustManagerTest {
     }
 
     @Test
+    void rsa2048LeafIsRefusedWhileEcAndRsa4096AreAccepted() throws Exception {
+        X509TrustManager chainOk = mock(X509TrustManager.class);
+        BackendIdentityTrustManager tm = new BackendIdentityTrustManager(
+                chainOk, Set.of("api.studioquack.com"));
+
+        X509Certificate rsa2048 = edgeLeaf();
+        java.security.interfaces.RSAPublicKey weakKey = mock(java.security.interfaces.RSAPublicKey.class);
+        when(weakKey.getModulus()).thenReturn(java.math.BigInteger.ONE.shiftLeft(2047));
+        when(rsa2048.getPublicKey()).thenReturn(weakKey);
+        CertificateException refused = assertThrows(CertificateException.class,
+                () -> tm.checkServerTrusted(new X509Certificate[]{rsa2048}, "RSA",
+                        engineDialing("api.studioquack.com")));
+        assertTrue(refused.getMessage().contains("< 3072"), refused.getMessage());
+
+        X509Certificate rsa4096 = edgeLeaf();
+        java.security.interfaces.RSAPublicKey strongRsa = mock(java.security.interfaces.RSAPublicKey.class);
+        when(strongRsa.getModulus()).thenReturn(java.math.BigInteger.ONE.shiftLeft(4095));
+        when(rsa4096.getPublicKey()).thenReturn(strongRsa);
+        assertDoesNotThrow(() -> tm.checkServerTrusted(new X509Certificate[]{rsa4096}, "RSA",
+                engineDialing("api.studioquack.com")));
+
+        X509Certificate ecP256 = edgeLeaf();
+        when(ecP256.getPublicKey()).thenReturn(mock(java.security.interfaces.ECPublicKey.class));
+        assertDoesNotThrow(() -> tm.checkServerTrusted(new X509Certificate[]{ecP256}, "ECDHE_ECDSA",
+                engineDialing("api.studioquack.com")));
+    }
+
+    @Test
     void dnsMatchingRules() throws Exception {
         assertTrue(BackendIdentityTrustManager.dnsMatches("*.studioquack.com", "app.studioquack.com"));
         assertFalse(BackendIdentityTrustManager.dnsMatches("*.studioquack.com", "a.b.studioquack.com"));

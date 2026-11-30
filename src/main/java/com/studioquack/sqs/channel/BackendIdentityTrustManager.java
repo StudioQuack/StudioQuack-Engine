@@ -26,6 +26,8 @@ public final class BackendIdentityTrustManager extends X509ExtendedTrustManager 
 
     private static final int SAN_DNS = 2;
     private static final int SAN_IP = 7;
+    /** Minimum RSA modulus bit-length accepted on a control-plane leaf certificate. */
+    private static final int MIN_RSA_KEY_BITS = 3072;
 
     private final X509TrustManager delegate;
     private final Set<String> aliasHosts;
@@ -110,6 +112,13 @@ public final class BackendIdentityTrustManager extends X509ExtendedTrustManager 
             throw new CertificateException("empty certificate chain");
         }
         X509Certificate leaf = chain[0];
+        if (leaf.getPublicKey() instanceof java.security.interfaces.RSAPublicKey rsa
+                && rsa.getModulus().bitLength() < MIN_RSA_KEY_BITS) {
+            throw new CertificateException("backend certificate RSA key size "
+                    + rsa.getModulus().bitLength() + " < " + MIN_RSA_KEY_BITS
+                    + " is refused (subject="
+                    + leaf.getSubjectX500Principal().getName(X500Principal.RFC2253) + ")");
+        }
         if (dialedHost != null && !dialedHost.isBlank() && leafNames(leaf, normalise(dialedHost))) {
             return;
         }
