@@ -388,19 +388,11 @@ public final class HardeningArgs {
 
     /**
      * Fail-closed image-ref check at the boundary and before argv emission. Rejects null/blank,
-     * leading {@code -}, whitespace/control characters, {@code ..}, length &gt; 255, a local
-     * transport, or a ref that is not a registry image.
+     * leading {@code -}, whitespace/control characters, {@code ..}, length &gt; 255, or characters
+     * outside standard OCI registry/repository/tag/digest syntax ({@code A-Za-z0-9._/:@-}).
+     * Pulls use {@link #requireValidOciRegistryRef(String)} so local archive transports stay refused.
      */
     public static String requireSafeImageRef(String image) {
-        return requireValidOciRegistryRef(image);
-    }
-
-    /**
-     * Requires {@code docker://} or {@code [registry[:port]/]repo[:tag][@sha256:64hex]}.
-     * Refuses {@code dir:}, {@code oci:}, {@code oci-archive:}, {@code docker-archive:},
-     * {@code containers-storage:}, {@code tarball:}, and {@code docker-daemon:}.
-     */
-    public static String requireValidOciRegistryRef(String image) {
         if (image == null || image.isBlank() || image.startsWith("-")) {
             throw new IllegalArgumentException(
                     "refused sandbox image ref " + (image == null ? "<null>" : "'" + image + "'")
@@ -412,6 +404,16 @@ public final class HardeningArgs {
                     "refused sandbox image ref '" + image
                             + "': contains invalid characters, '..', whitespace, or exceeds 255 characters");
         }
+        return image;
+    }
+
+    /**
+     * Requires {@code docker://} or {@code [registry[:port]/]repo[:tag][@sha256:64hex]}.
+     * Refuses {@code dir:}, {@code oci:}, {@code oci-archive:}, {@code docker-archive:},
+     * {@code containers-storage:}, {@code tarball:}, and {@code docker-daemon:}.
+     */
+    public static String requireValidOciRegistryRef(String image) {
+        requireSafeImageRef(image);
         String body = stripDockerTransport(image);
         if (body.isEmpty() || localTransport(body)) {
             throw new IllegalArgumentException(

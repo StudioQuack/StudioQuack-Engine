@@ -89,7 +89,8 @@ public class UpdateProbation {
 
     /** Package-visible for tests: begin probation for {@code jar} when it was just swapped in. */
     void start(Path jar) {
-        Path pending = sibling(jar, PENDING);
+        Path jarPending = sibling(jar, PENDING);
+        Path dataPending = dataDirPending(jar);
         if (Files.exists(sibling(jar, ROLLBACK))) {
             // This process IS the restored build: report, never probation (no ping-pong).
             String reason = readQuietly(sibling(jar, ROLLBACK),
@@ -97,14 +98,14 @@ public class UpdateProbation {
             DaemonBuild.updateFailed(reason);
             log.warn("update-probation: running the restored build after a failed update: {}", reason);
             deleteQuietly(sibling(jar, ROLLBACK));
-            deleteQuietly(pending);
+            clearPending(jarPending, dataPending);
             return;
         }
-        if (!Files.exists(pending)) {
+        if (!Files.exists(jarPending) && (dataPending == null || !Files.exists(dataPending))) {
             return;
         }
         onConfirm = () -> {
-            deleteQuietly(pending);
+            clearPending(jarPending, dataPending);
             log.info("update-probation: the updated build reached the control plane — update confirmed");
         };
         if (confirmed.get()) {
@@ -117,7 +118,10 @@ public class UpdateProbation {
     }
 
     void expire(Path jar) {
-        if (confirmed.get() || !Files.exists(sibling(jar, PENDING))) {
+        Path jarPending = sibling(jar, PENDING);
+        Path dataPending = dataDirPending(jar);
+        if (confirmed.get()
+                || (!Files.exists(jarPending) && (dataPending == null || !Files.exists(dataPending)))) {
             return;
         }
         String reason = "the updated build could not reach the control plane within " + window()
@@ -148,7 +152,7 @@ public class UpdateProbation {
         } catch (Exception ex) {
             log.debug("update-probation: could not record the failed build's sha: {}", ex.toString());
         }
-        deleteQuietly(sibling(jar, PENDING));
+        clearPending(sibling(jar, PENDING), dataDirPending(jar));
         Path staged = null;
         if (isWindows()) {
             staged = sibling(jar, ".new");
@@ -204,6 +208,23 @@ public class UpdateProbation {
         return jar.resolveSibling(jar.getFileName() + suffix);
     }
 
+    /**
+     * Launcher {@code run.sh} writes {@code <dataDir>/<jarName>.update-pending} when the install
+     * prefix is not writable by the service account; UpdateProbation must clear that marker too or
+     * the third restart restores {@code <jar>.previous} after a successful update.
+     */
+    private static Path dataDirPending(Path jar) {
+        if (jar == null || jar.getFileName() == null) {
+            return null;
+        }
+        return UpdateDiskCheck.dataDir(jar).resolve(jar.getFileName() + PENDING);
+    }
+
+    private static void clearPending(Path jarPending, Path dataPending) {
+        deleteQuietly(jarPending);
+        deleteQuietly(dataPending);
+    }
+
     private static boolean isWindows() {
         return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
     }
@@ -218,6 +239,9 @@ public class UpdateProbation {
     }
 
     private static void deleteQuietly(Path file) {
+        if (file == null) {
+            return;
+        }
         try {
             Files.deleteIfExists(file);
         } catch (IOException ex) {

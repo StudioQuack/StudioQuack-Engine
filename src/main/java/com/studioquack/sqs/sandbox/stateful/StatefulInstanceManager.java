@@ -324,11 +324,11 @@ public class StatefulInstanceManager {
         String safeRef = HardeningArgs.requireValidOciRegistryRef(ref);
         String registry = HardeningArgs.registryHost(safeRef);
         if (!com.studioquack.sqs.config.HostAllowlists.permitsRegistry(registry)) {
-            log.warn("[ITEM5] pull-oci-image refused ref={} registry={}", safeRef, registry);
+            log.warn("pull-oci-image refused ref={} registry={}", safeRef, registry);
             return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
         if (!cli.available()) {
-            log.warn("[ITEM5] pull-oci-image ref={} — no container runtime available; reporting FAILED", safeRef);
+            log.warn("pull-oci-image ref={} — no container runtime available; reporting FAILED", safeRef);
             return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
         try {
@@ -336,7 +336,7 @@ public class StatefulInstanceManager {
             // exceed an authenticated quota and never store a Docker Hub credential.
             OciCli.Result r = cli.run(List.of(cli.cliPath(), "pull", "--", safeRef), timeout);
             if (!r.ok()) {
-                log.warn("[ITEM5] pull-oci-image ref={} exit={} err={}", safeRef, r.exitCode(), r.firstErrLine());
+                log.warn("pull-oci-image ref={} exit={} err={}", safeRef, r.exitCode(), r.firstErrLine());
                 return new LoadResult(safeRef, null, StatefulStatus.FAILED);
             }
             // podman pull prints the resolved digest; fall back to inspecting the ref.
@@ -344,10 +344,10 @@ public class StatefulInstanceManager {
             if (digest == null) {
                 digest = inspectImageDigest(safeRef);
             }
-            log.info("[ITEM5] pull-oci-image ref={} ACTIVE digest={}", safeRef, digest);
+            log.info("pull-oci-image ref={} ACTIVE digest={}", safeRef, digest);
             return new LoadResult(safeRef, digest, StatefulStatus.ACTIVE);
         } catch (Exception e) {
-            log.warn("[ITEM5] pull-oci-image ref={} error: {}", safeRef, e.toString());
+            log.warn("pull-oci-image ref={} error: {}", safeRef, e.toString());
             return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
     }
@@ -448,17 +448,17 @@ public class StatefulInstanceManager {
         try {
             Files.deleteIfExists(blobStore.pathFor(safeRef));
         } catch (Exception e) {
-            log.warn("[ITEM5] delete-oci-image ref={} — legacy blob cleanup failed: {}", safeRef, e.toString());
+            log.warn("delete-oci-image ref={} — legacy blob cleanup failed: {}", safeRef, e.toString());
         }
         if (cli.available()) {
             try {
                 // -f so a dangling/tagged image is removed without a manual untag step.
                 cli.run(List.of(cli.cliPath(), "rmi", "-f", "--", safeRef), lifecycleTimeout());
             } catch (Exception e) {
-                log.warn("[ITEM5] delete-oci-image ref={} rmi error (treating as removed): {}", safeRef, e.toString());
+                log.warn("delete-oci-image ref={} rmi error (treating as removed): {}", safeRef, e.toString());
             }
         }
-        log.info("[ITEM5] delete-oci-image ref={} removed", safeRef);
+        log.info("delete-oci-image ref={} removed", safeRef);
         return new DeleteResult(safeRef, StatefulStatus.STOPPED);
     }
 
