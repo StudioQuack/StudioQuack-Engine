@@ -9,7 +9,10 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Pure, side-effect-free builder of the per-job container-runtime {@code run} argv. It is kept
@@ -366,15 +369,38 @@ public final class HardeningArgs {
         }
     }
 
-    private static final java.util.regex.Pattern SAFE_IMAGE_REF_PATTERN =
-            java.util.regex.Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$");
+    private static final Pattern SAFE_IMAGE_REF_PATTERN =
+            Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$");
+
+    /** {@code [docker://][registry[:port]/]repo[:tag][@sha256:64hex]}. */
+    private static final Pattern OCI_REGISTRY_REF = Pattern.compile(
+            "^(?:(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+                    + "(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])*)*(?::[0-9]{1,5})?)/)?"
+                    + "[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+                    + "(?:/[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)*"
+                    + "(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?"
+                    + "(?:@sha256:[A-Fa-f0-9]{64})?$");
+
+    /** Podman transports that read a local path or the host engine store. */
+    private static final Set<String> LOCAL_TRANSPORTS = Set.of(
+            "dir", "oci", "oci-archive", "docker-archive",
+            "containers-storage", "tarball", "docker-daemon");
 
     /**
      * Fail-closed image-ref check at the boundary and before argv emission. Rejects null/blank,
-     * leading {@code -}, whitespace/control characters, {@code ..}, length &gt; 255, or characters
-     * outside standard OCI registry/repository/tag/digest syntax ({@code A-Za-z0-9._/:@-}).
+     * leading {@code -}, whitespace/control characters, {@code ..}, length &gt; 255, a local
+     * transport, or a ref that is not a registry image.
      */
     public static String requireSafeImageRef(String image) {
+        return requireValidOciRegistryRef(image);
+    }
+
+    /**
+     * Requires {@code docker://} or {@code [registry[:port]/]repo[:tag][@sha256:64hex]}.
+     * Refuses {@code dir:}, {@code oci:}, {@code oci-archive:}, {@code docker-archive:},
+     * {@code containers-storage:}, {@code tarball:}, and {@code docker-daemon:}.
+     */
+    public static String requireValidOciRegistryRef(String image) {
         if (image == null || image.isBlank() || image.startsWith("-")) {
             throw new IllegalArgumentException(
                     "refused sandbox image ref " + (image == null ? "<null>" : "'" + image + "'")
@@ -386,7 +412,47 @@ public final class HardeningArgs {
                     "refused sandbox image ref '" + image
                             + "': contains invalid characters, '..', whitespace, or exceeds 255 characters");
         }
+        String body = stripDockerTransport(image);
+        if (body.isEmpty() || localTransport(body)) {
+            throw new IllegalArgumentException(
+                    "refused sandbox image ref '" + image + "': local image transport");
+        }
+        if (!OCI_REGISTRY_REF.matcher(body).matches()) {
+            throw new IllegalArgumentException(
+                    "refused sandbox image ref '" + image + "': not a registry image reference");
+        }
         return image;
+    }
+
+    /**
+     * Registry authority for {@code image}, or {@code docker.io} when the name has no registry.
+     */
+    public static String registryHost(String image) {
+        String body = stripDockerTransport(image == null ? "" : image);
+        int slash = body.indexOf('/');
+        if (slash <= 0) {
+            return "docker.io";
+        }
+        String first = body.substring(0, slash);
+        if (first.indexOf('.') >= 0 || first.indexOf(':') >= 0 || "localhost".equalsIgnoreCase(first)) {
+            return first.toLowerCase(Locale.ROOT);
+        }
+        return "docker.io";
+    }
+
+    private static String stripDockerTransport(String image) {
+        if (image.regionMatches(true, 0, "docker://", 0, "docker://".length())) {
+            return image.substring("docker://".length());
+        }
+        return image;
+    }
+
+    private static boolean localTransport(String body) {
+        int colon = body.indexOf(':');
+        if (colon <= 0) {
+            return false;
+        }
+        return LOCAL_TRANSPORTS.contains(body.substring(0, colon).toLowerCase(Locale.ROOT));
     }
 
     /** Renders a cpu-count with no trailing zeros ({@code 1.5}, {@code 2}). */

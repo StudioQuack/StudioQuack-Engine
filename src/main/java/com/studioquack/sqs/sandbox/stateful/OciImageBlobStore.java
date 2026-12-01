@@ -113,7 +113,7 @@ public class OciImageBlobStore {
         return new StoredBlob(target, n);
     }
 
-    /** Hard ceiling on overlay/public OCI tarball ingest (DoS). Digest pin is still open. */
+    /** Hard ceiling on an OCI tarball ingest. */
     public static final long MAX_BLOB_BYTES = 512L * 1024 * 1024;
 
     public static final class TooLarge extends IOException {

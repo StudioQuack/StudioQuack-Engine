@@ -1,5 +1,6 @@
 package com.studioquack.sqs.aimodel;
 
+import com.studioquack.sqs.config.HostAllowlists;
 import org.junit.jupiter.api.Test;
 
 import java.net.InetAddress;
@@ -24,6 +25,17 @@ class ProviderDialGuardTest {
         assertNull(ProviderDialGuard.refusal("http://127.0.0.1:1234/v1/models"));
         assertNull(ProviderDialGuard.refusal("http://localhost:1234/v1/models"));
         assertNull(ProviderDialGuard.refusal("http://[::1]:1234/v1/models"));
+    }
+
+    @Test
+    void configuredHostListRefusesOtherProviders() {
+        HostAllowlists.setForTests("127.0.0.1", "");
+        try {
+            assertNull(ProviderDialGuard.refusal("http://127.0.0.1:1234/v1/models"));
+            assertNotNull(ProviderDialGuard.refusal("https://example.com/v1/models"));
+        } finally {
+            HostAllowlists.clearForTests();
+        }
     }
 
     @Test

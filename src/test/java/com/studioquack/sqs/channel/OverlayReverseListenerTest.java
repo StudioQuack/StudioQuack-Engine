@@ -248,13 +248,15 @@ class OverlayReverseListenerTest {
         AtomicReference<String> seenEnv = new AtomicReference<>();
         AtomicReference<String> seenBearer = new AtomicReference<>();
         AtomicReference<Integer> seenBytes = new AtomicReference<>();
+        AtomicReference<String> seenDigest = new AtomicReference<>();
         OciImageBlobIngestService ingest = new OciImageBlobIngestService(null, null, null, null) {
             @Override
             public Result ingest(String ref, String envId, String displayName,
-                                 InputStream body, String presentedBearer) {
+                                 InputStream body, String presentedBearer, String expectedSha256) {
                 seenRef.set(ref);
                 seenEnv.set(envId);
                 seenBearer.set(presentedBearer);
+                seenDigest.set(expectedSha256);
                 try (InputStream in = body) {
                     seenBytes.set(in.readAllBytes().length);
                 } catch (Exception ignored) {
@@ -279,7 +281,14 @@ class OverlayReverseListenerTest {
             assertEquals("my-image", seenRef.get(), "ref path segment decoded + delegated");
             assertEquals("env-1", seenEnv.get(), "envId query param delegated");
             assertEquals("upload-tok", seenBearer.get(), "Authorization bearer delegated");
+            assertEquals(null, seenDigest.get(), "omitted digest stays unset");
             assertEquals(Integer.valueOf("TARBALL-BYTES".length()), seenBytes.get(), "body stream delegated");
+            String pinned = "ab".repeat(32);
+            HttpResponse<String> pinnedResp = post(listener.boundPort(),
+                    "/sqvm/v1/oci-images/my-image/blob?envId=env-1&expectedSha256=" + pinned,
+                    "TARBALL-BYTES", "upload-tok");
+            assertEquals(200, pinnedResp.statusCode());
+            assertEquals(pinned, seenDigest.get(), "query digest is delegated");
             Map<?, ?> body = MAPPER.readValue(resp.body(), Map.class);
             assertEquals("LOADED", body.get("status"));
             assertEquals("my-image", body.get("ref"));
@@ -327,7 +336,7 @@ class OverlayReverseListenerTest {
         OciImageBlobIngestService ingest = new OciImageBlobIngestService(null, null, null, null) {
             @Override
             public Result ingest(String ref, String envId, String displayName,
-                                 InputStream body, String presentedBearer) {
+                                 InputStream body, String presentedBearer, String expectedSha256) {
                 return new Result(200, Map.of("ref", ref));
             }
         };

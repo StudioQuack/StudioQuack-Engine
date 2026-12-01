@@ -5,10 +5,16 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Component;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -51,6 +57,16 @@ public class OciImageBlobIngestService {
      */
     public Result ingest(String ref, String envId, String displayName,
                          InputStream body, String presentedBearer) {
+        return ingest(ref, envId, displayName, body, presentedBearer, null);
+    }
+
+    /**
+     * When {@code expectedSha256} is present it must be 64 hex characters, optionally prefixed
+     * with {@code sha256:}. A blank value skips the check. A mismatch is refused before
+     * {@code podman load}.
+     */
+    public Result ingest(String ref, String envId, String displayName,
+                         InputStream body, String presentedBearer, String expectedSha256) {
         // 0) Fail-closed: no configured upload token → the endpoint is disabled.
         String configured = props.getUploadToken();
         if (StringUtils.isBlank(configured)) {
@@ -81,6 +97,28 @@ public class OciImageBlobIngestService {
         if (stored.bytes() <= 0) {
             return error(400, "Error_EmptyUpload", "The uploaded image blob was empty.");
         }
+        if (expectedSha256 != null && !expectedSha256.isBlank()) {
+            String expected = normalizeSha256(expectedSha256);
+            if (expected == null) {
+                deleteQuietly(stored.path());
+                return error(400, "Error_BadDigest", "Expected SHA-256 must be 64 hex characters.");
+            }
+            String actual;
+            try {
+                actual = sha256Hex(stored.path());
+            } catch (IOException e) {
+                deleteQuietly(stored.path());
+                log.warn("oci-image upload digest failed ref={}: {}", ref, e.toString());
+                return error(500, "Error_UploadFailed", "Failed to hash the uploaded image blob.");
+            }
+            if (!MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
+                    actual.getBytes(StandardCharsets.UTF_8))) {
+                deleteQuietly(stored.path());
+                log.warn("oci-image upload rejected reason=digest_mismatch ref={}", ref);
+                return error(400, "Error_DigestMismatch",
+                        "Uploaded blob does not match the expected SHA-256.");
+            }
+        }
 
         LoadResult load = manager.loadImage(envId, ref, displayName);
 
@@ -101,6 +139,58 @@ public class OciImageBlobIngestService {
         log.info("oci-image upload ref={} bytes={} status={} digestReported={}",
                 ref, stored.bytes(), load.status(), reported);
         return new Result(code, body2);
+    }
+
+    /** Accepts 64 hex characters, with or without a {@code sha256:} prefix. */
+    static String normalizeSha256(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String value = raw.trim();
+        if (value.regionMatches(true, 0, "sha256:", 0, "sha256:".length())) {
+            value = value.substring("sha256:".length());
+        }
+        if (value.length() != 64) {
+            return null;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) {
+                return null;
+            }
+        }
+        return value.toLowerCase(Locale.ROOT);
+    }
+
+    private static String sha256Hex(Path path) throws IOException {
+        MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+        try (InputStream in = Files.newInputStream(path)) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) {
+                    digest.update(buf, 0, n);
+                }
+            }
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static void deleteQuietly(Path path) {
+        if (path == null) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(path);
+        } catch (IOException ignored) {
+            // The mismatch is already refused; a leftover file must not be loaded later.
+        }
     }
 
     /** Constant-time equality so the token compare does not leak length/prefix via timing. */

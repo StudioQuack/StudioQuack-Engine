@@ -5,8 +5,10 @@ import http.server
 import json
 import os
 import queue
+import socket
 import socketserver
 import stat
+import struct
 import sys
 import threading
 import time
@@ -170,6 +172,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def do_PATCH(self): self._relay()
 
     def _relay(self):
+        if not _peer_allowed(self.connection):
+            return self._reply(403, b"")
         if not self.path.startswith(PREFIX) or not self.path[len(PREFIX):]:
             return self._reply(404, b"")
         try:
@@ -256,6 +260,20 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         if body:
             self.wfile.write(body)
+
+
+def _peer_allowed(conn):
+    """Refuse a peer whose uid is not this process."""
+    try:
+        opt = socket.SO_PEERCRED
+    except AttributeError:
+        return True
+    try:
+        raw = conn.getsockopt(socket.SOL_SOCKET, opt, struct.calcsize("3i"))
+        _pid, uid, _gid = struct.unpack("3i", raw)
+    except (AttributeError, OSError, struct.error):
+        return True
+    return uid == os.getuid()
 
 
 def main():

@@ -7,15 +7,20 @@ import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class OciImageBlobStoreTest {
 
@@ -101,5 +106,42 @@ class OciImageBlobIngestServiceTest {
         assertEquals("Error_RequestBodyTooLarge", r.body().get("errorCode"));
         verify(manager, never()).loadImage(any(), any(), any());
         assertFalse(Files.exists(blobStore.pathFor("env/img:1")));
+    }
+
+    @Test
+    void ingest_matchingDigest_loads_andMismatchDoesNot() throws Exception {
+        StatefulRuntimeProperties props = new StatefulRuntimeProperties();
+        props.setBlobStore(tmp.resolve("blobs").toString());
+        props.setUploadToken("tok");
+        OciImageBlobStore blobStore = new OciImageBlobStore(props);
+        StatefulInstanceManager manager = mock(StatefulInstanceManager.class);
+        when(manager.loadImage(any(), any(), any())).thenReturn(
+                new StatefulInstanceManager.LoadResult("my-image", "sha256:abc", StatefulStatus.LOADED));
+        OciImageDigestReporter reporter = mock(OciImageDigestReporter.class);
+        OciImageBlobIngestService ingest =
+                new OciImageBlobIngestService(props, blobStore, manager, reporter);
+        byte[] body = "hello-tar".getBytes(StandardCharsets.UTF_8);
+        String digest = sha256(body);
+
+        OciImageBlobIngestService.Result ok = ingest.ingest(
+                "my-image", "env", "n", new ByteArrayInputStream(body), "tok", "sha256:" + digest);
+        assertEquals(200, ok.httpStatus());
+        verify(manager).loadImage(eq("env"), eq("my-image"), eq("n"));
+
+        OciImageBlobIngestService.Result mismatch = ingest.ingest(
+                "my-image", "env", "n", new ByteArrayInputStream(body), "tok", "a".repeat(64));
+        assertEquals(400, mismatch.httpStatus());
+        assertEquals("Error_DigestMismatch", mismatch.body().get("errorCode"));
+        verify(manager, times(1)).loadImage(any(), any(), any());
+        assertFalse(Files.exists(blobStore.pathFor("my-image")));
+
+        OciImageBlobIngestService.Result bad = ingest.ingest(
+                "my-image", "env", "n", new ByteArrayInputStream(body), "tok", "not-a-digest");
+        assertEquals(400, bad.httpStatus());
+        assertEquals("Error_BadDigest", bad.body().get("errorCode"));
+    }
+
+    private static String sha256(byte[] body) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(body));
     }
 }

@@ -735,8 +735,12 @@ public final class OverlayReverseListener {
             return;
         }
         String bearer = bearer(ex.getRequestHeaders().getFirst("Authorization"));
+        String expectedSha = firstNonBlank(
+                ex.getRequestHeaders().getFirst("X-SQ-Expected-Sha256"),
+                query.get("expectedSha256"));
         OciImageBlobIngestService.Result result = ociIngest.ingest(
-                ref, query.get("envId"), query.get("displayName"), ex.getRequestBody(), bearer);
+                ref, query.get("envId"), query.get("displayName"), ex.getRequestBody(), bearer,
+                expectedSha);
         writeJson(ex, result.httpStatus(), mapper.writeValueAsString(result.body()));
     }
 
@@ -764,6 +768,16 @@ public final class OverlayReverseListener {
         } catch (IOException ignored) {
             // Headers already flushed (handler failed mid-response) — nothing more we can send.
         }
+    }
+
+    private static String firstNonBlank(String header, String query) {
+        if (header != null && !header.isBlank()) {
+            return header;
+        }
+        if (query != null && !query.isBlank()) {
+            return query;
+        }
+        return null;
     }
 
     private static String bearer(String authorization) {

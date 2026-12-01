@@ -2,6 +2,7 @@ package com.studioquack.sqs.sandbox.oci;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.studioquack.sqs.config.HostAllowlists;
 import com.studioquack.sqs.sandbox.EgressPolicy;
 import com.studioquack.sqs.sandbox.SandboxLanguage;
 import com.studioquack.sqs.sandbox.SandboxLimits;
@@ -73,6 +74,51 @@ class SandboxEscapeHardeningTest {
                 "registry.example.com/team/img@sha256:"
                         + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")) {
             assertEquals(ok, HardeningArgs.requireSafeImageRef(ok), "must accept " + ok);
+        }
+    }
+
+    @Test
+    void registry_refs_accept_docker_transport_and_refuse_local_transports() {
+        String digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        for (String ok : List.of(
+                "python:3.11-slim",
+                "docker.io/library/alpine:3.20",
+                "localhost/sq-local/node-x:1",
+                "localhost/sq-docling-serve-asr:v1.18.0-asr1",
+                "sq-local/sq-builtin-node-library:1.0.0",
+                "sq-local/node-test-emulator",
+                "quay.io/docling-project/docling-serve-cu130:v1.18.0",
+                "registry.example.com:5000/team/img:1",
+                "docker://docker.io/library/alpine:3.20",
+                "registry.example.com/team/img@sha256:" + digest)) {
+            assertEquals(ok, HardeningArgs.requireValidOciRegistryRef(ok), "must accept " + ok);
+        }
+        for (String bad : List.of(
+                "dir:/tmp/x",
+                "oci:./root",
+                "oci-archive:/tmp/x.tar",
+                "docker-archive:/tmp/x.tar",
+                "containers-storage:alpine",
+                "tarball:/tmp/x.tar",
+                "docker-daemon:alpine:latest",
+                "docker://dir:/tmp/x",
+                "alpine:tag with space",
+                "foo@sha256:abcd")) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> HardeningArgs.requireValidOciRegistryRef(bad),
+                    "must refuse " + bad);
+        }
+        assertEquals("docker.io", HardeningArgs.registryHost("python:3.11-slim"));
+        assertEquals("quay.io", HardeningArgs.registryHost(
+                "quay.io/docling-project/docling-serve-cu130:v1.18.0"));
+        assertEquals("localhost:5000", HardeningArgs.registryHost("localhost:5000/team/img:1"));
+        HostAllowlists.setForTests("", "quay.io");
+        try {
+            assertFalse(HostAllowlists.permitsRegistry(HardeningArgs.registryHost("python:3.11")));
+            assertTrue(HostAllowlists.permitsRegistry(HardeningArgs.registryHost(
+                    "quay.io/docling-project/docling-serve-cu130:v1.18.0")));
+        } finally {
+            HostAllowlists.clearForTests();
         }
     }
 

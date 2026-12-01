@@ -124,6 +124,9 @@ public final class ProviderDialGuard {
         if (host == null || host.isBlank()) {
             throw new DialRefusedException("Provider URL has no host");
         }
+        if (!com.studioquack.sqs.config.HostAllowlists.permitsAiHost(host)) {
+            throw new DialRefusedException("Provider host is not allowed");
+        }
         if (uri.getPort() == DENIED_DAEMON_PORT) {
             throw new DialRefusedException("Provider port is not allowed");
         }

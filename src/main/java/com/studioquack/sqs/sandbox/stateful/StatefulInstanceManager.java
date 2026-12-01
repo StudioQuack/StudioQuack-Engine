@@ -321,7 +321,12 @@ public class StatefulInstanceManager {
      * side-car never came up (exit=-1 after ~121s, looping per reconcile).
      */
     public LoadResult pullImage(String envId, String ref, String displayName, Duration timeout) {
-        String safeRef = HardeningArgs.requireSafeImageRef(ref);
+        String safeRef = HardeningArgs.requireValidOciRegistryRef(ref);
+        String registry = HardeningArgs.registryHost(safeRef);
+        if (!com.studioquack.sqs.config.HostAllowlists.permitsRegistry(registry)) {
+            log.warn("[ITEM5] pull-oci-image refused ref={} registry={}", safeRef, registry);
+            return new LoadResult(safeRef, null, StatefulStatus.FAILED);
+        }
         if (!cli.available()) {
             log.warn("[ITEM5] pull-oci-image ref={} — no container runtime available; reporting FAILED", safeRef);
             return new LoadResult(safeRef, null, StatefulStatus.FAILED);
