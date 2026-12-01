@@ -185,6 +185,19 @@ class OverlayEgressRulesTest {
         }
     }
 
+    @Test
+    void sh024_ipv6_reconcile_programs_twin_chains_dropping_loopback_linklocal_ula_and_v4mapped() {
+        List<SandboxNet> v6Nets = List.of(
+                new SandboxNet("sqs-jobs", "10.89.0.0/24", "10.89.0.1", "fd00:dead::/64", "podman1"));
+        List<List<String>> cmds = OverlayEgressRules.reconcileIpv6Commands(PRIMARY, v6Nets);
+        assertTrue(cmds.contains(List.of("ip6tables", "-N", "SQS_SBX6_IN")));
+        assertTrue(cmds.contains(List.of("ip6tables", "-N", "SQS_SBX6_FWD")));
+        for (String deny : List.of("::1/128", "fe80::/10", "fc00::/7", "::ffff:0:0/96")) {
+            assertTrue(cmds.contains(List.of("ip6tables", "-A", "SQS_SBX6_IN", "-d", deny, "-j", "DROP")));
+            assertTrue(cmds.contains(List.of("ip6tables", "-A", "SQS_SBX6_FWD", "-d", deny, "-j", "DROP")));
+        }
+    }
+
     private static int indexOfExact(List<List<String>> cmds, List<String> target) {
         return cmds.indexOf(target);
     }

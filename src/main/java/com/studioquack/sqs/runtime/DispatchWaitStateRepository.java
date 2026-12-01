@@ -1,9 +1,12 @@
 package com.studioquack.sqs.runtime;
 
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
 import java.time.OffsetDateTime;
+import java.util.Collection;
 import java.util.List;
 
 /**
@@ -22,4 +25,13 @@ public interface DispatchWaitStateRepository extends JpaRepository<DispatchWaitS
 
     /** PENDING rows registered before {@code cutoff} — the periodic stale-sweep candidates. */
     List<DispatchWaitStateEntity> findByStatusAndRegisteredAtBefore(String status, OffsetDateTime cutoff);
+
+    List<DispatchWaitStateEntity> findByStatusAndProcessInstanceId(String status, String processInstanceId);
+
+    List<DispatchWaitStateEntity> findByStatusAndBusinessKey(String status, String businessKey);
+
+    @Query("select d from DispatchWaitStateEntity d "
+            + "where d.status in :statuses and coalesce(d.resolvedAt, d.registeredAt) < :cutoff")
+    List<DispatchWaitStateEntity> findTerminalExpired(@Param("statuses") Collection<String> statuses,
+                                                      @Param("cutoff") OffsetDateTime cutoff);
 }

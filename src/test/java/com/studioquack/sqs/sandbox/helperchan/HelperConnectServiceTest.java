@@ -227,6 +227,36 @@ class HelperConnectServiceTest {
         assertEquals(0, service.openStreams());
     }
 
+    @Test
+    @DisplayName("blank caller/owner envId fails closed and platform-managed containers are refused")
+    void refusesBlankEnvAndPlatformManagedInstances() throws Exception {
+        echo = new EchoServer();
+        service = serviceFor(inspectJson(ENV, "127.0.0.1", true, true));
+
+        HelperJob blankCallerEnv = HelperJob.builder("job-blank", "python")
+                .executionContext(new java.util.LinkedHashMap<>())
+                .build();
+        assertEquals(HelperConnectService.Failure.FORBIDDEN,
+                assertThrows(HelperConnectService.ConnectException.class,
+                        () -> service.open(blankCallerEnv, "my-postgres", echo.port())).failure());
+
+        String doclingInspect = "[{"
+                + "\"State\":{\"Running\":true},"
+                + "\"Config\":{\"Labels\":{"
+                + "\"studioquack.sqs.stateful\":\"1\","
+                + "\"studioquack.sqs.env\":\"" + ENV + "\","
+                + "\"studioquack.sqs.instance\":\"docling\"}},"
+                + "\"NetworkSettings\":{\"IPAddress\":\"127.0.0.1\"}}]";
+        HelperConnectService doclingSvc = serviceFor(doclingInspect);
+        try {
+            assertEquals(HelperConnectService.Failure.FORBIDDEN,
+                    assertThrows(HelperConnectService.ConnectException.class,
+                            () -> doclingSvc.open(job("job-1", ENV), "docling", echo.port())).failure());
+        } finally {
+            doclingSvc.shutdown();
+        }
+    }
+
     /* ------------------------------------------------------------------ */
     /* Helpers                                                            */
     /* ------------------------------------------------------------------ */

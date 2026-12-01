@@ -60,6 +60,10 @@ public class DispatchCancellationRegistry {
         volatile Consumer<String> containerKiller;
         volatile Runnable helperRevoke;
         volatile Runnable statefulAbort;
+        /** True while blocked polling ReceiveTask park before H2 trigger. */
+        volatile boolean pollingWait;
+        /** True once cancelRun or cancelStep has claimed/cancelled this entry. */
+        volatile boolean cancelled;
         /** True only while the pool thread is allowed to be interrupted (blocked in CliRunner). */
         volatile boolean interruptible = true;
 
@@ -127,58 +131,151 @@ public class DispatchCancellationRegistry {
 
     /** Attaches the pool {@link Future} once {@code dispatchPool.submit} has returned it. */
     public void attachFuture(String dispatchId, Future<?> future) {
-        Entry entry = dispatchId == null ? null : byDispatchId.get(dispatchId);
-        if (entry != null) {
+        if (dispatchId == null || future == null) {
+            return;
+        }
+        Entry entry = byDispatchId.get(dispatchId);
+        if (entry == null) {
+            return;
+        }
+        boolean shouldCancelNow = false;
+        String piId;
+        synchronized (entry) {
             entry.future = future;
+            piId = entry.processInstanceId;
+            if ((entry.cancelled || isCancelled(dispatchId))
+                    && entry.interruptible
+                    && hasInterruptibleWaitTarget(entry)) {
+                shouldCancelNow = true;
+            }
+        }
+        if (shouldCancelNow) {
+            cancelFuture(entry, piId, dispatchId);
         }
     }
 
     /**
      * Records the live container backing {@code dispatchId} once it is known, plus the callback that
-     * kills/removes it BY ID (never by returning it to a pool). A no-op when the dispatch already
-     * finished (self-cleaned) — the container it would have bound is already torn down.
+     * kills/removes it BY ID (never by returning it to a pool). If the dispatch was already cancelled
+     * before the container id was bound, kills the container immediately so it cannot leak.
      */
     public void bindContainer(String dispatchId, String containerId, Consumer<String> containerKiller) {
-        Entry entry = dispatchId == null ? null : byDispatchId.get(dispatchId);
-        if (entry == null || containerId == null || containerId.isBlank()) {
+        if (dispatchId == null || containerId == null || containerId.isBlank()) {
             return;
         }
-        entry.containerId = containerId;
-        entry.containerKiller = containerKiller;
+        Entry entry = byDispatchId.get(dispatchId);
+        if (entry == null) {
+            if (isCancelled(dispatchId) && containerKiller != null) {
+                invokeContainerKillerQuietly(containerKiller, containerId, null, dispatchId);
+            }
+            return;
+        }
+        boolean alreadyCancelled;
+        boolean shouldInterrupt;
+        String piId;
+        synchronized (entry) {
+            piId = entry.processInstanceId;
+            alreadyCancelled = entry.cancelled || isCancelled(dispatchId);
+            shouldInterrupt = alreadyCancelled && entry.interruptible;
+            if (!alreadyCancelled) {
+                entry.containerId = containerId;
+                entry.containerKiller = containerKiller;
+            }
+        }
+        if (alreadyCancelled) {
+            if (shouldInterrupt) {
+                cancelFuture(entry, piId, dispatchId);
+            }
+            if (containerKiller != null) {
+                invokeContainerKillerQuietly(containerKiller, containerId, piId, dispatchId);
+            }
+        }
     }
 
     /**
-     * Binds a helper-channel revoke callback (e.g. drop in-flight helper work for this dispatch).
-     * No-op when the live entry is already gone — the cancelled mark still refuses a late result.
+     * Binds a helper-channel revoke callback. If the dispatch was already cancelled, invokes the
+     * revoker immediately.
      */
     public void bindHelperRevoke(String dispatchId, Runnable revoker) {
-        Entry entry = dispatchId == null ? null : byDispatchId.get(dispatchId);
-        if (entry == null || revoker == null) {
+        if (dispatchId == null || revoker == null) {
             return;
         }
-        // Compose: stream-through adds a second token without replacing the parent revoke.
-        entry.helperRevoke = composeQuiet(entry.helperRevoke, revoker);
+        Entry entry = byDispatchId.get(dispatchId);
+        if (entry == null) {
+            if (isCancelled(dispatchId)) {
+                runQuietly(revoker, "helper-revoke", null, dispatchId);
+            }
+            return;
+        }
+        boolean alreadyCancelled;
+        String piId;
+        synchronized (entry) {
+            piId = entry.processInstanceId;
+            alreadyCancelled = entry.cancelled || isCancelled(dispatchId);
+            if (!alreadyCancelled) {
+                // Compose: stream-through adds a second token without replacing the parent revoke.
+                entry.helperRevoke = composeQuiet(entry.helperRevoke, revoker);
+            }
+        }
+        if (alreadyCancelled) {
+            runQuietly(revoker, "helper-revoke", piId, dispatchId);
+        }
     }
 
     /**
-     * Binds a stateful-invoke abort callback. No-op when the live entry is already gone.
-     * Multiple binds compose so {@code /invoke/stream} can add its abort without replacing
-     * the launcher's.
+     * Binds a stateful-invoke abort callback. If the dispatch was already cancelled, invokes the
+     * abort callback immediately.
      */
     public void bindStatefulAbort(String dispatchId, Runnable abort) {
-        Entry entry = dispatchId == null ? null : byDispatchId.get(dispatchId);
-        if (entry == null || abort == null) {
+        if (dispatchId == null || abort == null) {
             return;
         }
-        entry.statefulAbort = composeQuiet(entry.statefulAbort, abort);
+        Entry entry = byDispatchId.get(dispatchId);
+        if (entry == null) {
+            if (isCancelled(dispatchId)) {
+                runQuietly(abort, "stateful-abort", null, dispatchId);
+            }
+            return;
+        }
+        boolean alreadyCancelled;
+        boolean shouldInterrupt;
+        String piId;
+        synchronized (entry) {
+            piId = entry.processInstanceId;
+            alreadyCancelled = entry.cancelled || isCancelled(dispatchId);
+            shouldInterrupt = alreadyCancelled && entry.interruptible;
+            if (!alreadyCancelled) {
+                entry.statefulAbort = composeQuiet(entry.statefulAbort, abort);
+            }
+        }
+        if (alreadyCancelled) {
+            if (shouldInterrupt) {
+                cancelFuture(entry, piId, dispatchId);
+            }
+            runQuietly(abort, "stateful-abort", piId, dispatchId);
+        }
     }
 
     /** Clears the container binding early (called from the sandbox port's own teardown). */
     public void unbindContainer(String dispatchId) {
         Entry entry = dispatchId == null ? null : byDispatchId.get(dispatchId);
         if (entry != null) {
-            entry.containerId = null;
-            entry.containerKiller = null;
+            synchronized (entry) {
+                entry.containerId = null;
+                entry.containerKiller = null;
+            }
+        }
+    }
+
+    /** Marks {@code dispatchId} as waiting in {@code resolveParkedExecution} sleep loop (safe to interrupt). */
+    public void markPollingPhase(String dispatchId) {
+        Entry entry = dispatchId == null ? null : byDispatchId.get(dispatchId);
+        if (entry != null) {
+            synchronized (entry) {
+                if (entry.interruptible) {
+                    entry.pollingWait = true;
+                }
+            }
         }
     }
 
@@ -191,7 +288,10 @@ public class DispatchCancellationRegistry {
     public void markEnginePhase(String dispatchId) {
         Entry entry = dispatchId == null ? null : byDispatchId.get(dispatchId);
         if (entry != null) {
-            entry.interruptible = false;
+            synchronized (entry) {
+                entry.pollingWait = false;
+                entry.interruptible = false;
+            }
         }
     }
 
@@ -316,24 +416,48 @@ public class DispatchCancellationRegistry {
      */
     private void reapLiveWork(Entry entry, String processInstanceId, String dispatchId,
                               boolean interruptWithoutContainer) {
-        if (interruptWithoutContainer) {
-            interruptIfInterruptible(entry, processInstanceId, dispatchId);
-        } else {
-            interruptIfStillWaiting(entry, processInstanceId, dispatchId);
+        final boolean shouldInterrupt;
+        final String containerId;
+        final Consumer<String> killer;
+        final Runnable statefulAbort;
+        final Runnable helperRevoke;
+        synchronized (entry) {
+            entry.cancelled = true;
+            shouldInterrupt = entry.interruptible
+                    && (interruptWithoutContainer || hasInterruptibleWaitTarget(entry));
+            containerId = entry.containerId;
+            killer = entry.containerKiller;
+            statefulAbort = entry.statefulAbort;
+            helperRevoke = entry.helperRevoke;
         }
-        String containerId = entry.containerId;
-        Consumer<String> killer = entry.containerKiller;
+        if (shouldInterrupt) {
+            cancelFuture(entry, processInstanceId, dispatchId);
+        }
         if (containerId != null && !containerId.isBlank() && killer != null) {
-            try {
-                killer.accept(containerId);
-            } catch (RuntimeException e) {
-                // Never surfaces — a repeat cancel must stay safe to retry.
-                log.warn("dispatch-cancel: container teardown failed pi={} dispatchId={} container={}: {}",
-                        processInstanceId, dispatchId, shortId(containerId), e.toString());
-            }
+            invokeContainerKillerQuietly(killer, containerId, processInstanceId, dispatchId);
         }
-        runQuietly(entry.statefulAbort, "stateful-abort", processInstanceId, dispatchId);
-        runQuietly(entry.helperRevoke, "helper-revoke", processInstanceId, dispatchId);
+        runQuietly(statefulAbort, "stateful-abort", processInstanceId, dispatchId);
+        runQuietly(helperRevoke, "helper-revoke", processInstanceId, dispatchId);
+    }
+
+    private static boolean hasInterruptibleWaitTarget(Entry entry) {
+        return (entry.containerId != null && !entry.containerId.isBlank())
+                || entry.statefulAbort != null
+                || entry.helperRevoke != null
+                || entry.pollingWait;
+    }
+
+    private static void invokeContainerKillerQuietly(Consumer<String> killer,
+                                                     String containerId,
+                                                     String processInstanceId,
+                                                     String dispatchId) {
+        try {
+            killer.accept(containerId);
+        } catch (RuntimeException e) {
+            // Never surfaces — a repeat cancel must stay safe to retry.
+            log.warn("dispatch-cancel: container teardown failed pi={} dispatchId={} container={}: {}",
+                    processInstanceId, dispatchId, shortId(containerId), e.toString());
+        }
     }
 
     private void markCancelled(String dispatchId, String reason, Entry entry) {
@@ -371,26 +495,6 @@ public class DispatchCancellationRegistry {
             log.warn("dispatch-cancel: {} failed pi={} dispatchId={}: {}",
                     what, processInstanceId, dispatchId, e.toString());
         }
-    }
-
-    /**
-     * Interrupts the pool thread only while it is still blocked on a live container. After
-     * {@link #markEnginePhase} (or once the container is unbound) the thread is in engine/JPA
-     * code — interrupting it closes the H2 MVStore.
-     */
-    private static void interruptIfStillWaiting(Entry entry, String processInstanceId, String dispatchId) {
-        if (!entry.interruptible || entry.containerId == null || entry.containerId.isBlank()) {
-            return;
-        }
-        cancelFuture(entry, processInstanceId, dispatchId);
-    }
-
-    /** Same as {@link #interruptIfStillWaiting} but does not require a bound container (stateful). */
-    private static void interruptIfInterruptible(Entry entry, String processInstanceId, String dispatchId) {
-        if (!entry.interruptible) {
-            return;
-        }
-        cancelFuture(entry, processInstanceId, dispatchId);
     }
 
     private static void cancelFuture(Entry entry, String processInstanceId, String dispatchId) {

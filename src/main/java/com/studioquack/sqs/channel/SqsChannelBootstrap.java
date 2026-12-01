@@ -116,6 +116,9 @@ public class SqsChannelBootstrap {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private ObjectProvider<OverlayReverseListener.OverlayStreamHandler> logArchiveStreamHandler;
 
+    @Value("${sqs.overlay.legacy-jobs-endpoint.enabled:false}")
+    private boolean legacyJobsEndpointEnabled;
+
     private volatile HeartbeatClient heartbeatClient;
     private volatile ExecChannelClient execChannelClient;
     private volatile NetHandshakeClient handshakeClient;
@@ -451,11 +454,8 @@ public class SqsChannelBootstrap {
             if (t instanceof NetHandshakeException nhe && nhe.envNotFound()) {
                 return true;
             }
-            if (t instanceof EnrollmentClient.EnrollmentException) {
-                String m = t.getMessage();
-                if (m != null && (m.contains("Error_EnvNotFound") || m.contains("status 404"))) {
-                    return true;
-                }
+            if (t instanceof EnrollmentClient.EnrollmentException ee && ee.envNotFound()) {
+                return true;
             }
         }
         return false;
@@ -612,10 +612,12 @@ public class SqsChannelBootstrap {
                 return;
             }
             hubList.markInUse(reachable);
+            String hostPort = com.studioquack.sqs.channel.net.OverlayAddresses.formatHostPort(
+                    reachable.address(), reachable.port());
             if (telemetry != null) {
-                telemetry.updateHubInUse(reachable.address() + ":" + reachable.port());
+                telemetry.updateHubInUse(hostPort);
             }
-            String overlayOrigin = "https://" + reachable.address() + ":" + reachable.port();
+            String overlayOrigin = "https://" + hostPort;
             String overlayBase = props.environmentBase(overlayOrigin);
             resolver.activateOverlay(overlayBase);
             log.info("channel: outbound repointed to overlay base {} (public fallback armed after {} failures)",
@@ -722,6 +724,8 @@ public class SqsChannelBootstrap {
                     overlayPeerDirectory == null ? null : overlayPeerDirectory::replaceGrantedEnvIds,
                     networkRuleStore);
             hs.setCrossEnvGrantStore(crossEnvGrantStore);
+            hs.setCrossEnvAuthorizationClient(crossEnvAuthorizationClient == null
+                    ? null : crossEnvAuthorizationClient.getIfAvailable());
             this.handshakeClient = hs;
         } catch (Exception ex) {
             log.warn("channel/net: could not initialise the handshake client ({}); staying on "
@@ -1200,6 +1204,8 @@ public class SqsChannelBootstrap {
             OverlayReverseListener listener = OverlayReverseListener.forMtls(
                     bindHost, port, identity,
                     dispatchExecutor.getIfAvailable(), ociIngest.getIfAvailable(), registry, mapper);
+            listener.setLegacyJobsEndpointEnabled(legacyJobsEndpointEnabled);
+            listener.setChannelKemIkm(channelKemIkm == null ? null : channelKemIkm.getIfAvailable());
             if (logArchiveStreamHandler != null) {
                 listener.setLogArchiveStreamHandler(logArchiveStreamHandler.getIfAvailable());
             }

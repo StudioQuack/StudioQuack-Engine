@@ -1,12 +1,12 @@
 package com.studioquack.sqs.channel;
 
 import com.studioquack.sqs.secrets.DaemonBoundSealedStore;
+import com.studioquack.sqs.secrets.OwnerOnlyFiles;
 import lombok.extern.slf4j.Slf4j;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Optional;
@@ -70,7 +70,7 @@ public final class KemIkmStore {
             if (ikm == null) {
                 return Optional.empty();
             }
-            if (legacyPlaintext) {
+            if (legacyPlaintext && !sealed.sealedFilePresent()) {
                 migrateIfPlaintext(raw.get());
             }
             return Optional.of(ikm);
@@ -127,7 +127,12 @@ public final class KemIkmStore {
      * Deletes the persisted IKM if present (best-effort; used by tests / re-enrol flows).
      */
     public void clear() throws Exception {
-        Files.deleteIfExists(file);
+        if (sealed != null) {
+            sealed.clear();
+        } else {
+            Files.deleteIfExists(file);
+            Files.deleteIfExists(file.resolveSibling(file.getFileName().toString() + ".sealed"));
+        }
     }
 
     /**
@@ -174,25 +179,10 @@ public final class KemIkmStore {
     }
 
     /**
-     * The pre-sealing write path: base64url text, atomic tmp+replace, best-effort {@code 0600}.
+     * The pre-sealing write path: base64url text written atomically with {@code 0600} / owner ACL.
      */
     private void writePlaintext(String b64) throws Exception {
-        Files.createDirectories(file.getParent());
-        Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
-        Files.writeString(tmp, b64, StandardCharsets.UTF_8);
-        try {
-            Files.setPosixFilePermissions(tmp,
-                    java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
-        } catch (UnsupportedOperationException ignored) {
-            // Non-POSIX (Windows) — ACLs handled by the installer.
-        }
-        Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
-        try {
-            Files.setPosixFilePermissions(file,
-                    java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
-        } catch (UnsupportedOperationException ignored) {
-            // Non-POSIX.
-        }
+        OwnerOnlyFiles.writeAtomic(file, b64.getBytes(StandardCharsets.UTF_8));
     }
 
     /**

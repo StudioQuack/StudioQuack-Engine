@@ -3,12 +3,17 @@ package com.studioquack.sqs.command;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studioquack.common.dto.flow.ProcessContextRef;
+import com.studioquack.sqs.aimodel.LlmStreamCancellationRegistry;
 import com.studioquack.sqs.channel.command.DaemonCommand;
 import com.studioquack.sqs.channel.command.DaemonCommandHandler;
 import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
+import com.studioquack.sqs.channel.config.SqsChannelProperties;
 import com.studioquack.sqs.engine.SqsEngine;
+import com.studioquack.sqs.engine.halt.ExecutionHaltGuard;
 import com.studioquack.sqs.engine.runtime.EngineVariableNames;
 import com.studioquack.sqs.execution.store.ExecutionContextStore;
+import com.studioquack.sqs.runtime.DispatchCancellationRegistry;
+import com.studioquack.sqs.runtime.ReplaySeedRefGuard;
 import com.studioquack.sqs.runtime.WorkflowReplayService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -16,6 +21,7 @@ import org.activiti.engine.history.HistoricProcessInstance;
 import org.activiti.engine.repository.ProcessDefinition;
 import org.activiti.engine.runtime.ProcessInstance;
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.Map;
@@ -50,6 +56,17 @@ public class ReplayPiCommandHandler implements DaemonCommandHandler {
     private final WorkflowReplayService replayService;
     private final ExecutionContextStore contextStore;
 
+    @Autowired(required = false)
+    private SqsChannelProperties channel;
+    @Autowired(required = false)
+    private ExecutionHaltGuard executionHaltGuard;
+    @Autowired(required = false)
+    private ReplaySeedRefGuard seedGuard;
+    @Autowired(required = false)
+    private DispatchCancellationRegistry dispatchCancellationRegistry;
+    @Autowired(required = false)
+    private LlmStreamCancellationRegistry llmStreamCancellationRegistry;
+
     @Override
     public String type() {
         return TYPE;
@@ -65,6 +82,15 @@ public class ReplayPiCommandHandler implements DaemonCommandHandler {
         }
         if (payload == null || !payload.hasProcessInstance()) {
             return DaemonCommandOutcome.failed("replay-pi: payload requires processInstanceId");
+        }
+        try {
+            CommandEnvGuard.resolveAndVerifyEnvId(payload.envId(), channel == null ? null : channel.getEnvId());
+        } catch (CommandEnvGuard.EnvMismatchException envMismatch) {
+            return DaemonCommandOutcome.failed("replay-pi: " + envMismatch.getMessage());
+        }
+        String haltRefusal = executionHaltGuard == null ? null : executionHaltGuard.refusal();
+        if (haltRefusal != null) {
+            return DaemonCommandOutcome.failed("replay-pi: " + haltRefusal);
         }
 
         // The BE may address the run by its workflowExecutionId (business key); map it to the live PI.
@@ -92,7 +118,20 @@ public class ReplayPiCommandHandler implements DaemonCommandHandler {
                     "replay-pi: could not resolve businessKey/processKey for processInstanceId=" + pid);
         }
 
-        // Cancel the old run, then replay from the reconstructed seed (guard fails fast if unrecoverable).
+        // Validate that the seed context is recoverable BEFORE deleting the live process instance,
+        // then reap live container/LLM dispatches while keeping REPLAY_DELETE_REASON so CANCELED is suppressed.
+        if (seedGuard != null) {
+            seedGuard.reconstructSeedVariables(seedRef);
+        }
+        if (llmStreamCancellationRegistry != null) {
+            llmStreamCancellationRegistry.abortRun(workflowExecutionId);
+            if (!pid.equals(workflowExecutionId)) {
+                llmStreamCancellationRegistry.abortRun(pid);
+            }
+        }
+        if (dispatchCancellationRegistry != null) {
+            dispatchCancellationRegistry.cancelRun(pid);
+        }
         sqsEngine.deleteProcessInstance(pid, REPLAY_DELETE_REASON);
         ProcessInstance replayed = replayService.replay(processKey, workflowExecutionId, seedRef);
 

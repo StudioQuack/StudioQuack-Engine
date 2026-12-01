@@ -926,7 +926,14 @@ class StudioQuackHelper:
             if not isinstance(item, StudioQuackHelper.ResultItem):
                 raise TypeError("Each element in the list must be a ResultItem object.")
             if item.portValue is not None:
-                print("portValue:" + str(item.portValue) + ":::result:" + str(item.result))
+                _sq_port = str(item.portValue)
+                if not _sq_port or "\n" in _sq_port or "\r" in _sq_port or ":::result:" in _sq_port:
+                    raise ValueError("Invalid port name in ResultItem")
+                _sq_val = str(item.result)
+                if "\n" in _sq_val or "\r" in _sq_val or _sq_val.startswith("sqJsonStr:"):
+                    print("portValue:" + _sq_port + ":::result:sqJsonStr:" + _sq_json.dumps(_sq_val, ensure_ascii=False))
+                else:
+                    print("portValue:" + _sq_port + ":::result:" + _sq_val)
             else:
                 print("requires targetNodeId and portValue for each ResultItem")
         _post_helper_channel_result(items)

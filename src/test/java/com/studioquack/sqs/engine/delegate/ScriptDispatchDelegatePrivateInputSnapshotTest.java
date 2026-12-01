@@ -64,17 +64,22 @@ class ScriptDispatchDelegatePrivateInputSnapshotTest {
     }
 
     @Test
-    void reserved_directive_entries_and_scalars_stay_by_reference() {
+    void reserved_directive_maps_lists_are_deep_copied_while_typed_dtos_and_scalars_stay_by_reference() {
         List<Object> directives = new ArrayList<>(List.of(Map.of("op", "shift")));
+        Object typedDirective = new Object();
         Map<String, Object> inputVariables = new LinkedHashMap<>();
         inputVariables.put("__sq_transformation__", directives);
+        inputVariables.put("__sq_typed__", typedDirective);
         inputVariables.put("prompt", "hello");
         inputVariables.put("count", 3);
 
         Map<String, Object> snapshot = delegate.privateInputSnapshot(inputVariables);
 
-        assertSame(directives, snapshot.get("__sq_transformation__"),
-                "typed directive payloads are read as-is by later stages");
+        assertNotSame(directives, snapshot.get("__sq_transformation__"),
+                "mutable Map/List structures under __sq_* are deep-copied to prevent live context mutation");
+        assertEquals(directives, snapshot.get("__sq_transformation__"));
+        assertSame(typedDirective, snapshot.get("__sq_typed__"),
+                "non-Map/non-List typed directive objects stay by reference");
         assertEquals("hello", snapshot.get("prompt"));
         assertEquals(3, snapshot.get("count"));
         assertEquals(inputVariables.keySet(), snapshot.keySet(), "every port survives, in order");

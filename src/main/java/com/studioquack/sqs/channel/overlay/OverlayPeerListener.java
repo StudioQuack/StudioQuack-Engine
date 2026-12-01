@@ -10,6 +10,7 @@ import com.studioquack.sqs.channel.net.MeshTls;
 import com.studioquack.sqs.channel.net.OverlayAddressChangedEvent;
 import com.studioquack.sqs.sandbox.helperchan.HelperExecuteService;
 import com.studioquack.sqs.sandbox.helperchan.HelperJob;
+import com.studioquack.sqs.sandbox.helperchan.HelperRequestRouter;
 import com.studioquack.sqs.sandbox.helperchan.HelperSse;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -124,6 +125,10 @@ public final class OverlayPeerListener {
     public OverlayPeerListener(String bindHost, int port, HelperExecuteService helperExecuteService,
                                PeerCallAuthenticator authenticator, AiModelProviderProxy llmProxy,
                                ObjectMapper mapper, SSLContext ssl) {
+        if (ssl != null && authenticator == null) {
+            throw new IllegalArgumentException(
+                    "overlay peer listener: non-null PeerCallAuthenticator is required when TLS is enabled");
+        }
         this.bindHost = bindHost;
         this.port = port;
         this.helperExecuteService = helperExecuteService;
@@ -416,14 +421,32 @@ public final class OverlayPeerListener {
             writeError(ex, 405, "Error_MethodNotAllowed", "POST required");
             return;
         }
+        String authHeader = ex.getRequestHeaders().getFirst("Authorization");
+        // Verify peer bearer identity FIRST so unauthenticated callers always receive 401
+        // without learning whether a callId is currently active on this daemon.
+        PeerCallAuthenticator.AuthResult preAuth = authenticator.authenticate(
+                authHeader, PeerCallAuthenticator.SCOPE_EXECUTE);
+        if (!preAuth.allowed() && preAuth.httpStatus() == 401) {
+            writeError(ex, preAuth.httpStatus(), preAuth.errorCode(), preAuth.message());
+            return;
+        }
         String callId = ex.getRequestHeaders().getFirst(PeerCallRegistry.CALL_ID_HEADER);
         String scope = peerCalls.scopeOf(callId);
         if (scope == null) {
+            if (!preAuth.allowed()) {
+                PeerCallAuthenticator.AuthResult llmAuth = authenticator.authenticate(
+                        authHeader, PeerCallAuthenticator.SCOPE_LLM);
+                if (!llmAuth.allowed()) {
+                    writeError(ex, llmAuth.httpStatus(), llmAuth.errorCode(), llmAuth.message());
+                    return;
+                }
+            }
             ex.sendResponseHeaders(404, -1);
             return;
         }
-        PeerCallAuthenticator.AuthResult auth = authenticator.authenticate(
-                ex.getRequestHeaders().getFirst("Authorization"), scope);
+        PeerCallAuthenticator.AuthResult auth = PeerCallAuthenticator.SCOPE_EXECUTE.equals(scope)
+                ? preAuth
+                : authenticator.authenticate(authHeader, scope);
         if (!auth.allowed()) {
             writeError(ex, auth.httpStatus(), auth.errorCode(), auth.message());
             return;
@@ -434,10 +457,9 @@ public final class OverlayPeerListener {
     }
 
     /**
-     * {@code /sqs/v1/overlay/llm/{sub}} —, the callee side of a cross-env {@code studioquack.llm.*} call. A thin
+     * {@code /sqs/v1/overlay/llm/{sub}} — the callee side of a cross-env {@code studioquack.llm.*} call. A thin
      * authorization wrapper around {@link AiModelProviderProxy}: the authenticator runs FIRST with
-     * {@code SCOPE_LLM} (before the body is read), then the raw body delegates to the proxy and its result is
-     * written verbatim.
+     * {@code SCOPE_LLM} (before the body is read), then the allowlisted sub-path delegates to the proxy.
      */
     private void handleLlm(HttpExchange ex, String sub) throws IOException {
         String method = ex.getRequestMethod();
@@ -457,10 +479,27 @@ public final class OverlayPeerListener {
             writeError(ex, auth.httpStatus(), auth.errorCode(), auth.message());
             return;
         }
+        String trimmedSub = sub.trim();
+        if (HelperRequestRouter.BLOCKED_ADMIN_LLM_SUBS.contains(trimmedSub)) {
+            writeError(ex, 403, "Error_ForbiddenLlmRoute",
+                    "LLM model lifecycle routes are restricted to the control plane");
+            return;
+        }
+        if (!HelperRequestRouter.ALLOWED_LLM_SUBS.contains(trimmedSub)) {
+            writeError(ex, 404, "Error_NotFound", "no such overlay route: " + LLM_PATH_PREFIX + sub);
+            return;
+        }
         if (llmProxy == null) {
             // Slice-1 wiring (tests): fail closed and distinguishable rather than NPE mid-request.
             writeError(ex, 503, "Error_LlmUnavailable",
                     "no AI model provider proxy is wired on this daemon");
+            return;
+        }
+        String query;
+        try {
+            query = HelperRequestRouter.sanitizeLlmQuery(ex.getRequestURI().getRawQuery());
+        } catch (IllegalArgumentException badQuery) {
+            writeError(ex, 400, "Error_InvalidQuery", badQuery.getMessage());
             return;
         }
         byte[] body;
@@ -472,9 +511,7 @@ public final class OverlayPeerListener {
         }
         boolean stream = HelperSse.acceptsEventStream(ex.getRequestHeaders().getFirst("Accept"));
         // Shapes only — never the prompt/completion body (PHI).
-        log.info("channel/overlay: llm {} {} stream={}", method, sub, stream);
-        // getPath() drops the query; a job-scoped op (download/status?job_id=…) needs it back.
-        String query = ex.getRequestURI().getRawQuery();
+        log.info("channel/overlay: llm {} {} stream={}", method, trimmedSub, stream);
         // The caller's cancel aborts the provider call through the proxy's run-key registry.
         String callId = ex.getRequestHeaders().getFirst(PeerCallRegistry.CALL_ID_HEADER);
         String runKey = "peer-call:" + callId;
@@ -482,11 +519,11 @@ public final class OverlayPeerListener {
                 callId, auth.callerEnvId(), PeerCallAuthenticator.SCOPE_LLM, () -> llmProxy.abortRun(runKey));
         try {
             if (stream) {
-                handleLlmStream(ex, sub, method.toUpperCase(), query, body, cancellable ? runKey : null);
+                handleLlmStream(ex, trimmedSub, method.toUpperCase(), query, body, cancellable ? runKey : null);
                 return;
             }
             AiModelProviderProxy.ProxyResult result = llmProxy.forward(
-                    sub, method.toUpperCase(), query, body, cancellable ? runKey : null);
+                    trimmedSub, method.toUpperCase(), query, body, cancellable ? runKey : null);
             writeRaw(ex, result.status(), result.contentType(), result.body());
         } finally {
             if (cancellable) {

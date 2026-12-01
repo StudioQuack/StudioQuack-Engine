@@ -145,8 +145,13 @@ public class EntitlementsHolder {
      * holder never drops to an unseeded state. On success, seals the effective snapshot via
      * {@link EntitlementSnapshotStore} when custody is wired.
      */
-    public void apply(EnvironmentEntitlements entitlements) {
-        applySealing(entitlements, null);
+    public synchronized void apply(EnvironmentEntitlements entitlements) {
+        if (entitlements == null) {
+            log.warn("entitlements: ignoring null snapshot; keeping current logRetentionDays={}",
+                    current.get().logRetentionDays());
+            return;
+        }
+        applySealing(entitlements, lastAppliedIssuedAt.get());
     }
 
     /**
@@ -155,20 +160,24 @@ public class EntitlementsHolder {
      * of delivery order.
      *
      * @return {@code true} when the snapshot was applied, {@code false} when it was rejected as stale
-     * (nothing mutated, nothing re-sealed)
+     * or null (nothing mutated, nothing re-sealed)
      */
     public synchronized boolean applyIfFresh(EnvironmentEntitlements entitlements,
                                              java.time.Instant issuedAt) {
-        if (issuedAt != null) {
-            java.time.Instant last = lastAppliedIssuedAt.get();
-            if (last != null && issuedAt.isBefore(last)) {
-                log.warn("entitlements: ignoring STALE snapshot issuedAt={} — older than the last "
-                        + "applied push ({}); keeping docling={} logRetentionDays={}",
-                        issuedAt, last, current.get().doclingEnabled(), current.get().logRetentionDays());
-                return false;
-            }
+        if (entitlements == null) {
+            log.warn("entitlements: ignoring null snapshot; keeping current logRetentionDays={}",
+                    current.get().logRetentionDays());
+            return false;
         }
-        applySealing(entitlements, issuedAt);
+        java.time.Instant last = lastAppliedIssuedAt.get();
+        if (issuedAt != null && last != null && issuedAt.isBefore(last)) {
+            log.warn("entitlements: ignoring STALE snapshot issuedAt={} — older than the last "
+                    + "applied push ({}); keeping docling={} logRetentionDays={}",
+                    issuedAt, last, current.get().doclingEnabled(), current.get().logRetentionDays());
+            return false;
+        }
+        java.time.Instant stampToPersist = issuedAt != null ? issuedAt : last;
+        applySealing(entitlements, stampToPersist);
         if (issuedAt != null) {
             lastAppliedIssuedAt.set(issuedAt);
         }
@@ -196,7 +205,7 @@ public class EntitlementsHolder {
      * when a snapshot was loaded and applied — used by tests to prove the boot
      * ordering contract (restore before reading {@link #apiKeyHashes()}).
      */
-    public boolean restoreFromStore() {
+    public synchronized boolean restoreFromStore() {
         if (snapshotStore == null) {
             return false;
         }
@@ -226,8 +235,8 @@ public class EntitlementsHolder {
         int requested = entitlements.logRetentionDays();
         int effectiveDays = clampRetention(requested);
         if (effectiveDays != requested) {
-            log.warn("entitlements: BE pushed logRetentionDays={} but this tier is capped at {} — clamping. "
-                            + "A base daemon is an ephemeral store; sq-backend holds the durable copy.",
+            log.warn("entitlements: control plane pushed logRetentionDays={} but this tier is capped at {} — clamping. "
+                            + "A base daemon is an ephemeral store; the control plane holds the durable copy.",
                     requested, maxLogRetentionDays);
             entitlements = entitlements.withLogRetentionDays(effectiveDays);
         }

@@ -111,6 +111,25 @@ class OverlayPeerListenerCancelTest {
         }
     }
 
+    @Test
+    void unauthenticatedCancel_returns401_beforeInspectingCallId() throws Exception {
+        PeerCallAuthenticator strictAuth = (authHeader, scope) -> "Bearer valid".equals(authHeader)
+                ? PeerCallAuthenticator.AuthResult.allow("env-a")
+                : PeerCallAuthenticator.AuthResult.deny(401, "Error_PeerRejectedIdentity", "bad token");
+        OverlayPeerListener listener = new OverlayPeerListener(
+                "127.0.0.1", 0, mock(HelperExecuteService.class), strictAuth, MAPPER);
+        listener.start();
+        try {
+            assertEquals(401, send(listener, PeerCallRegistry.CANCEL_PATH, "Bearer forged", "no-such-call", null)
+                    .get(5, TimeUnit.SECONDS).statusCode(),
+                    "unauthenticated cancel must return 401 rather than leaking 404 existence oracle");
+            assertEquals(404, send(listener, PeerCallRegistry.CANCEL_PATH, "Bearer valid", "no-such-call", null)
+                    .get(5, TimeUnit.SECONDS).statusCode());
+        } finally {
+            listener.stop();
+        }
+    }
+
     private static CompletableFuture<HttpResponse<String>> send(OverlayPeerListener listener, String path,
                                                                 String bearer, String callId, String body) {
         HttpRequest.Builder req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + listener.boundPort() + path))

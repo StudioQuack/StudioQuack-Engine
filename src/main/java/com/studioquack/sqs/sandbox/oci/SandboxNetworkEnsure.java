@@ -91,15 +91,27 @@ public final class SandboxNetworkEnsure {
         coverageHook = hook;
     }
 
+    /** True when {@code networkName} was ensured via pre-netavark CNI fallback (no subnet inspect). */
+    public static boolean isDegraded(String networkName) {
+        return networkName != null && ENSURED_DEGRADED.contains(networkName);
+    }
+
     /**
      * Discovered addressing + isolation/DNS posture for one Podman network.
      *
      * @param name Network name.
      * @param subnetCidr First subnet CIDR, or {@code null} when absent/unparseable.
      * @param gatewayIp First gateway IP, or {@code null} when absent/unparseable.
+     * @param ipv6SubnetCidr Discovered IPv6 subnet CIDR when IPv6 is enabled on the bridge, else {@code null}.
      */
     public record SandboxNetworkInfo(String name, String subnetCidr, String gatewayIp,
-                                     boolean isolated, boolean dnsDisabled) {
+                                     String ipv6SubnetCidr, boolean isolated, boolean dnsDisabled) {
+        public SandboxNetworkInfo(String name, String subnetCidr, String gatewayIp,
+                                  boolean isolated, boolean dnsDisabled) {
+            this(name, subnetCidr, gatewayIp,
+                    subnetCidr != null && subnetCidr.indexOf(':') >= 0 ? subnetCidr : null,
+                    isolated, dnsDisabled);
+        }
     }
 
     /**
@@ -202,10 +214,7 @@ public final class SandboxNetworkEnsure {
             adoptExisting(cliPath, networkName, exec);
             return;
         }
-        ExecResult created = exec.run(
-                List.of(cliPath, "network", "create", "--opt", "isolate=true", "--disable-dns",
-                        networkName),
-                TIMEOUT);
+        ExecResult created = exec.run(createIsolatedArgv(cliPath, networkName), TIMEOUT);
         if (created.ok()) {
             ENSURED.add(networkName);
             return;
@@ -299,6 +308,7 @@ public final class SandboxNetworkEnsure {
         String subnetOut = subnetProbe.stdout() == null ? "" : subnetProbe.stdout().trim();
         String subnetCidr = null;
         String gatewayIp = null;
+        String ipv6SubnetCidr = null;
         if (!subnetOut.isEmpty()) {
             int semi = subnetOut.indexOf(';');
             if (semi <= 0) {
@@ -319,6 +329,7 @@ public final class SandboxNetworkEnsure {
             if (subnetCidr.isEmpty() || gatewayIp.isEmpty()) {
                 return null;
             }
+            ipv6SubnetCidr = extractIpv6Subnet(subnetOut, subnetCidr);
         }
 
         boolean isolated = false;
@@ -342,7 +353,88 @@ public final class SandboxNetworkEnsure {
             dnsDisabled = "false".equals(dns);
         }
 
-        return new SandboxNetworkInfo(networkName, subnetCidr, gatewayIp, isolated, dnsDisabled);
+        return new SandboxNetworkInfo(networkName, subnetCidr, gatewayIp, ipv6SubnetCidr,
+                isolated, dnsDisabled);
+    }
+
+    private static List<String> createIsolatedArgv(String cliPath, String networkName) {
+        return List.of(cliPath, "network", "create", "--opt", "isolate=true",
+                "--disable-dns", "--ipv6=false", networkName);
+    }
+
+    private static String extractIpv6Subnet(String subnetOut, String firstSubnet) {
+        if (firstSubnet != null && firstSubnet.indexOf(':') >= 0) {
+            return firstSubnet;
+        }
+        int firstSemi = subnetOut.indexOf(';');
+        int secondSemi = firstSemi < 0 ? -1 : subnetOut.indexOf(';', firstSemi + 1);
+        if (secondSemi <= firstSemi) {
+            return null;
+        }
+        String between = subnetOut.substring(firstSemi + 1, secondSemi).trim();
+        // Separated by ';' or whitespace: take the last token before second ';'.
+        int sep = -1;
+        for (int i = 0; i < between.length(); i++) {
+            char c = between.charAt(i);
+            if (c == ';' || Character.isWhitespace(c)) {
+                sep = i;
+            }
+        }
+        if (sep >= 0) {
+            String candidate = between.substring(sep + 1).trim();
+            return isIpv6Cidr(candidate) ? candidate : null;
+        }
+        // Glued directly onto IPv4 gateway (e.g. "10.89.0.1fd00::/64"): split after 4th IPv4 octet.
+        int dot3 = thirdDotIndex(between);
+        if (dot3 > 0) {
+            for (int len = 1; len <= 3 && dot3 + 1 + len < between.length(); len++) {
+                String oct = between.substring(dot3 + 1, dot3 + 1 + len);
+                if (!allDigits(oct) || Integer.parseInt(oct) > 255) {
+                    continue;
+                }
+                String candidate = between.substring(dot3 + 1 + len);
+                if (isIpv6Cidr(candidate)) {
+                    return candidate;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static int thirdDotIndex(String s) {
+        int dots = 0;
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) == '.' && ++dots == 3) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean allDigits(String s) {
+        if (s.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            if (!Character.isDigit(s.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isIpv6Cidr(String s) {
+        int slash = s.indexOf('/');
+        if (slash <= 0 || slash == s.length() - 1 || s.indexOf(':') < 0) {
+            return false;
+        }
+        try {
+            java.net.InetAddress.ofLiteral(s.substring(0, slash));
+            int prefix = Integer.parseInt(s.substring(slash + 1));
+            return prefix >= 0 && prefix <= 128;
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     /**
@@ -363,10 +455,7 @@ public final class SandboxNetworkEnsure {
         if (!rm.ok()) {
             return;
         }
-        ExecResult created = exec.run(
-                List.of(cliPath, "network", "create", "--opt", "isolate=true", "--disable-dns",
-                        networkName),
-                TIMEOUT);
+        ExecResult created = exec.run(createIsolatedArgv(cliPath, networkName), TIMEOUT);
         // Pre-netavark podman: the isolated recreate can never succeed — go plain instead.
         if (!created.ok() && !alreadyExists(created) && unsupportedOption(created)) {
             createPlain(cliPath, networkName, exec, created);

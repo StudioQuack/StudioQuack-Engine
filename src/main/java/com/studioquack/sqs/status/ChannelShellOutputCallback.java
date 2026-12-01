@@ -15,6 +15,7 @@ import java.net.URLEncoder;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -87,11 +88,12 @@ public class ChannelShellOutputCallback implements ShellOutputCallback {
             String url = outboundBaseHolder.currentEnvironmentBase(props.environmentBase(backendBaseUrl))
                     + "/shell-sessions/" + URLEncoder.encode(sessionId, StandardCharsets.UTF_8)
                     + "/output";
-            // Ensure path sessionId wins if the map omitted it (manager always sets it).
-            if (!frame.containsKey("sessionId") || frame.get("sessionId") == null) {
-                frame.put("sessionId", sessionId);
+            // Shallow-copy before stamping sessionId so caller-owned or immutable maps are never mutated.
+            Map<String, Object> payload = new LinkedHashMap<>(frame);
+            if (!payload.containsKey("sessionId") || payload.get("sessionId") == null) {
+                payload.put("sessionId", sessionId);
             }
-            String body = mapper.writeValueAsString(frame);
+            String body = mapper.writeValueAsString(payload);
 
             for (int attempt = 1; attempt <= TRANSIENT_ATTEMPTS; attempt++) {
                 HttpResponse<String> resp;

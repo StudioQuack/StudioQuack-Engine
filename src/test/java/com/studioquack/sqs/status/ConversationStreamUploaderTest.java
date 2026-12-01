@@ -181,9 +181,12 @@ class ConversationStreamUploaderTest {
             Thread.sleep(20);
         }
         assertThat(uploader.isLiveDisabled()).isTrue();
+        assertThat(uploader.awaitIdle(Duration.ofSeconds(5))).isTrue();
 
         uploader.offer("node-1", frame("stream-delta", "answer", "later", 2));
-        assertThat(fallback).singleElement().satisfies(f -> assertThat(f.delta()).isEqualTo("later"));
+        assertThat(fallback).hasSize(2);
+        assertThat(fallback.get(0).event()).isEqualTo("stream-end");
+        assertThat(fallback.get(1).delta()).isEqualTo("later");
     }
 
     @Test

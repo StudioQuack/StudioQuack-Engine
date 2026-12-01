@@ -21,7 +21,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class SecretCommandHandlersTest {
 
@@ -68,6 +70,75 @@ class SecretCommandHandlersTest {
 
         // Ownership is recorded so a later uninstall purge can delete this entry.
         verify(inventory).recordCommit(response.get("secret_id").asText(), 1);
+    }
+
+    @Test
+    void rotateSecret_usesPersistentInventoryMaxVersionAcrossRestarts_andPreservesCommitResponseContract() throws Exception {
+        SqsChannelProperties channel = new SqsChannelProperties();
+        channel.setEnvId("env-1");
+        channel.setBearer("sqvm_test_bearer");
+
+        OsSecretManagerProperties props = new OsSecretManagerProperties();
+        props.setServicePrefix("com.studioquack.sqs.test");
+        FakeSecrets secrets = new FakeSecrets();
+        SecretStoreNamespace namespace = new SecretStoreNamespace(props, channel);
+        ClientSecretInventoryService inventory = mock(ClientSecretInventoryService.class);
+
+        String secretId = "sec_0123456789abcdef01234567";
+        when(inventory.maxVersion(secretId)).thenReturn(1, 2);
+
+        var h1 = new SecretCommandHandlers.RotateSecretCommandHandler(mapper, channel, secrets, namespace, inventory);
+        DaemonCommand rot1 = sealedCommand("rot-1", "rotate-secret", SecretCommandHandlers.AAD_ROTATE, channel,
+                "{\"secretId\":\"" + secretId + "\",\"plaintext\":\"val-v2\"}");
+        DaemonCommandOutcome out1 = h1.handle(rot1);
+        assertEquals("ok", out1.status());
+        var resp1 = mapper.readTree(out1.output());
+        assertEquals(2, resp1.get("version").asInt());
+        assertEquals(6, resp1.get("plaintext_length").asInt());
+        assertNotNull(resp1.get("plaintext_hash_b64").asText());
+        verify(inventory).recordCommit(secretId, 2);
+
+        // Fresh handler instance (simulating daemon restart) must advance to v3 rather than overwriting v2.
+        var h2AfterRestart = new SecretCommandHandlers.RotateSecretCommandHandler(mapper, channel, secrets, namespace, inventory);
+        DaemonCommand rot2 = sealedCommand("rot-2", "rotate-secret", SecretCommandHandlers.AAD_ROTATE, channel,
+                "{\"secretId\":\"" + secretId + "\",\"plaintext\":\"val-v3\"}");
+        DaemonCommandOutcome out2 = h2AfterRestart.handle(rot2);
+        assertEquals("ok", out2.status());
+        assertEquals(3, mapper.readTree(out2.output()).get("version").asInt());
+        assertEquals("val-v2", secrets.get("com.studioquack.sqs.test.secret.env-1", secretId + ":v2").orElse(null),
+                "v2 secret must never be overwritten after restart");
+        assertEquals("val-v3", secrets.get("com.studioquack.sqs.test.secret.env-1", secretId + ":v3").orElse(null));
+    }
+
+    @Test
+    void deleteSecret_rejectsMalformedSecretIdBeforeTouchingInventory() throws Exception {
+        SqsChannelProperties channel = new SqsChannelProperties();
+        channel.setEnvId("env-1");
+        channel.setBearer("sqvm_test_bearer");
+
+        OsSecretManagerProperties props = new OsSecretManagerProperties();
+        props.setServicePrefix("com.studioquack.sqs.test");
+        FakeSecrets secrets = new FakeSecrets();
+        SecretStoreNamespace namespace = new SecretStoreNamespace(props, channel);
+        ClientSecretInventoryService inventory = mock(ClientSecretInventoryService.class);
+
+        var deleteHandler = new SecretCommandHandlers.DeleteSecretCommandHandler(mapper, channel, secrets, namespace, inventory);
+        DaemonCommand badCmd = sealedCommand("del-bad", "delete-secret", SecretCommandHandlers.AAD_DELETE, channel,
+                "{\"secretId\":\"../not-a-secret\"}");
+        DaemonCommandOutcome out = deleteHandler.handle(badCmd);
+        assertEquals("failed", out.status());
+        verify(inventory, never()).deleteAllVersions("../not-a-secret");
+    }
+
+    private DaemonCommand sealedCommand(String id, String type, String aad,
+                                        SqsChannelProperties channel, String innerJson) throws Exception {
+        SecureEnvelope sealed = EnvelopeCrypto.seal(
+                EnvelopeCrypto.ikmFromBearer(channel.getBearer()),
+                Direction.BE_TO_AGENT,
+                channel.getEnvId(),
+                aad,
+                innerJson.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return new DaemonCommand(id, type, null, mapper.writeValueAsString(sealed));
     }
 
     static class FakeSecrets implements OsSecretManager {

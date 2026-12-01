@@ -27,6 +27,10 @@ public class MeshTokenVerifier {
      */
     public static final String ALGORITHM = "EdDSA";
     /**
+     * Required JOSE header token type distinguishing mesh tokens from any other signed JWT.
+     */
+    public static final String TOKEN_TYPE = "SQMT";
+    /**
      * Clock-skew leeway applied to {@code exp} (seconds).
      */
     public static final long EXPIRY_LEEWAY_SECONDS = 60L;
@@ -114,6 +118,9 @@ public class MeshTokenVerifier {
         }
         if (!ALGORITHM.equals(header.path("alg").asText(null))) {
             return Verification.rejected(Failure.WRONG_ALGORITHM, null);
+        }
+        if (!TOKEN_TYPE.equals(header.path("typ").asText(null))) {
+            return Verification.rejected(Failure.MALFORMED, null);
         }
         JsonNode payload = parseJsonSegment(seg[1]);
         if (payload == null) {

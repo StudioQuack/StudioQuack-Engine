@@ -371,6 +371,12 @@ class BpmnNodeLogListenerTest {
         // Failure-hold plumbing is generator-sentinel too: never double-logged as authored nodes.
         assertThat(BpmnNodeLogListener.shouldSkipActivityId("failroute_n1")).isTrue();
         assertThat(BpmnNodeLogListener.shouldSkipActivityId("hold_n1")).isTrue();
+        assertThat(BpmnNodeLogListener.shouldSkipActivityId("pin_n1")).isTrue();
+        assertThat(BpmnNodeLogListener.shouldSkipActivityId("catch_n1")).isTrue();
+        assertThat(BpmnNodeLogListener.shouldSkipActivityId("node_n1_ebg")).isTrue();
+        assertThat(BpmnNodeLogListener.shouldSkipActivityId("node_n1_timeout")).isTrue();
+        assertThat(BpmnNodeLogListener.shouldSkipActivityId("node_n1_timeout_end")).isTrue();
+        assertThat(BpmnNodeLogListener.shouldSkipActivityId("node_n1_timeout_err")).isTrue();
         assertThat(BpmnNodeLogListener.shouldSkipActivityId("gwfork_n1")).isFalse();
         assertThat(BpmnNodeLogListener.shouldSkipActivityId("gwjoin_n1")).isFalse();
         assertThat(BpmnNodeLogListener.shouldSkipActivityId("node_gw-1")).isFalse();

@@ -115,5 +115,12 @@ class BackendIdentityTrustManagerTest {
         assertEquals("api.studioquack.com", BackendIdentityTrustManager.normalise("API.StudioQuack.com."));
         assertTrue(BackendIdentityTrustManager.leafNames(edgeLeaf(), "api.studioquack.com"));
         assertFalse(BackendIdentityTrustManager.leafNames(edgeLeaf(), "192.0.2.10"));
+
+        X509Certificate spoofedCn = mock(X509Certificate.class);
+        when(spoofedCn.getSubjectAlternativeNames()).thenReturn(null);
+        when(spoofedCn.getSubjectX500Principal()).thenReturn(
+                new X500Principal("CN=evil.example,OU=unit\\,CN=api.studioquack.com"));
+        assertFalse(BackendIdentityTrustManager.leafNames(spoofedCn, "api.studioquack.com"),
+                "escaped comma in OU must never spoof CN fallback");
     }
 }

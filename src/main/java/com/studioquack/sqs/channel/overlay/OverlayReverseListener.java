@@ -1,7 +1,9 @@
 package com.studioquack.sqs.channel.overlay;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.studioquack.common.security.envelope.EnvelopeCrypto;
 import com.studioquack.sqs.channel.BoundedExchangeBody;
+import com.studioquack.sqs.channel.ChannelKemIkm;
 import com.studioquack.sqs.channel.DispatchExecutor;
 import com.studioquack.sqs.channel.ListenerExecutors;
 import com.studioquack.sqs.channel.MtlsIdentity;
@@ -21,14 +23,22 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.event.EventListener;
 
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLParameters;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509ExtendedTrustManager;
+import javax.net.ssl.X509TrustManager;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -110,6 +120,9 @@ public final class OverlayReverseListener {
      */
     private volatile Runnable inboundTrafficHook;
     private volatile OverlayStreamHandler logArchiveStreamHandler;
+    /** Disabled by default (404): all live overlay commands use {@code POST /sqvm/v1/command}. */
+    private volatile boolean legacyJobsEndpointEnabled = false;
+    private volatile ChannelKemIkm channelKemIkm;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile HttpsServer server;
@@ -156,6 +169,16 @@ public final class OverlayReverseListener {
         this.logArchiveStreamHandler = logArchiveStreamHandler;
     }
 
+    /** Controls whether dormant {@code POST /sqvm/v1/jobs} is exposed (default {@code false} → 404). */
+    public void setLegacyJobsEndpointEnabled(boolean enabled) {
+        this.legacyJobsEndpointEnabled = enabled;
+    }
+
+    /** Wires the hybrid KEM IKM holder for MAC verification on {@code /sqvm/v1/jobs} when enabled. */
+    public void setChannelKemIkm(ChannelKemIkm channelKemIkm) {
+        this.channelKemIkm = channelKemIkm;
+    }
+
     /**
      * Pins the bind-address override (blank = follow overlay IP changes).
      */
@@ -191,9 +214,127 @@ public final class OverlayReverseListener {
         SSLContext ctx = HybridTls.newContext(
                 new javax.net.ssl.KeyManager[]{new com.studioquack.common.security.tls.RotatingKeyManager(
                         identity::leafCert, identity::identityPrivateKey)},
-                identity.trustManagers());
+                new TrustManager[]{new RotatingMtlsTrustManager(identity)});
         return new OverlayReverseListener(bindHost, port, ctx, true, dispatchExecutor, ociIngest,
                 commandRegistry, mapper);
+    }
+
+    /**
+     * Client-auth trust manager that dynamically follows {@link MtlsIdentity#caPem()} across mTLS
+     * bundle rotations without requiring a listener restart.
+     */
+    private static final class RotatingMtlsTrustManager extends X509ExtendedTrustManager {
+        private final MtlsIdentity identity;
+        private volatile String builtForCaPem;
+        private volatile X509TrustManager delegate;
+
+        private RotatingMtlsTrustManager(MtlsIdentity identity) {
+            this.identity = identity;
+        }
+
+        private X509TrustManager current() throws CertificateException {
+            String ca = identity.caPem();
+            if (ca == null || ca.isBlank()) {
+                throw new CertificateException("overlay listener: mTLS CA is not enrolled");
+            }
+            X509TrustManager d = delegate;
+            if (d != null && ca.equals(builtForCaPem)) {
+                return d;
+            }
+            synchronized (this) {
+                ca = identity.caPem();
+                if (ca == null || ca.isBlank()) {
+                    throw new CertificateException("overlay listener: mTLS CA is not enrolled");
+                }
+                if (delegate == null || !ca.equals(builtForCaPem)) {
+                    try {
+                        TrustManager[] tms = identity.trustManagers();
+                        X509TrustManager found = null;
+                        if (tms != null) {
+                            for (TrustManager tm : tms) {
+                                if (tm instanceof X509TrustManager x) {
+                                    found = x;
+                                    break;
+                                }
+                            }
+                        }
+                        if (found == null) {
+                            throw new CertificateException("overlay listener: no X509TrustManager available");
+                        }
+                        delegate = found;
+                        builtForCaPem = ca;
+                    } catch (CertificateException ce) {
+                        throw ce;
+                    } catch (Exception ex) {
+                        throw new CertificateException("overlay listener: failed to build CA trust manager", ex);
+                    }
+                }
+                return delegate;
+            }
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+            current().checkClientTrusted(chain, authType);
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType, Socket socket)
+                throws CertificateException {
+            X509TrustManager tm = current();
+            if (tm instanceof X509ExtendedTrustManager ext) {
+                ext.checkClientTrusted(chain, authType, socket);
+            } else {
+                tm.checkClientTrusted(chain, authType);
+            }
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType, SSLEngine engine)
+                throws CertificateException {
+            X509TrustManager tm = current();
+            if (tm instanceof X509ExtendedTrustManager ext) {
+                ext.checkClientTrusted(chain, authType, engine);
+            } else {
+                tm.checkClientTrusted(chain, authType);
+            }
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+            current().checkServerTrusted(chain, authType);
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType, Socket socket)
+                throws CertificateException {
+            X509TrustManager tm = current();
+            if (tm instanceof X509ExtendedTrustManager ext) {
+                ext.checkServerTrusted(chain, authType, socket);
+            } else {
+                tm.checkServerTrusted(chain, authType);
+            }
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType, SSLEngine engine)
+                throws CertificateException {
+            X509TrustManager tm = current();
+            if (tm instanceof X509ExtendedTrustManager ext) {
+                ext.checkServerTrusted(chain, authType, engine);
+            } else {
+                tm.checkServerTrusted(chain, authType);
+            }
+        }
+
+        @Override
+        public X509Certificate[] getAcceptedIssuers() {
+            try {
+                return current().getAcceptedIssuers();
+            } catch (CertificateException ex) {
+                return new X509Certificate[0];
+            }
+        }
     }
 
     /**
@@ -389,14 +530,21 @@ public final class OverlayReverseListener {
      * {@link DispatchExecutor} (the EXACT path the exec-channel uses) and returns the executor's the control plane
      * JSON. No second execution path, no re-implementation of dispatch.
      */
+    private static final long JOBS_ISSUED_AT_MAX_AGE_MS = 15 * 60_000L;
+    private static final long JOBS_ISSUED_AT_FUTURE_SKEW_MS = 5 * 60_000L;
+
     private void handleJobs(HttpExchange ex) throws IOException {
+        if (!legacyJobsEndpointEnabled) {
+            writeError(ex, 404, "Error_NotFound", "no such overlay route: " + JOBS_PATH);
+            return;
+        }
         if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
             writeError(ex, 405, "Error_MethodNotAllowed", "POST required");
             return;
         }
         if (dispatchExecutor == null) {
             writeError(ex, 503, "Error_DispatchUnavailable",
-                    "dispatch executor not wired on this daemon (WP-E3/E5)");
+                    "dispatch executor not wired on this daemon");
             return;
         }
         String requestJson;
@@ -406,19 +554,49 @@ public final class OverlayReverseListener {
             writeError(ex, 413, "Error_RequestBodyTooLarge", tooLarge.getMessage());
             return;
         }
+        if (!verifyJobsMac(ex, requestJson)) {
+            writeError(ex, 401, DaemonCommandRegistry.ERROR_COMMAND_UNAUTHENTICATED,
+                    "missing, invalid, or stale command MAC on /sqvm/v1/jobs");
+            return;
+        }
         try {
             String responseJson = dispatchExecutor.dispatch(requestJson, DISPATCH_DEADLINE);
             writeJson(ex, 200, responseJson == null || responseJson.isBlank() ? "{}" : responseJson);
         } catch (Exception dispatchErr) {
-            // Executor-harness failure (not a job FAILED status — that rides inside the 200 JSON).
-            // Surface a well-formed the job response-shaped error so the BE's onStatus mapping carries
-            // an actionable message.
             log.warn("channel/overlay: dispatch failed: {}", dispatchErr.toString());
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("status", "FAILED");
             body.put("errorMessage", dispatchErr.getMessage() == null
                     ? dispatchErr.toString() : dispatchErr.getMessage());
             writeJson(ex, 500, mapper.writeValueAsString(body));
+        }
+    }
+
+    private boolean verifyJobsMac(HttpExchange ex, String requestJson) {
+        ChannelKemIkm holder = this.channelKemIkm;
+        if (holder == null) {
+            return true;
+        }
+        byte[] ikm = holder.ikmOrNull();
+        if (ikm == null) {
+            return false;
+        }
+        String commandId = ex.getRequestHeaders().getFirst("X-SQ-Command-Id");
+        String issuedAt = ex.getRequestHeaders().getFirst("X-SQ-Issued-At");
+        String mac = ex.getRequestHeaders().getFirst("X-SQ-Command-Mac");
+        if (commandId == null || commandId.isBlank() || issuedAt == null || issuedAt.isBlank()
+                || mac == null || mac.isBlank()) {
+            return false;
+        }
+        if (!EnvelopeCrypto.verifyCommandMac(ikm, holder.envId(), commandId, "jobs", issuedAt, requestJson, mac)) {
+            return false;
+        }
+        try {
+            long issued = Instant.parse(issuedAt).toEpochMilli();
+            long now = System.currentTimeMillis();
+            return issued <= now + JOBS_ISSUED_AT_FUTURE_SKEW_MS && now - issued <= JOBS_ISSUED_AT_MAX_AGE_MS;
+        } catch (Exception badTs) {
+            return false;
         }
     }
 
@@ -532,8 +710,30 @@ public final class OverlayReverseListener {
             writeError(ex, 503, "Error_IngressDisabled", "OCI image ingress not available on this daemon");
             return;
         }
-        String ref = decodePathSegment(path.substring(OCI_PREFIX.length(), path.length() - OCI_SUFFIX.length()));
-        Map<String, String> query = parseQuery(ex.getRequestURI().getRawQuery());
+        String rawSegment = path.substring(OCI_PREFIX.length(), path.length() - OCI_SUFFIX.length());
+        if (rawSegment.isEmpty() || rawSegment.indexOf('/') >= 0 || rawSegment.indexOf('\\') >= 0) {
+            writeError(ex, 400, "Error_BadRequest", "OCI image ref must be a single path segment");
+            return;
+        }
+        String ref;
+        try {
+            ref = URLDecoder.decode(rawSegment, StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException badEncoding) {
+            writeError(ex, 400, "Error_BadRequest", "malformed URL encoding in OCI image ref");
+            return;
+        }
+        if (ref.isBlank() || ref.indexOf('/') >= 0 || ref.indexOf('\\') >= 0
+                || ".".equals(ref) || "..".equals(ref)) {
+            writeError(ex, 400, "Error_BadRequest", "invalid OCI image ref");
+            return;
+        }
+        Map<String, String> query;
+        try {
+            query = parseQuery(ex.getRequestURI().getRawQuery());
+        } catch (IllegalArgumentException badQuery) {
+            writeError(ex, 400, "Error_BadRequest", "malformed query string");
+            return;
+        }
         String bearer = bearer(ex.getRequestHeaders().getFirst("Authorization"));
         OciImageBlobIngestService.Result result = ociIngest.ingest(
                 ref, query.get("envId"), query.get("displayName"), ex.getRequestBody(), bearer);
@@ -571,14 +771,6 @@ public final class OverlayReverseListener {
             return null;
         }
         return authorization.substring("Bearer ".length()).trim();
-    }
-
-    private static String decodePathSegment(String raw) {
-        try {
-            return URLDecoder.decode(raw, StandardCharsets.UTF_8);
-        } catch (RuntimeException ex) {
-            return raw;
-        }
     }
 
     private static Map<String, String> parseQuery(String rawQuery) {

@@ -13,6 +13,7 @@ import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Replaces the ordered hub-proxy list and marks the current hub gone when it is no longer in the new list.
@@ -45,7 +46,10 @@ public class SetHubAddressesCommandHandler implements DaemonCommandHandler {
         List<HubAddress> hubs = new ArrayList<>();
         try {
             JsonNode root = objectMapper.readTree(payload);
-            JsonNode array = root == null ? null : root.get("hubAddresses");
+            if (root == null || !root.isObject() || !root.has("hubAddresses")) {
+                return DaemonCommandOutcome.failed(TYPE + ": payload carries no hubAddresses array");
+            }
+            JsonNode array = root.get("hubAddresses");
             if (array == null || !array.isArray()) {
                 return DaemonCommandOutcome.failed(TYPE + ": payload carries no hubAddresses array");
             }
@@ -55,12 +59,12 @@ public class SetHubAddressesCommandHandler implements DaemonCommandHandler {
                     hubs.add(hub);
                 }
             }
+            hubList.replace(hubs);
+            log.info("{}: {} hub(s); currentGone={}", TYPE, hubs.size(), hubList.currentGone());
+            return DaemonCommandOutcome.ok(objectMapper.writeValueAsString(Map.of("hubs", hubs.size())));
         } catch (Exception parse) {
             return DaemonCommandOutcome.failed(TYPE + ": malformed payload: "
                     + (parse.getMessage() == null ? parse.toString() : parse.getMessage()));
         }
-        hubList.replace(hubs);
-        log.info("{}: {} hub(s); currentGone={}", TYPE, hubs.size(), hubList.currentGone());
-        return DaemonCommandOutcome.ok("{\"hubs\":" + hubs.size() + "}");
     }
 }

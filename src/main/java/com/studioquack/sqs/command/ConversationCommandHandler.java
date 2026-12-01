@@ -29,6 +29,8 @@ public class ConversationCommandHandler implements DaemonCommandHandler {
      * BE wire type; must match the control plane.
      */
     public static final String TYPE = "conversation";
+    public static final String ERROR_USER_ID_REQUIRED = ConversationStore.ERROR_USER_ID_REQUIRED;
+    public static final int MAX_HISTORY_LIMIT = ConversationStore.DEFAULT_USER_HISTORY_LIMIT;
 
     private final ObjectMapper objectMapper;
     private final ConversationStore conversationStore;
@@ -50,9 +52,15 @@ public class ConversationCommandHandler implements DaemonCommandHandler {
             return DaemonCommandOutcome.failed("conversation: conversationId is required");
         }
         String op = payload.op() == null ? "history" : payload.op().trim().toLowerCase();
+        if (!"history".equals(op) && !"delete".equals(op)) {
+            return DaemonCommandOutcome.failed("conversation: unknown op '" + op + "'");
+        }
+        if (payload.userId() == null || payload.userId().isBlank()) {
+            return DaemonCommandOutcome.failed("conversation: " + ERROR_USER_ID_REQUIRED);
+        }
         try {
             return switch (op) {
-                case "history" -> ok(history(payload.conversationId(), payload.userId()));
+                case "history" -> ok(history(payload.conversationId(), payload.userId(), payload.limit()));
                 case "delete" -> ok(delete(payload.conversationId(), payload.userId()));
                 default -> DaemonCommandOutcome.failed("conversation: unknown op '" + op + "'");
             };
@@ -65,10 +73,13 @@ public class ConversationCommandHandler implements DaemonCommandHandler {
         }
     }
 
-    private Map<String, Object> history(String conversationId, String userId) {
+    private Map<String, Object> history(String conversationId, String userId, Integer requestedLimit) {
+        int limit = (requestedLimit == null || requestedLimit <= 0)
+                ? MAX_HISTORY_LIMIT
+                : Math.min(requestedLimit, MAX_HISTORY_LIMIT);
         List<Map<String, Object>> messages = new ArrayList<>();
         int msgOrder = 0;
-        for (ConversationMessageEntity entity : conversationStore.historyForUser(conversationId, userId)) {
+        for (ConversationMessageEntity entity : conversationStore.historyForUser(conversationId, userId, limit)) {
             Map<String, Object> message = new LinkedHashMap<>();
             // The daemon owns the thread, so its row order IS the message order — stamp it so the
             // chat can order/anchor rows exactly as the live updates did.
@@ -115,5 +126,5 @@ public class ConversationCommandHandler implements DaemonCommandHandler {
      * @param userId scopes the operation to one person's messages. Sent by the backend for a user-originated
      * request; absent for engine-originated ones.
      */
-    record Payload(String op, String conversationId, String userId) { }
+    record Payload(String op, String conversationId, String userId, Integer limit) { }
 }

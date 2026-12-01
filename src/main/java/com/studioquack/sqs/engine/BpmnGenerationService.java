@@ -286,7 +286,7 @@ public class BpmnGenerationService {
         attachChildFailureListenerToEndEvents(process);
 
         byte[] xml = new BpmnXMLConverter().convertToXML(model);
-        String result = new String(xml, StandardCharsets.UTF_8);
+        String result = new String(xml, StandardCharsets.UTF_8).replace("\0", "");
         // At INFO: this is the only place that can answer "why was my node never dispatched?" — the
         // run logs can only show what the generated process contains, so the shape has to be recorded
         // at deploy time, once, rather than inferred from an absence later.
@@ -983,12 +983,16 @@ public class BpmnGenerationService {
                 || "event.based.gateway".equalsIgnoreCase(bpmnType);
     }
 
-    /** Escapes {@code '} inside a JUEL single-quoted literal (branch target id). */
+    /** Escapes {@code \} and {@code '}, and strips CR/LF/NUL inside a JUEL single-quoted literal (branch target id). */
     private String escapeJuelSingleQuoted(String value) {
         if (value == null) {
             return "";
         }
-        return value.replace("'", "\\'");
+        return value.replace("\\", "\\\\")
+                .replace("'", "\\'")
+                .replace("\r", "")
+                .replace("\n", "")
+                .replace("\0", "");
     }
 
     /** The only legal targets of an event-based gateway (BPMN: intermediate catch events). */

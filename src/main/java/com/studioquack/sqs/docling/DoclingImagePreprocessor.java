@@ -5,11 +5,14 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import javax.imageio.ImageIO;
+import javax.imageio.ImageReader;
+import javax.imageio.stream.ImageInputStream;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.util.Iterator;
 import java.util.Locale;
 import java.util.Set;
 
@@ -29,6 +32,12 @@ public class DoclingImagePreprocessor {
      * roughly quadratically.
      */
     public static final int DEFAULT_MAX_IMAGE_LONG_EDGE_PX = 1800;
+
+    /**
+     * Hard header-level decompression bomb ceiling (64 megapixels ~ 256 MiB RGBA peak) checked via
+     * {@link ImageReader} before {@link ImageIO#read} allocates a raster in JVM heap.
+     */
+    public static final long MAX_IMAGE_PIXELS = 64_000_000L;
 
     private static final Set<String> IMAGE_EXTENSIONS = Set.of(
             "gif", "png", "jpg", "jpeg", "webp", "bmp", "tiff", "tif");
@@ -51,8 +60,21 @@ public class DoclingImagePreprocessor {
         if (bytes == null || !isImage(filename, mimeType)) {
             return new PreparedDocument(bytes, filename, mimeType);
         }
-        // 0 / negative disables — ops escape hatch when a site needs native resolution.
-        if (maxImageLongEdgePx <= 0) {
+
+        // Inspect header dimensions BEFORE allocating a raster so decompression bombs fail cleanly.
+        int[] dims = probeHeaderDimensions(bytes, filename, mimeType);
+        if (dims != null) {
+            int headerW = dims[0];
+            int headerH = dims[1];
+            if (headerW <= 0 || headerH <= 0 || (long) headerW * (long) headerH > MAX_IMAGE_PIXELS) {
+                throw new DoclingConversionException("image dimensions " + headerW + "x" + headerH
+                        + " exceed the " + MAX_IMAGE_PIXELS + "-pixel safety limit");
+            }
+            // 0 / negative disables downscaling; under-ceiling bitmaps keep original bytes without raster decode.
+            if (maxImageLongEdgePx <= 0 || Math.max(headerW, headerH) <= maxImageLongEdgePx) {
+                return new PreparedDocument(bytes, filename, mimeType);
+            }
+        } else if (maxImageLongEdgePx <= 0) {
             return new PreparedDocument(bytes, filename, mimeType);
         }
 
@@ -118,6 +140,35 @@ public class DoclingImagePreprocessor {
             log.warn("docling: image resize failed; posting original bytes (name={}, size={}, mime={}): {}",
                     filename, bytes.length, mimeType, e.toString());
             return new PreparedDocument(bytes, filename, mimeType);
+        }
+    }
+
+    /**
+     * Reads image dimensions from header metadata without decoding pixel rasters.
+     * Returns {@code null} when no {@link ImageReader} recognizes the stream or the header is corrupt.
+     */
+    private static int[] probeHeaderDimensions(byte[] bytes, String filename, String mimeType) {
+        try (ImageInputStream iis = ImageIO.createImageInputStream(new ByteArrayInputStream(bytes))) {
+            if (iis == null) {
+                return null;
+            }
+            Iterator<ImageReader> readers = ImageIO.getImageReaders(iis);
+            if (!readers.hasNext()) {
+                return null;
+            }
+            ImageReader reader = readers.next();
+            try {
+                reader.setInput(iis, true, true);
+                int w = reader.getWidth(0);
+                int h = reader.getHeight(0);
+                return new int[] { w, h };
+            } finally {
+                reader.dispose();
+            }
+        } catch (Exception e) {
+            log.warn("docling: image header probe failed (name={}, size={}, mime={}): {}",
+                    filename, bytes.length, mimeType, e.toString());
+            return null;
         }
     }
 

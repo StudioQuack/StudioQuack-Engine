@@ -2,6 +2,8 @@ package com.studioquack.sqs.execution.transform;
 
 import com.studioquack.sqs.files.ClientFileStore;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -15,6 +17,9 @@ import java.util.Set;
  */
 public final class FileRefSanitizer {
 
+    /** Max nesting depth walked before stopping recursion (prevents StackOverflowError). */
+    public static final int MAX_DEPTH = 32;
+
     /** Inline file payload aliases — ContentBlocks / LLM helpers disagree on the key name. */
     private static final Set<String> INLINE_FILE_PAYLOAD_KEYS =
             Set.of("data", "content", "base64", "b64", "bytes");
@@ -23,33 +28,81 @@ public final class FileRefSanitizer {
     }
 
     /**
-     * Walk maps/lists and strip inline file payloads from ContentBlocks that already carry an
-     * {@code sq-file:} ref (or {@code source=sq-file}). Mutates in place.
+     * Walk maps/lists up to {@link #MAX_DEPTH} and strip inline file payloads from ContentBlocks
+     * that already carry an {@code sq-file:} ref. Mutates mutable containers in place and falls
+     * back to copy-on-write when encountering unmodifiable maps or lists.
      */
-    @SuppressWarnings("unchecked")
     public static Object stripInlineFileBytes(Object node) {
-        if (node instanceof Map<?, ?>) {
-            Map<String, Object> map = (Map<String, Object>) node;
-            for (Map.Entry<String, Object> e : map.entrySet()) {
-                Object stripped = stripInlineFileBytes(e.getValue());
-                if (stripped != e.getValue()) {
-                    e.setValue(stripped);
-                }
-            }
-            if (isFileRefContentBlock(map)) {
-                stripFilePayloadKeys(map);
-            }
-            return map;
+        return stripInlineFileBytes(node, 0);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Object stripInlineFileBytes(Object node, int depth) {
+        if (node == null || depth > MAX_DEPTH) {
+            return node;
         }
-        if (node instanceof List<?>) {
-            List<Object> list = (List<Object>) node;
-            for (int i = 0; i < list.size(); i++) {
-                Object stripped = stripInlineFileBytes(list.get(i));
-                if (stripped != list.get(i)) {
-                    list.set(i, stripped);
+        if (node instanceof Map<?, ?> rawMap) {
+            Map<String, Object> map = (Map<String, Object>) rawMap;
+            Map<String, Object> copy = null;
+            if (depth < MAX_DEPTH) {
+                List<Map.Entry<String, Object>> snapshot = new ArrayList<>(map.entrySet());
+                for (Map.Entry<String, Object> e : snapshot) {
+                    Object curVal = e.getValue();
+                    Object stripped = stripInlineFileBytes(curVal, depth + 1);
+                    if (stripped != curVal) {
+                        if (copy != null) {
+                            copy.put(e.getKey(), stripped);
+                        } else {
+                            try {
+                                e.setValue(stripped);
+                            } catch (UnsupportedOperationException uoe) {
+                                copy = new LinkedHashMap<>(map);
+                                copy.put(e.getKey(), stripped);
+                            }
+                        }
+                    }
                 }
             }
-            return list;
+            Map<String, Object> target = copy != null ? copy : map;
+            if (isFileRefContentBlock(target)) {
+                if (copy != null) {
+                    stripFilePayloadKeys(copy);
+                    return copy;
+                }
+                try {
+                    stripFilePayloadKeys(map);
+                    return map;
+                } catch (UnsupportedOperationException uoe) {
+                    copy = new LinkedHashMap<>(map);
+                    stripFilePayloadKeys(copy);
+                    return copy;
+                }
+            }
+            return target;
+        }
+        if (node instanceof List<?> rawList) {
+            if (depth >= MAX_DEPTH) {
+                return rawList;
+            }
+            List<Object> list = (List<Object>) rawList;
+            List<Object> copy = null;
+            for (int i = 0; i < list.size(); i++) {
+                Object curElem = list.get(i);
+                Object stripped = stripInlineFileBytes(curElem, depth + 1);
+                if (stripped != curElem) {
+                    if (copy != null) {
+                        copy.set(i, stripped);
+                    } else {
+                        try {
+                            list.set(i, stripped);
+                        } catch (UnsupportedOperationException uoe) {
+                            copy = new ArrayList<>(list);
+                            copy.set(i, stripped);
+                        }
+                    }
+                }
+            }
+            return copy != null ? copy : list;
         }
         return node;
     }

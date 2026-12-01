@@ -31,15 +31,17 @@ public final class ShExec {
 
     /**
      * A {@code sh -c} wrapper (single quotes only — Windows-safe) that base64-plants {@code script} at
-     * a per-exec {@code /tmp} path ({@code $$} = the wrapper shell's PID, so concurrent execs into the
-     * same long-lived instance never collide) and runs it with the exec's own stdin — for scripts that
-     * read a payload from stdin, where {@code sh -s} would eat the payload as program source. The
-     * planted file is removed afterwards; the script's exit code propagates.
+     * an unpredictable mode-0600 {@code mktemp /tmp/sq.XXXXXX} path (refusing pre-created symlinks in
+     * long-lived containers) and runs it with the exec's own stdin — for scripts that read a payload
+     * from stdin, where {@code sh -s} would eat the payload as program source. Starts with the
+     * canonical {@code printf %s '<b64>'} prefix, removes the temp file afterwards, and propagates
+     * the script's exit code.
      */
     public static String plantAndRun(String script, String fileStem) {
-        String path = "/tmp/" + fileStem + ".$$.sh";
-        return plantPrefix(script, path)
-                + " && sh " + path + "; rc=$?; rm -f " + path + "; exit $rc";
+        String b64 = Base64.getEncoder().encodeToString(script.getBytes(StandardCharsets.UTF_8));
+        return "printf %s '" + b64 + "' >/dev/null && umask 077 && f=$(mktemp /tmp/sq.XXXXXX)"
+                + " && printf %s '" + b64 + "' | base64 -d > $f"
+                + " && sh $f; rc=$?; rm -f $f; exit $rc";
     }
 
     /**

@@ -196,11 +196,29 @@ public final class PodmanNetnsTarget {
                 .append("  eval \"k=\\$k$i\"\n")
                 .append("  case $k in\n")
                 .append("    check) if [ $rc -eq 0 ]; then i=$((i+1)); fi ;;\n")
-                .append("    plain) if [ $rc -ne 0 ]; then\n")
+                .append("    tol) ;;\n")
+                .append("    create) if [ $rc -ne 0 ]; then\n")
                 .append("        case $(printf '%s' \"$err\" | tr 'A-Z' 'a-z') in\n")
-                .append("          *exist*|*already*) ;;\n")
+                .append("          *\"already exists\"*|*\"file exists\"*) ;;\n")
                 .append("          *) printf '").append(FAIL_MARK).append("%s ' $i; printf '%s\\n' \"$err\" | head -n 1; exit 0 ;;\n")
                 .append("        esac\n")
+                .append("      fi ;;\n")
+                .append("    delete) if [ $rc -ne 0 ]; then\n")
+                .append("        case $(printf '%s' \"$err\" | tr 'A-Z' 'a-z') in\n")
+                .append("          *\"bad rule\"*|*\"no chain/target/match\"*|*\"does not exist\"*) ;;\n")
+                .append("          *) printf '").append(FAIL_MARK).append("%s ' $i; printf '%s\\n' \"$err\" | head -n 1; exit 0 ;;\n")
+                .append("        esac\n")
+                .append("      fi ;;\n")
+                .append("    insert) if [ $rc -ne 0 ]; then\n")
+                .append("        low=$(printf '%s' \"$err\" | tr 'A-Z' 'a-z')\n")
+                .append("        case \"$low\" in\n")
+                .append("          *\"does not exist\"*) printf '").append(FAIL_MARK).append("%s ' $i; printf '%s\\n' \"$err\" | head -n 1; exit 0 ;;\n")
+                .append("          *\"file exists\"*|*\"already exists\"*) ;;\n")
+                .append("          *) printf '").append(FAIL_MARK).append("%s ' $i; printf '%s\\n' \"$err\" | head -n 1; exit 0 ;;\n")
+                .append("        esac\n")
+                .append("      fi ;;\n")
+                .append("    *) if [ $rc -ne 0 ]; then\n")
+                .append("        printf '").append(FAIL_MARK).append("%s ' $i; printf '%s\\n' \"$err\" | head -n 1; exit 0\n")
                 .append("      fi ;;\n")
                 .append("  esac\n")
                 .append("  i=$((i+1))\n")
@@ -209,16 +227,30 @@ public final class PodmanNetnsTarget {
         return s.toString();
     }
 
-    /** check | tol (ip rule del) | plain — the same split as the manager's isCheck / toleratedFailure. */
+    /** Verb-keyed failure policy matching {@link SandboxEgressManager#toleratedFailure}. */
     private static String kind(List<String> cmd) {
         List<String> bare = cmd.size() >= 2 && "sudo".equals(cmd.get(0)) ? cmd.subList(2, cmd.size()) : cmd;
+        if (bare.isEmpty()) {
+            return "strict";
+        }
         if (bare.contains("-C")) {
             return "check";
         }
         if (bare.contains("rule") && bare.contains("del")) {
             return "tol";
         }
-        return "plain";
+        boolean ipset = bare.get(0).contains("ipset");
+        if (bare.contains("-N") || (ipset && bare.contains("create"))) {
+            return "create";
+        }
+        if (bare.contains("-D") || bare.contains("-F") || bare.contains("-X")
+                || (ipset && (bare.contains("destroy") || bare.contains("flush") || bare.contains("del")))) {
+            return "delete";
+        }
+        if (bare.contains("-A") || bare.contains("-I") || (ipset && bare.contains("add"))) {
+            return "insert";
+        }
+        return "strict";
     }
 
     private CliRunner.Result runScript(String script) {

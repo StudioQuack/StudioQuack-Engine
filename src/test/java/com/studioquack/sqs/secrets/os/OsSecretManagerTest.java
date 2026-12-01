@@ -146,4 +146,40 @@ class OsSecretManagerTest {
         assertEquals("machine-file", mgr.name(),
                 "auto must never land on the reboot-volatile kernel keyring when a machine-id exists");
     }
+
+    @Test
+    void macos_interactive_command_escapes_tokens_and_keeps_secret_off_argv() {
+        String cmd = MacKeychainSecretManager.buildInteractiveAddCommand(
+                "com.studioquack.\"svc\"", "acct\\1", "dGVzdA==");
+        assertEquals("add-generic-password -a \"acct\\\\1\" -s \"com.studioquack.\\\"svc\\\"\" -U -w \"dGVzdA==\"\n",
+                cmd);
+        assertEquals(null, MacKeychainSecretManager.buildInteractiveAddCommand("svc\ninj", "acct", "dGVzdA=="));
+    }
+
+    @Test
+    void macos_get_distinguishes_not_found_44_from_unavailable_keychain() {
+        MacKeychainSecretManager notFoundMgr = new MacKeychainSecretManager() {
+            @Override
+            protected CliRunner.Result run(java.util.List<String> argv) {
+                return new CliRunner.Result(44, "", "SecKeychainSearchCopyNext: The specified item could not be found.", false, 5L);
+            }
+        };
+        assertEquals(Optional.empty(), notFoundMgr.get("svc", "acct"));
+
+        MacKeychainSecretManager lockedMgr = new MacKeychainSecretManager() {
+            @Override
+            protected CliRunner.Result run(java.util.List<String> argv) {
+                return new CliRunner.Result(36, "", "User interaction is not allowed.", false, 5L);
+            }
+        };
+        assertThrows(SecretStoreUnavailableException.class, () -> lockedMgr.get("svc", "acct"));
+    }
+
+    @Test
+    void windows_dpapi_scripts_never_interpolate_paths() {
+        assertTrue(WindowsCredentialSecretManager.PUT_SCRIPT.contains("$env:SQ_DPAPI_TMP"));
+        assertTrue(WindowsCredentialSecretManager.PUT_SCRIPT.contains("$env:SQ_DPAPI_DEST"));
+        assertTrue(WindowsCredentialSecretManager.GET_SCRIPT.contains("$env:SQ_DPAPI_DEST"));
+        assertTrue(WindowsCredentialSecretManager.DELETE_SCRIPT.contains("$env:SQ_DPAPI_DEST"));
+    }
 }

@@ -43,34 +43,35 @@ public final class BespokeFilePaths {
             throw new IllegalArgumentException("templateId must not be blank");
         }
         String tid = templateId.trim();
-        if (tid.isEmpty() || !TEMPLATE_ID_PATTERN.matcher(tid).matches()) {
+        if (tid.isEmpty() || ".".equals(tid) || "..".equals(tid) || tid.contains("..")
+                || !TEMPLATE_ID_PATTERN.matcher(tid).matches()) {
             throw new IllegalArgumentException(
-                    "templateId must match ^[A-Za-z0-9._-]{1,64}$");
+                    "templateId must match ^[A-Za-z0-9._-]{1,64}$ and must not be '.' or contain '..'");
         }
         return tid;
     }
 
     /**
-     * Require a basename-only file name. Refuses blank, {@code /}, {@code \}, and {@code.} outright — never strips
-     * path components to "fix" a bad name.
+     * Require a basename-only file name. Refuses blank, {@code /}, {@code \}, {@code .}, and {@code ..} outright —
+     * never strips path components to "fix" a bad name.
      */
     public static String requireBasename(String name) {
         if (name == null || name.isBlank()) {
             throw new IllegalArgumentException("bespoke file name must not be blank");
         }
         // Do not strip: reject the original string if it contains forbidden sequences.
-        if (name.contains("/") || name.contains("\\") || name.contains("..")) {
+        if (".".equals(name) || name.contains("/") || name.contains("\\") || name.contains("..")) {
             throw new IllegalArgumentException(
-                    "bespoke file name must be a basename (no '/', '\\', or '..')");
+                    "bespoke file name must be a basename (no '/', '\\', '.', or '..')");
         }
         String n = name.trim();
-        if (n.isEmpty()) {
-            throw new IllegalArgumentException("bespoke file name must not be blank");
+        if (n.isEmpty() || ".".equals(n)) {
+            throw new IllegalArgumentException("bespoke file name must not be blank or '.'");
         }
         // Re-check after trim in case whitespace-only slipped past isBlank edge cases.
         if (n.contains("/") || n.contains("\\") || n.contains("..")) {
             throw new IllegalArgumentException(
-                    "bespoke file name must be a basename (no '/', '\\', or '..')");
+                    "bespoke file name must be a basename (no '/', '\\', '.', or '..')");
         }
         return n;
     }
@@ -90,25 +91,18 @@ public final class BespokeFilePaths {
     }
 
     /**
-     * True when the instance is platform-managed Docling and must refuse bespoke-file ops. Matches instance id
-     * {@code docling} (ignore case) or an image ref whose normalised lowercase form (with {@code /} → {@code -})
-     * contains {@code docling-serve}.
+     * True when the instance is platform-managed ({@code docling} or {@code sq-builtin-node-library})
+     * and must refuse external bespoke-file/exec/shell/image mutation ops.
      */
     public static boolean isPlatformManaged(StatefulInstance inst) {
-        if (inst == null) {
-            return false;
-        }
-        String instanceId = inst.instanceId();
-        if (instanceId != null
-                && PLATFORM_DOCLING_INSTANCE_ID.equalsIgnoreCase(instanceId.trim())) {
-            return true;
-        }
-        String imageRef = inst.imageRef();
-        if (imageRef == null || imageRef.isBlank()) {
-            return false;
-        }
-        String normalised = imageRef.toLowerCase(Locale.ROOT).replace('/', '-');
-        return normalised.contains(PLATFORM_DOCLING_IMAGE_MARKER);
+        return inst != null && inst.isPlatformManaged();
+    }
+
+    /**
+     * True when {@code instanceId} or {@code imageRef} names a platform-managed instance or image.
+     */
+    public static boolean isPlatformManaged(String instanceId, String imageRef) {
+        return StatefulInstance.isPlatformManagedInstance(instanceId, imageRef);
     }
 
     /**

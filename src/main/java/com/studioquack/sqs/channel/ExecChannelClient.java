@@ -5,9 +5,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
@@ -16,6 +18,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
@@ -43,10 +48,16 @@ public class ExecChannelClient {
     private final long pullWaitMs;
     private final long dedupTtlMs;
 
+    static final int MAX_SSE_FRAME_CHARS = 16 * 1024 * 1024;
+    private static final int MAX_CONCURRENT_SSE_DISPATCHES = 64;
+
     /**
      * DispatchId → claimed-at ms, for de-dup across SSE + poll re-delivery.
      */
     private final ConcurrentHashMap<String, Long> inflight = new ConcurrentHashMap<>();
+    private final ExecutorService sseDispatchWorkers = Executors.newThreadPerTaskExecutor(
+            Thread.ofVirtual().name("sqs-exec-sse-dispatch-", 0).factory());
+    private final Semaphore sseDispatchPermits = new Semaphore(MAX_CONCURRENT_SSE_DISPATCHES);
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile Thread loopThread;
 
@@ -158,7 +169,7 @@ public class ExecChannelClient {
      * {@code POST …/exec-results/{dispatchId}} with the delivery-token header.
      */
     public void postResult(DispatchEvent ev, String resultJson) {
-        String url = environmentBaseSupplier.get() + "/exec-results/" + ev.dispatchId();
+        String url = environmentBaseSupplier.get() + "/exec-results/" + encodePathSegment(ev.dispatchId());
         postWithToken(url, ev.deliveryToken(), resultJson == null ? "{}" : resultJson, "result");
     }
 
@@ -166,7 +177,7 @@ public class ExecChannelClient {
      * {@code POST …/exec-results/{dispatchId}/error} with {@code {error}}.
      */
     public void postError(DispatchEvent ev, String message) {
-        String url = environmentBaseSupplier.get() + "/exec-results/" + ev.dispatchId() + "/error";
+        String url = environmentBaseSupplier.get() + "/exec-results/" + encodePathSegment(ev.dispatchId()) + "/error";
         String body;
         try {
             body = mapper.writeValueAsString(Map.of("error", message == null ? "" : message));
@@ -174,6 +185,13 @@ public class ExecChannelClient {
             body = "{\"error\":\"\"}";
         }
         postWithToken(url, ev.deliveryToken(), body, "error");
+    }
+
+    private static String encodePathSegment(String value) {
+        if (value == null) {
+            return "";
+        }
+        return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
     private void postWithToken(String url, String deliveryToken, String body, String kind) {
@@ -216,7 +234,7 @@ public class ExecChannelClient {
     public boolean openSseOnce() throws Exception {
         String url = environmentBaseSupplier.get() + "/exec-channel";
         if (instanceId != null && !instanceId.isBlank()) {
-            url += "?instanceId=" + instanceId;
+            url += "?instanceId=" + URLEncoder.encode(instanceId, StandardCharsets.UTF_8);
         }
         HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url))
                 .timeout(Duration.ofMillis(sseIdleWindowMs + 30_000L))
@@ -242,12 +260,14 @@ public class ExecChannelClient {
             resolver.reportResponse(resp.statusCode());
         }
         if (!ChannelHttp.isOk(resp.statusCode())) {
+            closeStreamQuietly(resp.body());
             throw new ExecChannelException("exec-channel SSE: status " + resp.statusCode(),
                     resp.statusCode());
         }
         boolean gotWork = false;
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(resp.body(), StandardCharsets.UTF_8))) {
+        try (InputStream rawBody = resp.body();
+             BufferedReader reader = new BufferedReader(
+                     new InputStreamReader(rawBody, StandardCharsets.UTF_8))) {
             String event;
             String data;
             Frame frame;
@@ -262,13 +282,47 @@ public class ExecChannelClient {
                     case "dispatch-job" -> {
                         DispatchEvent ev = mapper.readValue(data, DispatchEvent.class);
                         gotWork = true;
-                        handleDispatch(ev);
+                        dispatchAsyncOffSse(ev);
                     }
                     default -> log.debug("channel/exec: unknown SSE event '{}'", event);
                 }
             }
         }
         return gotWork;
+    }
+
+    private void dispatchAsyncOffSse(DispatchEvent ev) {
+        boolean accepted = false;
+        if (!sseDispatchPermits.tryAcquire()) {
+            log.warn("channel/exec: SSE dispatch pool saturated ({}) — leaving dispatchId={} for poll redelivery",
+                    MAX_CONCURRENT_SSE_DISPATCHES, ev == null ? null : ev.dispatchId());
+            return;
+        }
+        try {
+            sseDispatchWorkers.execute(() -> {
+                Thread.currentThread().setContextClassLoader(ExecChannelClient.class.getClassLoader());
+                try {
+                    handleDispatch(ev);
+                } finally {
+                    sseDispatchPermits.release();
+                }
+            });
+            accepted = true;
+        } finally {
+            if (!accepted) {
+                sseDispatchPermits.release();
+            }
+        }
+    }
+
+    private static void closeStreamQuietly(InputStream in) {
+        if (in != null) {
+            try {
+                in.close();
+            } catch (IOException ignored) {
+                // best-effort cleanup on non-2xx SSE open
+            }
+        }
     }
 
     /**
@@ -294,6 +348,7 @@ public class ExecChannelClient {
         if (t != null) {
             t.interrupt();
         }
+        sseDispatchWorkers.shutdownNow();
     }
 
     /** Transient error retry ladder: 2s → 4s → 8s → 16s → 30s (fast recovery, never a 1s flood). */
@@ -386,18 +441,23 @@ public class ExecChannelClient {
     }
 
     /**
-     * Reads one SSE frame (blank-line-delimited); returns null at end of stream.
+     * Reads one SSE frame (blank-line-delimited), bounded at {@link #MAX_SSE_FRAME_CHARS}; returns null at EOF.
      */
-    private Frame readFrame(BufferedReader reader) throws Exception {
+    Frame readFrame(BufferedReader reader) throws Exception {
         String event = null;
         List<String> dataLines = new ArrayList<>();
+        int totalChars = 0;
         String line;
-        while ((line = reader.readLine()) != null) {
+        while ((line = readBoundedLine(reader, MAX_SSE_FRAME_CHARS - totalChars)) != null) {
             if (line.isEmpty()) {
                 if (event == null && dataLines.isEmpty()) {
                     continue; // Skip leading blank lines
                 }
                 break;
+            }
+            totalChars += line.length();
+            if (totalChars > MAX_SSE_FRAME_CHARS) {
+                throw new IOException("exec-channel SSE frame exceeded " + MAX_SSE_FRAME_CHARS + " chars");
             }
             if (line.startsWith(":")) {
                 continue; // Comment / keepalive
@@ -407,7 +467,6 @@ public class ExecChannelClient {
             } else if (line.startsWith("data:")) {
                 dataLines.add(line.substring("data:".length()).trim());
             }
-            // Id:/retry: ignored
         }
         if (line == null && event == null && dataLines.isEmpty()) {
             return null;
@@ -415,7 +474,31 @@ public class ExecChannelClient {
         return new Frame(event == null ? "message" : event, String.join("\n", dataLines));
     }
 
-    private record Frame(String event, String data) {
+    private static String readBoundedLine(BufferedReader reader, int maxChars) throws IOException {
+        if (maxChars < 0) {
+            throw new IOException("exec-channel SSE frame exceeded " + MAX_SSE_FRAME_CHARS + " chars");
+        }
+        StringBuilder sb = new StringBuilder();
+        while (true) {
+            int ch = reader.read();
+            if (ch == -1) {
+                return sb.isEmpty() ? null : sb.toString();
+            }
+            if (ch == '\n') {
+                int len = sb.length();
+                if (len > 0 && sb.charAt(len - 1) == '\r') {
+                    sb.setLength(len - 1);
+                }
+                return sb.toString();
+            }
+            if (sb.length() >= maxChars) {
+                throw new IOException("exec-channel SSE line exceeded " + MAX_SSE_FRAME_CHARS + " chars");
+            }
+            sb.append((char) ch);
+        }
+    }
+
+    record Frame(String event, String data) {
     }
 
     /**

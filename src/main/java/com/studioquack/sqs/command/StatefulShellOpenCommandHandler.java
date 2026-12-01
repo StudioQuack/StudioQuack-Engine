@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studioquack.sqs.channel.command.DaemonCommand;
 import com.studioquack.sqs.channel.command.DaemonCommandHandler;
 import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
+import com.studioquack.sqs.channel.config.SqsChannelProperties;
 import com.studioquack.sqs.sandbox.stateful.OciCli;
 import com.studioquack.sqs.sandbox.stateful.StatefulInstance;
 import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager;
@@ -12,6 +13,7 @@ import com.studioquack.sqs.sandbox.stateful.shell.StatefulShellSessionManager;
 import com.studioquack.sqs.sandbox.stateful.shell.StatefulShellSessionManager.OpenResult;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.LinkedHashMap;
@@ -38,6 +40,13 @@ public class StatefulShellOpenCommandHandler implements DaemonCommandHandler {
     private final StatefulShellSessionManager shellSessions;
     private final OciCli cli;
 
+    private SqsChannelProperties channel;
+
+    @Autowired(required = false)
+    public void setChannelProperties(SqsChannelProperties channel) {
+        this.channel = channel;
+    }
+
     @Override
     public String type() {
         return TYPE;
@@ -52,14 +61,24 @@ public class StatefulShellOpenCommandHandler implements DaemonCommandHandler {
             return DaemonCommandOutcome.failed("stateful-shell-open: malformed payload: " + message(parse));
         }
 
-        String envId = text(payload, "envId");
+        final String envId;
+        try {
+            envId = CommandEnvGuard.resolveAndVerifyEnvId(
+                    text(payload, "envId"), channel == null ? null : channel.getEnvId());
+        } catch (IllegalArgumentException mismatch) {
+            return DaemonCommandOutcome.failed("stateful-shell-open: " + mismatch.getMessage());
+        }
         String instanceId = text(payload, "instanceId");
+        String imageRef = text(payload, "imageRef");
         String sessionId = text(payload, "sessionId");
         if (sessionId == null || sessionId.isBlank()) {
             return DaemonCommandOutcome.failed("stateful-shell-open: payload missing 'sessionId'");
         }
         if (instanceId == null || instanceId.isBlank()) {
             return DaemonCommandOutcome.failed("stateful-shell-open: payload missing 'instanceId'");
+        }
+        if (StatefulInstance.isPlatformManagedInstance(instanceId, imageRef)) {
+            return DaemonCommandOutcome.failed("stateful-shell-open: platform-managed instance refused");
         }
 
         int cols = payload.path("cols").asInt(80);
@@ -69,6 +88,9 @@ public class StatefulShellOpenCommandHandler implements DaemonCommandHandler {
         if (inst == null) {
             return DaemonCommandOutcome.failed(
                     "stateful-shell-open: unknown instanceId " + instanceId);
+        }
+        if (inst.isPlatformManaged()) {
+            return DaemonCommandOutcome.failed("stateful-shell-open: platform-managed instance refused");
         }
 
         OpenResult result = shellSessions.open(envId, instanceId, sessionId, cols, rows, inst, cli);

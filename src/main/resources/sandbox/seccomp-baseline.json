@@ -65,7 +65,15 @@
         "userfaultfd",
         "ustat",
         "vm86",
-        "vm86old"
+        "vm86old",
+        "chroot",
+        "setns",
+        "fsopen",
+        "fsmount",
+        "fsconfig",
+        "mount_setattr",
+        "fspick",
+        "quotactl_fd"
       ],
       "action": "SCMP_ACT_ERRNO",
       "errnoRet": 1,

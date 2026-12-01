@@ -55,41 +55,34 @@ public class OsKeychainContextKeyProvider implements ContextKeyProvider {
     }
 
     @Override
-    public String contextEncryptionKeyBase64() {
+    public synchronized String contextEncryptionKeyBase64() {
         if (resolved) {
             return StringUtils.isEmpty(cachedKey) ? null : cachedKey;
         }
-        String key = resolve();
-        this.cachedKey = key == null ? "" : key;
-        this.resolved = true;
-        return key;
-    }
-
-    private String resolve() {
-        // OS secret manager: fetch, creating on first run.
-        if (osSecretManager != null && osSecretManager.available()) {
-            String service = contextService();
-            String account = props.getAccount();
-            try {
-                Optional<String> existing = osSecretManager.get(service, account);
-                if (existing.isPresent() && StringUtils.isNotBlank(existing.get())) {
-                    return existing.get();
-                }
-                String fresh = newKeyBase64();
-                osSecretManager.put(service, account, fresh);
-                log.info("execution_context at-rest key CREATED on first run in OS secret manager '{}' "
-                        + "(service={} account={}).", osSecretManager.name(), service, account);
-                return fresh;
-            } catch (RuntimeException e) {
-                // OsSecretException (a RuntimeException) and any CLI/IO error land here.
-                log.warn("execution_context at-rest key custody via OS secret manager '{}' failed "
-                        + "({}); at-rest encryption will stay DISABLED (plaintext) this boot.",
-                        osSecretManager.name(), e.getMessage());
-                return null;
-            }
+        if (osSecretManager == null || !osSecretManager.available()) {
+            this.cachedKey = "";
+            this.resolved = true;
+            return null;
         }
-        // No custody available → disabled.
-        return null;
+        String service = contextService();
+        String account = props.getAccount();
+        // Distinguish "genuinely absent" (Optional.empty()) from transient store/keychain errors
+        // (SecretStoreUnavailableException / OsSecretException): never cache "" or overwrite the
+        // existing key when get() or put() throws.
+        Optional<String> existing = osSecretManager.get(service, account);
+        if (existing.isPresent() && StringUtils.isNotBlank(existing.get())) {
+            String key = existing.get().trim();
+            this.cachedKey = key;
+            this.resolved = true;
+            return key;
+        }
+        String fresh = newKeyBase64();
+        osSecretManager.put(service, account, fresh);
+        log.info("execution_context at-rest key CREATED on first run in OS secret manager '{}' "
+                + "(service={} account={}).", osSecretManager.name(), service, account);
+        this.cachedKey = fresh;
+        this.resolved = true;
+        return fresh;
     }
 
     private String contextService() {

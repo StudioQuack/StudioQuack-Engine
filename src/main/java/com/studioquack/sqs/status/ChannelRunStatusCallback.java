@@ -102,6 +102,7 @@ public class ChannelRunStatusCallback implements RunStatusCallback {
             log.debug("run-status[channel]: no sqs.backend.base-url — skipping push for {}", workflowExecutionId);
             return;
         }
+        boolean statusAcked = false;
         try {
             String url = outboundBaseHolder.currentEnvironmentBase(props.environmentBase(backendBaseUrl))
                     + "/runs/" + URLEncoder.encode(workflowExecutionId, StandardCharsets.UTF_8) + "/status";
@@ -114,6 +115,7 @@ public class ChannelRunStatusCallback implements RunStatusCallback {
                 log.warn("run-status[channel]: BE {} for workflowExecutionId={} status={} body={}",
                         resp.statusCode(), workflowExecutionId, status, ChannelHttp.trim(resp.body()));
             } else {
+                statusAcked = true;
                 log.debug("run-status[channel] workflowExecutionId={} status={} -> BE ok",
                         workflowExecutionId, status);
                 // BE now holds this run's terminal state — mark it reported so SQS can drop the local
@@ -133,9 +135,10 @@ public class ChannelRunStatusCallback implements RunStatusCallback {
             log.warn("run-status[channel]: push failed for workflowExecutionId={} status={}: {}",
                     workflowExecutionId, status, ex.toString());
         }
-        if (isTerminal(status)) {
-            // Files held for this run are inputs to its nodes, not history: once the run is over nothing can
-            // dispatch against them. Reclaimed when the run ends.
+        // Only reclaim RUN-scoped files immediately when logs are confirmed durable at the control
+        // plane; when logsDurable == false (or status POST failed), keep local files so local
+        // sandbox_log spill/file handles remain resolvable until LogRetentionEnforcer purges the run.
+        if (isTerminal(status) && logsDurable && statusAcked) {
             releaseRunFiles(workflowExecutionId);
         }
     }

@@ -37,7 +37,11 @@ public final class MeshPeerHttp {
             return;
         }
         this.meshCaPem = pem;
+        var previous = new java.util.ArrayList<>(byEnv.values());
         byEnv.clear();
+        for (HttpClient old : previous) {
+            shutdownQuietly(old);
+        }
     }
 
     public String meshCaPem() {
@@ -50,7 +54,18 @@ public final class MeshPeerHttp {
      * would otherwise keep failing on the same cached connections.
      */
     public void invalidate(String targetEnvId) {
-        byEnv.remove(targetEnvId == null ? "" : targetEnvId.trim());
+        HttpClient removed = byEnv.remove(targetEnvId == null ? "" : targetEnvId.trim());
+        shutdownQuietly(removed);
+    }
+
+    private static void shutdownQuietly(HttpClient client) {
+        if (client != null) {
+            try {
+                client.shutdown();
+            } catch (RuntimeException ignored) {
+                // Best-effort release of replaced HttpClient selector/connection pool.
+            }
+        }
     }
 
     public HttpClient clientFor(String targetEnvId) {

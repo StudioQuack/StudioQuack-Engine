@@ -1,6 +1,7 @@
 package com.studioquack.sqs.maintenance;
 
 import com.studioquack.sqs.engine.update.DaemonUpdateService;
+import com.studioquack.sqs.secrets.OwnerOnlyFiles;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -14,6 +15,7 @@ import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -70,8 +72,7 @@ public class DaemonRelauncher {
         String pid = Long.toString(ProcessHandle.current().pid());
         String port = Integer.toString(healthPort);
         if (isWindows()) {
-            Path script = Files.createTempFile("sqs-relaunch-", ".ps1");
-            Files.write(script, windowsScriptBytes());
+            Path script = createWindowsRelaunchScript(bootJar);
             Map<String, String> helperArgs = new LinkedHashMap<>();
             helperArgs.put("PidToWait", pid);
             helperArgs.put("TaskName", task);
@@ -111,6 +112,32 @@ public class DaemonRelauncher {
                 .start();
     }
 
+    /**
+     * Places the Windows relaunch script inside {@code <jarParentDir>/relaunch/sqs-relaunch-<uuid>.ps1}
+     * with owner/SYSTEM ACLs via {@link OwnerOnlyFiles} rather than shared {@code %TEMP%}, falling back
+     * to an owner-restricted temp subdirectory only if the jar parent directory is not writable.
+     */
+    static Path createWindowsRelaunchScript(Path bootJar) throws IOException {
+        byte[] scriptBytes = windowsScriptBytes();
+        Path jarParent = bootJar == null ? null : bootJar.toAbsolutePath().getParent();
+        if (jarParent != null) {
+            try {
+                Path relaunchDir = OwnerOnlyFiles.ensureOwnerOnlyDir(jarParent.resolve("relaunch"));
+                Path script = relaunchDir.resolve("sqs-relaunch-" + UUID.randomUUID() + ".ps1");
+                OwnerOnlyFiles.writeAtomic(script, scriptBytes);
+                return script;
+            } catch (IOException ex) {
+                log.warn("maintenance: jar parent {} not writable for relaunch script ({}); "
+                        + "using owner-only fallback directory", jarParent, ex.getMessage());
+            }
+        }
+        Path fallbackDir = OwnerOnlyFiles.ensureOwnerOnlyDir(
+                Path.of(System.getProperty("java.io.tmpdir", ".")).resolve("sqs-relaunch-" + UUID.randomUUID()));
+        Path script = fallbackDir.resolve("sqs-relaunch-" + UUID.randomUUID() + ".ps1");
+        OwnerOnlyFiles.writeAtomic(script, scriptBytes);
+        return script;
+    }
+
     private static boolean isWindows() {
         return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
     }
@@ -131,7 +158,10 @@ public class DaemonRelauncher {
         }
         Path out = null;
         try {
-            out = Files.createTempFile("sqs-relaunch-task-", ".log");
+            Path logDir = script.getParent() != null
+                    ? script.getParent()
+                    : Path.of(System.getProperty("java.io.tmpdir", "."));
+            out = OwnerOnlyFiles.createOwnerOnlyTempFile(logDir, "sqs-relaunch-task-", ".log", false);
             Process p = new ProcessBuilder("powershell.exe", "-NoProfile", "-NonInteractive",
                     "-ExecutionPolicy", "Bypass", "-EncodedCommand", encodeCommand(registration))
                     .redirectErrorStream(true)
@@ -390,6 +420,7 @@ public class DaemonRelauncher {
               }
             } finally {
               if ($SelfTask) { Unregister-ScheduledTask -TaskName $SelfTask -Confirm:$false }
+              if ($PSCommandPath) { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue }
             }
             """;
 }

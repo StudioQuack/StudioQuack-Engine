@@ -36,6 +36,7 @@ management:
 
 sqs:
   tier: base
+  data-dir: ${SQS_DATA_DIR:./data}
   # Control-plane base URL; HTTPS is required for non-loopback endpoints.
   backend:
     base-url: ${SQS_BE_BASE_URL:https://api.studioquack.com}
@@ -60,9 +61,9 @@ sqs:
     root: ${SQS_DEPS_DIR:${SQS_DATA_DIR:./data}/deps}
     install-memory-mb: ${SQS_DEPS_INSTALL_MEMORY_MB:2048}
     install-cpus: ${SQS_DEPS_INSTALL_CPUS:2}
-  # Client-side encrypted file store limits.
+  # Client-side encrypted file store limits (256 MiB ceiling; payloads > 8 MiB stream-encrypt to disk).
   files:
-    max-bytes: ${SQS_FILES_MAX_BYTES:2147483648}
+    max-bytes: ${SQS_FILES_MAX_BYTES:268435456}
     inline-threshold-bytes: ${SQS_FILES_INLINE_THRESHOLD_BYTES:1048576}
   # Cleanup settings for ephemeral workflow deployments.
   deployment:

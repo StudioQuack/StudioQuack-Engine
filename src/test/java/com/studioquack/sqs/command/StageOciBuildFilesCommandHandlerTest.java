@@ -97,6 +97,45 @@ class StageOciBuildFilesCommandHandlerTest {
         assertTrue(out.error().contains("bad.txt"), () -> out.error());
     }
 
+    @Test
+    void loadsKemIkmOnceAcrossEntireBatchAndEnforcesCaseInsensitiveContainerfile() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger kemLoads = new java.util.concurrent.atomic.AtomicInteger();
+        StageOciBuildFilesCommandHandler handler = new StageOciBuildFilesCommandHandler(mapper, contextStore, channel) {
+            @Override
+            byte[] loadKemIkm() {
+                kemLoads.incrementAndGet();
+                return com.studioquack.common.security.envelope.EnvelopeCrypto.ikmFromBearer("sqvm_test_bearer");
+            }
+        };
+
+        ObjectNode payload = mapper.createObjectNode();
+        payload.put("envId", ENV);
+        payload.put("buildId", BUILD_ID);
+        ArrayNode files = mapper.createArrayNode();
+        for (int i = 0; i < 4; i++) {
+            byte[] raw = ("file-" + i).getBytes(StandardCharsets.UTF_8);
+            com.studioquack.common.security.envelope.SecureEnvelope sealed =
+                    com.studioquack.common.security.envelope.EnvelopeCrypto.seal(
+                            com.studioquack.common.security.envelope.EnvelopeCrypto.ikmFromBearer("sqvm_test_bearer"),
+                            com.studioquack.common.security.envelope.Direction.BE_TO_AGENT,
+                            ENV,
+                            StageOciBuildFileCommandHandler.AAD_OCI_BUILD_STAGE,
+                            raw);
+            String sha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(raw));
+            ObjectNode f = mapper.createObjectNode();
+            f.put("path", "f" + i + ".txt");
+            f.put("sizeBytes", raw.length);
+            f.put("sha256", sha);
+            f.set("content", mapper.valueToTree(sealed));
+            files.add(f);
+        }
+        payload.set("files", files);
+
+        DaemonCommandOutcome out = handler.handle(cmd(payload));
+        assertTrue(out.succeeded(), () -> out.error());
+        assertEquals(1, kemLoads.get(), "kemIkm must be loaded from disk once per batch, not once per file");
+    }
+
     // --- helpers -----------------------------------------------------------
 
     private StageOciBuildFilesCommandHandler handlerWithFixedUnseal() {

@@ -5,11 +5,13 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studioquack.sqs.channel.command.DaemonCommand;
 import com.studioquack.sqs.channel.command.DaemonCommandHandler;
 import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
+import com.studioquack.sqs.channel.config.SqsChannelProperties;
 import com.studioquack.sqs.sandbox.stateful.OciCli;
 import com.studioquack.sqs.sandbox.stateful.StatefulInstance;
 import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
@@ -37,6 +39,13 @@ public class StatefulInstanceDeleteFileCommandHandler implements DaemonCommandHa
     private final StatefulInstanceManager manager;
     private final OciCli cli;
 
+    private SqsChannelProperties channel;
+
+    @Autowired(required = false)
+    public void setChannelProperties(SqsChannelProperties channel) {
+        this.channel = channel;
+    }
+
     @Override
     public String type() {
         return TYPE;
@@ -52,13 +61,26 @@ public class StatefulInstanceDeleteFileCommandHandler implements DaemonCommandHa
                     "stateful-instance-delete-file: malformed payload: " + message(parse));
         }
 
+        try {
+            CommandEnvGuard.resolveAndVerifyEnvId(
+                    text(payload, "envId"), channel == null ? null : channel.getEnvId());
+        } catch (IllegalArgumentException mismatch) {
+            return DaemonCommandOutcome.failed(
+                    "stateful-instance-delete-file: " + mismatch.getMessage());
+        }
+
         String instanceId = text(payload, "instanceId");
+        String imageRef = text(payload, "imageRef");
         String templateIdRaw = text(payload, "templateId");
         String nameRaw = text(payload, "name");
 
         if (instanceId == null || instanceId.isBlank()) {
             return DaemonCommandOutcome.failed(
                     "stateful-instance-delete-file: payload missing 'instanceId'");
+        }
+        if (StatefulInstance.isPlatformManagedInstance(instanceId, imageRef)) {
+            return DaemonCommandOutcome.failed(
+                    "stateful-instance-delete-file: platform-managed instance refuses bespoke files");
         }
         if (templateIdRaw == null || templateIdRaw.isBlank()) {
             return DaemonCommandOutcome.failed(
@@ -91,7 +113,7 @@ public class StatefulInstanceDeleteFileCommandHandler implements DaemonCommandHa
                     "stateful-instance-delete-file: instance is not running (status="
                             + inst.status() + ")");
         }
-        if (BespokeFilePaths.isPlatformManaged(inst)) {
+        if (inst.isPlatformManaged() || BespokeFilePaths.isPlatformManaged(inst)) {
             return DaemonCommandOutcome.failed(
                     "stateful-instance-delete-file: platform-managed instance refuses bespoke files");
         }

@@ -74,7 +74,7 @@ class SandboxNetworksTest {
                 List.of("/usr/bin/podman", "network", "create", "--opt", "isolate=true",
                         // No aardvark on sandbox networks: the --dns pins must BE the container's
                         // resolv.conf, not mere upstreams behind the gateway.
-                        "--disable-dns", "sqs-jobs-test-create"),
+                        "--disable-dns", "--ipv6=false", "sqs-jobs-test-create"),
                 creates.get(0));
 
         // Race path: create reports already exists → adopt via inspect (isolated + dns-disabled).
@@ -132,8 +132,8 @@ class SandboxNetworksTest {
                 "dns-enabled network is removed for recreation: " + calls);
         assertTrue(calls.contains(
                         List.of("/usr/bin/podman", "network", "create", "--opt", "isolate=true",
-                                "--disable-dns", "sqs-jobs-test-dnsmig")),
-                "recreated with --disable-dns: " + calls);
+                                "--disable-dns", "--ipv6=false", "sqs-jobs-test-dnsmig")),
+                "recreated with --disable-dns --ipv6=false: " + calls);
 
         // Second pass: rm FAILS (containers attached) → no throw, no cache → next ensure retries.
         AtomicInteger ensureCalls = new AtomicInteger();

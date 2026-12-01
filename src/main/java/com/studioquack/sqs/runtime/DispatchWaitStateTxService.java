@@ -1,7 +1,8 @@
 package com.studioquack.sqs.runtime;
 
-import lombok.RequiredArgsConstructor;
+import com.studioquack.sqs.sandbox.redactor.Redactor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -23,10 +24,23 @@ import java.util.Optional;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class DispatchWaitStateTxService {
 
+    static final int MAX_REASON_CHARS = 1000;
+
     private final DispatchWaitStateRepository repository;
+    private final Redactor redactor;
+
+    public DispatchWaitStateTxService(DispatchWaitStateRepository repository) {
+        this(repository, null);
+    }
+
+    @Autowired
+    public DispatchWaitStateTxService(DispatchWaitStateRepository repository,
+                                      @Autowired(required = false) Redactor redactor) {
+        this.repository = repository;
+        this.redactor = redactor != null ? redactor : new Redactor();
+    }
 
     /**
      * Inserts the PENDING wait-state row in the <b>caller's</b> transaction, so it commits atomically
@@ -64,8 +78,20 @@ public class DispatchWaitStateTxService {
         row.setStatus(status.name());
         row.setResolvedAt(OffsetDateTime.now());
         if (reason != null) {
-            row.setErrorMessage(reason);
+            row.setErrorMessage(redactAndTruncate(reason));
         }
         repository.save(row);
+    }
+
+    private String redactAndTruncate(String raw) {
+        String redacted = redactor.redact(raw);
+        if (redacted == null || redacted.length() <= MAX_REASON_CHARS) {
+            return redacted;
+        }
+        int end = MAX_REASON_CHARS;
+        if (Character.isHighSurrogate(redacted.charAt(end - 1))) {
+            end--;
+        }
+        return redacted.substring(0, end);
     }
 }

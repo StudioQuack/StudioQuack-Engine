@@ -36,6 +36,8 @@ public class HelperBpmnEventService {
         this.redactor = redactor;
     }
 
+    static final int MAX_EVENT_NAME_LENGTH = 256;
+
     /** Outcome the router maps to an HTTP-shaped helper response. */
     public record EventOutcome(boolean ok, int httpStatus, Map<String, Object> body) {
 
@@ -55,6 +57,14 @@ public class HelperBpmnEventService {
             return new EventOutcome(false, 400, Map.of("error", error));
         }
 
+        public static EventOutcome forbidden(String error) {
+            return new EventOutcome(false, 403, Map.of("error", error));
+        }
+
+        public static EventOutcome rateLimited() {
+            return new EventOutcome(false, 429, Map.of("error", "rate_limit_exceeded"));
+        }
+
         public static EventOutcome unavailable() {
             return new EventOutcome(false, 503, Map.of("error", "unavailable"));
         }
@@ -65,6 +75,12 @@ public class HelperBpmnEventService {
         String code = trim(escalationCode);
         if (code.isEmpty()) {
             return EventOutcome.badRequest("escalationCode is required");
+        }
+        if (!isValidEventIdentifier(code)) {
+            return EventOutcome.badRequest("invalid escalationCode");
+        }
+        if (job != null && !job.tryAcquireBpmnEventSlot()) {
+            return EventOutcome.rateLimited();
         }
         if (engine == null) {
             return EventOutcome.unavailable();
@@ -100,6 +116,9 @@ public class HelperBpmnEventService {
         if (name.isEmpty()) {
             return EventOutcome.badRequest("signalName is required");
         }
+        if (!isValidEventIdentifier(name)) {
+            return EventOutcome.badRequest("invalid signalName");
+        }
         if (name.startsWith(EngineVariableNames.RESERVED_PREFIX)) {
             return EventOutcome.badRequest("reserved");
         }
@@ -107,16 +126,23 @@ public class HelperBpmnEventService {
         if (resolvedScope.isEmpty()) {
             resolvedScope = "global";
         }
+        if (!"global".equalsIgnoreCase(resolvedScope) && !"instance".equalsIgnoreCase(resolvedScope)) {
+            return EventOutcome.badRequest("unknown scope");
+        }
+        if (isTestJob(job) && !"instance".equalsIgnoreCase(resolvedScope)) {
+            return EventOutcome.forbidden("global_signal_forbidden_in_test");
+        }
+        if (job != null && !job.tryAcquireBpmnEventSlot()) {
+            return EventOutcome.rateLimited();
+        }
         if (engine == null) {
             return EventOutcome.unavailable();
         }
         try {
             if ("global".equalsIgnoreCase(resolvedScope)) {
                 engine.signalEventReceived(name, Map.of());
-            } else if ("instance".equalsIgnoreCase(resolvedScope)) {
-                fireInstanceScopedSignal(job, name);
             } else {
-                return EventOutcome.badRequest("unknown scope");
+                fireInstanceScopedSignal(job, name);
             }
         } catch (RuntimeException e) {
             log.debug("helper-bpmn: signal unavailable job={}: {}", job.id(), e.toString());
@@ -136,12 +162,25 @@ public class HelperBpmnEventService {
         if (name.isEmpty()) {
             return EventOutcome.badRequest("messageName is required");
         }
+        if (!isValidEventIdentifier(name)) {
+            return EventOutcome.badRequest("invalid messageName");
+        }
+        String ownWfeId = job == null ? "" : str(job.executionContext().get("workflowExecutionId"));
         String key = trim(correlationKey);
         if (key.isEmpty()) {
-            key = str(job.executionContext().get("workflowExecutionId"));
+            key = ownWfeId;
         }
         if (key.isEmpty()) {
             return EventOutcome.badRequest("correlationKey is required");
+        }
+        if (!isValidEventIdentifier(key)) {
+            return EventOutcome.badRequest("invalid correlationKey");
+        }
+        if (isTestJob(job) && (ownWfeId.isEmpty() || !ownWfeId.equals(key))) {
+            return EventOutcome.forbidden("cross_instance_message_forbidden_in_test");
+        }
+        if (job != null && !job.tryAcquireBpmnEventSlot()) {
+            return EventOutcome.rateLimited();
         }
         if (messageCorrelation == null) {
             return EventOutcome.unavailable();
@@ -191,6 +230,23 @@ public class HelperBpmnEventService {
         }
         String resolved = engine.resolveProcessInstanceId(wfeId);
         return (resolved == null || resolved.isBlank()) ? wfeId : resolved;
+    }
+
+    private static boolean isTestJob(HelperJob job) {
+        return job != null && "test".equalsIgnoreCase(job.jobMode());
+    }
+
+    static boolean isValidEventIdentifier(String value) {
+        if (value == null || value.isEmpty() || value.length() > MAX_EVENT_NAME_LENGTH) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < 0x20 || c == 0x7F) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static String trim(String raw) {

@@ -143,7 +143,11 @@ public final class EnvelopeCrypto {
             throws GeneralSecurityException, IOException {
         Objects.requireNonNull(mapper, "mapper");
         byte[] body = mapper.writeValueAsBytes(object);
-        return seal(ikm, dir, envId, jobKey, body);
+        try {
+            return seal(ikm, dir, envId, jobKey, body);
+        } finally {
+            zero(body);
+        }
     }
 
     /**
@@ -192,11 +196,9 @@ public final class EnvelopeCrypto {
                     .ciphertext(b64(ciphertext))
                     .build();
         } finally {
-            // Best-effort key zeroisation. Java byte[]s are not
-            // guaranteed to be reused immediately, but clearing
-            // helps when the JIT hoists this stack frame's array
-            // into a long-lived buffer pool.
             zero(key);
+            zero(salt);
+            zero(nonce);
         }
     }
 
@@ -282,6 +284,8 @@ public final class EnvelopeCrypto {
             return cipher.doFinal(ct);
         } finally {
             zero(key);
+            zero(salt);
+            zero(nonce);
         }
     }
 

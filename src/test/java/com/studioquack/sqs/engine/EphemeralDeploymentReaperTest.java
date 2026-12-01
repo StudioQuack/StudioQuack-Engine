@@ -52,6 +52,7 @@ class EphemeralDeploymentReaperTest {
         when(d.getDeploymentTime()).thenReturn(Date.from(Instant.now().minus(Duration.ofMinutes(minutesAgo))));
         when(engine.runningInstanceCount(id)).thenReturn(runningInstances);
         when(engine.historicInstanceCount(id)).thenReturn(historicInstances);
+        when(engine.finishedHistoricInstanceCount(id)).thenReturn(historicInstances);
         return d;
     }
 
@@ -168,5 +169,33 @@ class EphemeralDeploymentReaperTest {
 
         assertEquals(0, clamped.reap("test"));
         verify(engine, never()).deleteDeployment(anyString());
+    }
+
+    @Test
+    @DisplayName("null deploymentTime is treated as within grace window and never deleted prematurely")
+    void nullDeploymentTime_isKeptWithinGrace() {
+        Deployment d = mock(Deployment.class);
+        when(d.getId()).thenReturn("dep-null-time");
+        when(d.getDeploymentTime()).thenReturn(null);
+        when(engine.runningInstanceCount("dep-null-time")).thenReturn(0L);
+        when(engine.finishedHistoricInstanceCount("dep-null-time")).thenReturn(0L);
+        given(d);
+
+        assertEquals(0, reaper.reap("test"));
+        verify(engine, never()).deleteDeployment(anyString());
+    }
+
+    @Test
+    @DisplayName("start-run racing in right before deleteDeployment vetoes deletion")
+    void startRunRaceBeforeDelete_vetoesDeletion() {
+        Deployment d = mock(Deployment.class);
+        when(d.getId()).thenReturn("dep-race");
+        when(d.getDeploymentTime()).thenReturn(Date.from(Instant.now().minus(Duration.ofMinutes(GRACE_MINUTES + 10))));
+        when(engine.runningInstanceCount("dep-race")).thenReturn(0L, 1L);
+        when(engine.finishedHistoricInstanceCount("dep-race")).thenReturn(0L);
+        given(d);
+
+        assertEquals(0, reaper.reap("test"));
+        verify(engine, never()).deleteDeployment("dep-race");
     }
 }

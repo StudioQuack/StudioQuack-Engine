@@ -40,10 +40,12 @@ class ShExecTest {
         assertFalse(wrapper.contains("\""),
                 "no double quotes — survives the Win32 command-line round-trip");
         assertTrue(wrapper.startsWith("printf %s '"), "base64 plant via printf");
-        assertTrue(wrapper.contains("| base64 -d > /tmp/sq_launcher.$$.sh"),
-                "per-exec plant path ($$ = wrapper PID, no cross-exec collision)");
+        assertTrue(wrapper.contains("umask 077 && f=$(mktemp /tmp/sq.XXXXXX)"),
+                "unpredictable 0600 mktemp path prevents symlink pre-creation");
+        assertTrue(wrapper.contains("| base64 -d > $f"),
+                "payload decoded into mktemp file");
         assertTrue(wrapper.contains("rc=$?"), "script exit code captured");
-        assertTrue(wrapper.contains("rm -f /tmp/sq_launcher.$$.sh"), "plant cleaned up");
+        assertTrue(wrapper.contains("rm -f $f"), "plant cleaned up");
         assertTrue(wrapper.endsWith("exit $rc"), "script exit code propagates");
         assertEquals(script, decode(wrapper), "the planted payload is the verbatim script");
     }

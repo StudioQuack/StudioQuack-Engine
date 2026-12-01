@@ -440,4 +440,28 @@ class StreamEdgeRouterTest {
         assertFalse(router.route(job(bakedEc()), "main_output", "answer", "tok2"));
         assertEquals(1, loads[0]);
     }
+
+    @Test
+    void invalidateWorkflowEvictsCachedGraphAndDraftVariants() {
+        List<ConversationStreamEvent> seen = new ArrayList<>();
+        DuckbotStreamSink sink = new DuckbotStreamSink(e -> seen.add(e));
+        int[] loads = {0};
+        StreamEdgeRouter router = new StreamEdgeRouter(sink, null, null, null,
+                workflowId -> {
+                    loads[0]++;
+                    return deployedGraph(List.of());
+                });
+
+        assertTrue(router.route(job(bakedEc()), "main_output", "answer", "tok1"));
+        Map<String, Object> draftEc = bakedEc();
+        draftEc.put("workflowId", "wf-1__draft_tok");
+        assertTrue(router.route(job(draftEc), "main_output", "answer", "tok2"));
+        assertEquals(2, loads[0]);
+
+        router.invalidateWorkflow("wf-1");
+
+        assertTrue(router.route(job(bakedEc()), "main_output", "answer", "tok3"));
+        assertTrue(router.route(job(draftEc), "main_output", "answer", "tok4"));
+        assertEquals(4, loads[0], "invalidateWorkflow must evict both wf-1 and wf-1__draft_* entries");
+    }
 }

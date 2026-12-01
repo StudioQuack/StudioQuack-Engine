@@ -2,17 +2,22 @@ package com.studioquack.sqs.channel.net;
 
 import com.studioquack.common.security.tls.HybridTls;
 
+import javax.naming.InvalidNameException;
+import javax.naming.ldap.LdapName;
+import javax.naming.ldap.Rdn;
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509ExtendedTrustManager;
+import javax.security.auth.x500.X500Principal;
 import java.io.ByteArrayInputStream;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
@@ -104,6 +109,8 @@ public final class MeshTls {
         return out;
     }
 
+    private static final String OID_SERVER_AUTH = "1.3.6.1.5.5.7.3.1";
+
     /**
      * Leaf matches {@code expected} as CN or a DNS SAN.
      */
@@ -112,13 +119,20 @@ public final class MeshTls {
             return false;
         }
         String want = expected.trim().toLowerCase(Locale.ROOT);
-        String dn = leaf.getSubjectX500Principal().getName();
-        for (String part : dn.split(",")) {
-            String p = part.trim();
-            if (p.length() >= 3 && p.regionMatches(true, 0, "CN=", 0, 3)
-                    && want.equals(p.substring(3).trim().toLowerCase(Locale.ROOT))) {
-                return true;
+        try {
+            String rfc2253 = leaf.getSubjectX500Principal().getName(X500Principal.RFC2253);
+            List<Rdn> rdns = new LdapName(rfc2253).getRdns();
+            for (int i = rdns.size() - 1; i >= 0; i--) {
+                Rdn rdn = rdns.get(i);
+                if ("CN".equalsIgnoreCase(rdn.getType()) && rdn.getValue() != null) {
+                    String cn = String.valueOf(rdn.getValue()).trim().toLowerCase(Locale.ROOT);
+                    if (want.equals(cn)) {
+                        return true;
+                    }
+                }
             }
+        } catch (InvalidNameException ignored) {
+            // Fall through to SAN check.
         }
         try {
             Collection<List<?>> sans = leaf.getSubjectAlternativeNames();
@@ -133,7 +147,7 @@ public final class MeshTls {
                 }
             }
         } catch (Exception ignored) {
-
+            // Ignore unreadable SANs.
         }
         return false;
     }
@@ -149,38 +163,38 @@ public final class MeshTls {
 
         @Override
         public void checkClientTrusted(X509Certificate[] chain, String authType)
-                throws java.security.cert.CertificateException {
-            check(chain);
+                throws CertificateException {
+            check(chain, false);
         }
 
         @Override
         public void checkServerTrusted(X509Certificate[] chain, String authType)
-                throws java.security.cert.CertificateException {
-            check(chain);
+                throws CertificateException {
+            check(chain, true);
         }
 
         @Override
         public void checkClientTrusted(X509Certificate[] chain, String authType, Socket socket)
-                throws java.security.cert.CertificateException {
-            check(chain);
+                throws CertificateException {
+            check(chain, false);
         }
 
         @Override
         public void checkServerTrusted(X509Certificate[] chain, String authType, Socket socket)
-                throws java.security.cert.CertificateException {
-            check(chain);
+                throws CertificateException {
+            check(chain, true);
         }
 
         @Override
         public void checkClientTrusted(X509Certificate[] chain, String authType, SSLEngine engine)
-                throws java.security.cert.CertificateException {
-            check(chain);
+                throws CertificateException {
+            check(chain, false);
         }
 
         @Override
         public void checkServerTrusted(X509Certificate[] chain, String authType, SSLEngine engine)
-                throws java.security.cert.CertificateException {
-            check(chain);
+                throws CertificateException {
+            check(chain, true);
         }
 
         @Override
@@ -188,20 +202,49 @@ public final class MeshTls {
             return new X509Certificate[]{ca};
         }
 
-        private void check(X509Certificate[] chain) throws java.security.cert.CertificateException {
+        private void check(X509Certificate[] chain, boolean serverAuthRequired)
+                throws CertificateException {
             if (chain == null || chain.length == 0) {
-                throw new java.security.cert.CertificateException("mesh-tls: empty peer chain");
+                throw new CertificateException("mesh-tls: empty peer chain");
+            }
+            if (ca == null) {
+                throw new CertificateException("mesh-tls: missing mesh CA");
+            }
+            ca.checkValidity();
+            if (ca.getBasicConstraints() < 0) {
+                throw new CertificateException("mesh-tls: mesh CA lacks cA=true BasicConstraints");
+            }
+            boolean[] caKeyUsage = ca.getKeyUsage();
+            if (caKeyUsage == null || caKeyUsage.length <= 5 || !caKeyUsage[5]) {
+                throw new CertificateException("mesh-tls: mesh CA lacks keyCertSign KeyUsage");
             }
             X509Certificate leaf = chain[0];
             try {
                 leaf.checkValidity();
                 leaf.verify(ca.getPublicKey());
+            } catch (CertificateException ce) {
+                throw ce;
             } catch (Exception ex) {
-                throw new java.security.cert.CertificateException("mesh-tls: peer not signed by mesh CA", ex);
+                throw new CertificateException("mesh-tls: peer not signed by mesh CA", ex);
             }
-            if (expectedHostname != null && !expectedHostname.isBlank()
-                    && !hostnameMatches(leaf, expectedHostname)) {
-                throw new java.security.cert.CertificateException(
+            if (leaf.getBasicConstraints() != -1) {
+                throw new CertificateException("mesh-tls: peer leaf must not be a CA certificate");
+            }
+            boolean[] leafKeyUsage = leaf.getKeyUsage();
+            if (leafKeyUsage == null || leafKeyUsage.length == 0 || !leafKeyUsage[0]) {
+                throw new CertificateException("mesh-tls: peer leaf lacks digitalSignature KeyUsage");
+            }
+            if (serverAuthRequired) {
+                List<String> eku = leaf.getExtendedKeyUsage();
+                if (eku == null || !eku.contains(OID_SERVER_AUTH)) {
+                    throw new CertificateException("mesh-tls: peer server leaf lacks serverAuth EKU");
+                }
+            }
+            if (expectedHostname == null || expectedHostname.isBlank()) {
+                throw new CertificateException("mesh-tls: expectedHostname is required");
+            }
+            if (!hostnameMatches(leaf, expectedHostname)) {
+                throw new CertificateException(
                         "mesh-tls: peer CN/SAN does not match " + expectedHostname);
             }
         }

@@ -116,6 +116,28 @@ class PodmanSandboxEgressGateTest {
         assertNotEgressRefusal(StubSandboxEgressManager.degradedOptOut(), EgressPolicy.OPEN);
     }
 
+    @Test
+    void sh058_custom_caps_or_none_egress_never_acquires_from_networked_warm_pool() throws Exception {
+        Path log = tempDir.resolve("argv-sh058.log");
+        Path fakeCli = installFakePodman(tempDir, log);
+        ContainerRuntime runtime = pinnedRuntime(fakeCli);
+        WarmPool pool = mock(WarmPool.class);
+        PodmanSandboxExecution exec = execution(runtime, pool, StubSandboxEgressManager.enforced());
+
+        // Custom RAM cap bypasses warmPool.acquire(image, lang, caps) completely.
+        exec.execute(SandboxJobRequest.builder("j-caps", SandboxLanguage.PYTHON, "print(1)\n")
+                .egress(EgressPolicy.OPEN)
+                .limits(com.studioquack.sqs.sandbox.SandboxLimits.of(512, 10_000L))
+                .build());
+        org.mockito.Mockito.verify(pool, org.mockito.Mockito.never()).acquire(any(), any(), any());
+
+        // EgressPolicy.NONE never calls the 3-arg networked acquire(image, lang, caps).
+        exec.execute(SandboxJobRequest.builder("j-airgap", SandboxLanguage.PYTHON, "print(1)\n")
+                .egress(EgressPolicy.NONE)
+                .build());
+        org.mockito.Mockito.verify(pool, org.mockito.Mockito.never()).acquire(any(), any(), any());
+    }
+
     private void assertNotEgressRefusal(StubSandboxEgressManager mgr, EgressPolicy egress)
             throws Exception {
         Path log = tempDir.resolve("argv-" + mgr.readiness().state() + ".log");

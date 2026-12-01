@@ -75,11 +75,16 @@ class OverlayPeerDirectoryTest {
     }
 
     @Test
-    @DisplayName("cleared directory is empty")
+    @DisplayName("cleared directory is empty and revokes agent resolver membership")
     void clear_emptiesGrants() {
+        agent.addPeer("env-b", "100.64.0.21", true);
         directory.replaceGrantedEnvIds(List.of(
                 new GrantedPeerDirectory.GrantedPeer("b", "gpu", List.of())));
+        assertEquals("100.64.0.21", directory.addressOf("b").orElseThrow());
+
         directory.clear();
         assertEquals(0, directory.size());
+        assertTrue(directory.addressOf("b").isEmpty(),
+                "revoked/cleared peer must not resolve from the mesh agent map");
     }
 }

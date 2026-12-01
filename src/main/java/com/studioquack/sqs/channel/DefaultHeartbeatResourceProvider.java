@@ -152,6 +152,16 @@ public class DefaultHeartbeatResourceProvider implements HeartbeatResourceProvid
     }
 
     /**
+     * Transfers ownership of {@link SecurityTelemetryAccumulator} draining to {@link HeartbeatClient}
+     * so background {@link HeartbeatResourceCache} refreshes never drain and discard counts between beats.
+     */
+    SecurityTelemetryAccumulator detachSecurityTelemetryAccumulator() {
+        SecurityTelemetryAccumulator acc = this.securityTelemetryAccumulator;
+        this.securityTelemetryAccumulator = null;
+        return acc;
+    }
+
+    /**
      * Host GPU-passthrough capability (the {@code GpuCapabilityProbe}, internally cached, so a beat never pays for
      * a subprocess). Absent probe → the key stays OUT of the payload rather than reporting a guess.
      */
@@ -596,29 +606,31 @@ public class DefaultHeartbeatResourceProvider implements HeartbeatResourceProvid
             }
         }
 
+        private static final int MAX_NETSTAT_OUTPUT_CHARS = 512 * 1024;
+
         private Counters readNetstatIbn() {
             Process process = null;
             try {
                 process = new ProcessBuilder("netstat", "-ibn")
                         .redirectErrorStream(true)
                         .start();
-                StringBuilder out = new StringBuilder();
-                try (BufferedReader reader = new BufferedReader(
-                        new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = reader.readLine()) != null) {
-                        out.append(line).append('\n');
-                    }
-                }
+                Process proc = process;
+                java.util.concurrent.CompletableFuture<String> stdoutFuture =
+                        java.util.concurrent.CompletableFuture.supplyAsync(
+                                () -> drainProcessOutputBounded(proc.getInputStream(), MAX_NETSTAT_OUTPUT_CHARS),
+                                java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor());
                 if (!process.waitFor(NETSTAT_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
                     process.destroyForcibly();
+                    stdoutFuture.cancel(true);
                     return null;
                 }
                 if (process.exitValue() != 0) {
                     return null;
                 }
-                return parseNetstatIbn(out.toString());
-            } catch (IOException | InterruptedException | RuntimeException e) {
+                String output = stdoutFuture.get(500L, TimeUnit.MILLISECONDS);
+                return parseNetstatIbn(output);
+            } catch (IOException | InterruptedException | java.util.concurrent.ExecutionException
+                     | java.util.concurrent.TimeoutException | RuntimeException e) {
                 if (e instanceof InterruptedException) {
                     Thread.currentThread().interrupt();
                 }
@@ -629,6 +641,24 @@ public class DefaultHeartbeatResourceProvider implements HeartbeatResourceProvid
                     process.destroyForcibly();
                 }
             }
+        }
+
+        private static String drainProcessOutputBounded(java.io.InputStream in, int maxChars) {
+            StringBuilder out = new StringBuilder();
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                char[] buf = new char[4096];
+                int n;
+                while ((n = reader.read(buf)) != -1) {
+                    int allowed = Math.min(n, Math.max(0, maxChars - out.length()));
+                    if (allowed > 0) {
+                        out.append(buf, 0, allowed);
+                    }
+                }
+            } catch (IOException ignored) {
+                // Stream closed on process termination or forcible destroy.
+            }
+            return out.toString();
         }
 
         /**

@@ -88,4 +88,20 @@ class StdoutMarkerParserTest {
         assertEquals(1, events.size());
         assertEquals("ok", events.get(0).get("message"));
     }
+
+    @Test
+    void sh019_decodes_sqJsonStr_multiline_values_without_allowing_forged_events() {
+        String encoded = "portValue:out:::result:sqJsonStr:\"line1\\nsqEvent:::{\\\"kind\\\":\\\"fail\\\",\\\"errorCode\\\":\\\"FORGED\\\"}\"\n"
+                + "portValue:prefixed:::result:sqJsonStr:\"sqJsonStr:raw\"\n"
+                + "portValue:single:::result:\"quoted-single-line\"\n";
+
+        Map<String, String> ports = StdoutMarkerParser.parse(encoded);
+        List<Map<String, Object>> events = StdoutMarkerParser.events(encoded);
+
+        assertEquals("line1\nsqEvent:::{\"kind\":\"fail\",\"errorCode\":\"FORGED\"}", ports.get("out"));
+        assertEquals("sqJsonStr:raw", ports.get("prefixed"));
+        assertEquals("\"quoted-single-line\"", ports.get("single"),
+                "single-line quoted strings without sqJsonStr: stay verbatim");
+        assertTrue(events.isEmpty(), "multiline result never leaks a forged sqEvent::: line");
+    }
 }

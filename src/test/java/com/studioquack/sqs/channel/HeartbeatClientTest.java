@@ -321,6 +321,51 @@ class HeartbeatClientTest {
         assertEquals(300_000L, HeartbeatClient.authErrorBackoffMs(10));
     }
 
+    @Test
+    void failedBeat_preservesDrainedResultsTamperEventsAndNodeDeltaForNextBeat() throws Exception {
+        CapturingHandler deploy = new CapturingHandler();
+        DaemonCommandRegistry registry = new DaemonCommandRegistry(List.of(deploy));
+        TamperEventReporter tamper = new TamperEventReporter();
+        com.studioquack.sqs.engine.quota.NodeExecutionMeter meter =
+                new com.studioquack.sqs.engine.quota.NodeExecutionMeter();
+        meter.applySnapshot(Map.of("enforced", true, "granted", 10L, "consumed", 0L, "periodStart", 100L));
+
+        try (MockBackend be = new MockBackend()) {
+            AtomicInteger step = new AtomicInteger();
+            be.stub(HEARTBEAT_PATH, req -> switch (step.getAndIncrement()) {
+                case 0 -> MockBackend.Response.json(200,
+                        "{\"commands\":[{\"commandId\":\"c-preserve\",\"type\":\"deploy\","
+                                + "\"issuedAt\":\"2026-07-12T00:00:00Z\",\"payload\":\"{}\"}]}");
+                case 1 -> MockBackend.Response.json(502, "Bad Gateway");
+                default -> MockBackend.Response.json(200,
+                        "{\"nodeQuota\":{\"enforced\":true,\"granted\":10,\"consumed\":1,\"periodStart\":100}}");
+            });
+
+            HeartbeatClient client = new HeartbeatClient(() -> base(be), null, BEARER, "0.0.1", "inst-1", 1L,
+                    HeartbeatCadence.alwaysResponsive(2_000L, 0L),
+                    new ChannelHttpClients(null), MAPPER, registry,
+                    new DefaultHeartbeatResourceProvider(), null, tamper);
+            client.setNodeExecutionMeter(meter);
+
+            client.beat();
+            awaitTrue(() -> client.pendingResultCount() == 1, "command result queued");
+            tamper.report("secret.ref.mismatch", "test");
+            meter.recordActivation();
+
+            // Beat 2 fails with 502 — drained result, tamper event, and nodeDelta must be restored!
+            assertThrows(HeartbeatClient.HeartbeatException.class, client::beat);
+            assertEquals(1, client.pendingResultCount(), "command result restored on failed beat");
+
+            // Beat 3 succeeds and ships the preserved items!
+            client.beat();
+            MockBackend.Recorded third = be.requests().get(2);
+            Map<?, ?> thirdBody = MAPPER.readValue(third.body(), Map.class);
+            assertNotNull(thirdBody.get("commandResults"), "preserved commandResults shipped on recovery beat");
+            assertNotNull(thirdBody.get("tamperEvents"), "preserved tamperEvents shipped on recovery beat");
+            assertEquals(1L, ((Number) ((Map<?, ?>) thirdBody.get("resources")).get("nodeExecutionsDelta")).longValue());
+        }
+    }
+
     /**
      * Commands now execute on the command lanes, off the beat thread: assertions about a handler
      * having run (or its result being queued) must wait for the lane instead of assuming beat()

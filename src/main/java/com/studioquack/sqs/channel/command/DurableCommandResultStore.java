@@ -1,6 +1,7 @@
 package com.studioquack.sqs.channel.command;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.studioquack.sqs.secrets.OwnerOnlyFiles;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
@@ -12,9 +13,14 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -59,18 +65,25 @@ public class DurableCommandResultStore implements AutoCloseable {
      * {@code null} when the file could not be opened — store disabled for this boot.
      */
     private volatile RandomAccessFile raf;
+    private int recordsSinceCompact;
+    private static final int COMPACT_INTERVAL = 500;
 
     @Autowired
     public DurableCommandResultStore(ObjectMapper mapper,
                                      @Value("${sqs.channel.command-results-path:}") String pathProp,
-                                     @Value("${sqs.channel.command-results-ttl-ms:604800000}") long ttlMs) {
+                                     @Value("${sqs.channel.command-results-ttl-ms:604800000}") long ttlMs,
+                                     @Value("${sqs.data-dir:${SQS_DATA_DIR:./data}}") String dataDir) {
         this.mapper = mapper;
-        this.path = resolvePath(pathProp);
+        this.path = resolvePath(pathProp, dataDir);
         this.ttlMs = ttlMs > 0 ? ttlMs : DEFAULT_TTL_MS;
     }
 
+    public DurableCommandResultStore(ObjectMapper mapper, String pathProp, long ttlMs) {
+        this(mapper, pathProp, ttlMs, null);
+    }
+
     private DurableCommandResultStore(Path path, ObjectMapper mapper, long ttlMs) {
-        this.path = path;
+        this.path = path.toAbsolutePath().normalize();
         this.mapper = mapper;
         this.ttlMs = ttlMs > 0 ? ttlMs : DEFAULT_TTL_MS;
     }
@@ -95,15 +108,25 @@ public class DurableCommandResultStore implements AutoCloseable {
     }
 
     private void open() throws IOException {
-        if (path.getParent() != null) {
-            Files.createDirectories(path.getParent());
+        if (Files.exists(path, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(path)) {
+            throw new IOException("command-result-store: refusing symbolic link " + path);
         }
+        if (path.getParent() != null) {
+            OwnerOnlyFiles.ensureOwnerOnlyDir(path.getParent());
+        }
+        try (FileChannel ignored = FileChannel.open(
+                path,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.READ,
+                StandardOpenOption.WRITE,
+                LinkOption.NOFOLLOW_LINKS)) {
+            // Ensure file exists without following symlinks.
+        }
+        OwnerOnlyFiles.restrictFileToOwner(path);
         RandomAccessFile file = new RandomAccessFile(path.toFile(), "rw");
         try {
             if (file.length() == 0) {
-                file.write(MAGIC);
-                file.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(VERSION).array());
-                file.getFD().sync();
+                writeHeader(file);
             } else {
                 verifyHeader(file);
             }
@@ -118,6 +141,13 @@ public class DurableCommandResultStore implements AutoCloseable {
             }
             throw e;
         }
+    }
+
+    private static void writeHeader(RandomAccessFile file) throws IOException {
+        file.seek(0);
+        file.write(MAGIC);
+        file.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(VERSION).array());
+        file.getFD().sync();
     }
 
     private void verifyHeader(RandomAccessFile file) throws IOException {
@@ -147,6 +177,8 @@ public class DurableCommandResultStore implements AutoCloseable {
             long cutoff = System.currentTimeMillis() - ttlMs;
             long len = file.length();
             long pos = HEADER_LEN;
+            int scannedRecords = 0;
+            int expiredSkipped = 0;
             file.seek(HEADER_LEN);
             while (pos + 8 <= len) {
                 byte[] hdr = new byte[8];
@@ -171,20 +203,34 @@ public class DurableCommandResultStore implements AutoCloseable {
                     log.warn("command-result-store: missing record terminator at offset {}", pos);
                     break;
                 }
+                scannedRecords++;
                 try {
                     StoredCommandResult rec = mapper.readValue(body, StoredCommandResult.class);
-                    if (rec.commandId() != null && !rec.commandId().isBlank()
-                            && rec.completedAtMs() >= cutoff) {
-                        results.put(rec.commandId(), new DaemonCommandResult(
-                                rec.commandId(), rec.type(), rec.status(), rec.output(), rec.error()));
-                        completedAt.put(rec.commandId(), rec.completedAtMs());
+                    if (rec.commandId() != null && !rec.commandId().isBlank()) {
+                        if (rec.completedAtMs() >= cutoff) {
+                            results.put(rec.commandId(), new DaemonCommandResult(
+                                    rec.commandId(), rec.type(), rec.status(), rec.output(), rec.error()));
+                            completedAt.put(rec.commandId(), rec.completedAtMs());
+                        } else {
+                            results.remove(rec.commandId());
+                            completedAt.remove(rec.commandId());
+                            expiredSkipped++;
+                        }
                     }
                 } catch (Exception e) {
                     log.warn("command-result-store: bad json at offset {}: {}", pos, e.getMessage());
                 }
                 pos += 8 + size + 1;
             }
-            file.seek(file.length());
+            if (pos < len) {
+                log.warn("command-result-store: truncating torn tail from {} to {}", len, pos);
+                file.setLength(pos);
+                file.getFD().sync();
+            }
+            file.seek(pos);
+            if (expiredSkipped > 0 || scannedRecords > (results.size() * 2 + 64)) {
+                compactLocked();
+            }
             return results.size();
         }
     }
@@ -217,11 +263,7 @@ public class DurableCommandResultStore implements AutoCloseable {
      * durability did.
      */
     public void record(DaemonCommandResult result) {
-        if (result == null || result.commandId() == null || result.commandId().isBlank()) {
-            return;
-        }
-        RandomAccessFile file = raf;
-        if (file == null) {
+        if ( result == null || result.commandId() == null || result.commandId().isBlank()) {
             return;
         }
         long now = System.currentTimeMillis();
@@ -239,16 +281,12 @@ public class DurableCommandResultStore implements AutoCloseable {
             return;
         }
         synchronized (lock) {
+            RandomAccessFile file = raf;
+            if (file == null) {
+                return;
+            }
             try {
-                CRC32C crc = new CRC32C();
-                crc.update(body, 0, body.length);
-                ByteBuffer hdr = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
-                hdr.putInt(body.length);
-                hdr.putInt((int) crc.getValue());
-                file.seek(file.length());
-                file.write(hdr.array());
-                file.write(body);
-                file.write('\n');
+                writeEntry(file, body);
                 file.getFD().sync();
             } catch (IOException e) {
                 log.warn("command-result-store: append failed id={}: {}", result.commandId(), e.getMessage());
@@ -256,16 +294,95 @@ public class DurableCommandResultStore implements AutoCloseable {
             }
             results.put(result.commandId(), result);
             completedAt.put(result.commandId(), now);
+            if (++recordsSinceCompact >= COMPACT_INTERVAL) {
+                recordsSinceCompact = 0;
+                compactLocked();
+            }
         }
     }
 
-    private static Path resolvePath(String prop) {
-        if (prop != null && !prop.isBlank()) {
-            return Path.of(prop);
+    private static void writeEntry(RandomAccessFile file, byte[] body) throws IOException {
+        CRC32C crc = new CRC32C();
+        crc.update(body, 0, body.length);
+        ByteBuffer hdr = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+        hdr.putInt(body.length);
+        hdr.putInt((int) crc.getValue());
+        file.seek(file.length());
+        file.write(hdr.array());
+        file.write(body);
+        file.write('\n');
+    }
+
+    private void compactLocked() {
+        RandomAccessFile currentRaf = raf;
+        if (currentRaf == null) {
+            return;
         }
-        String dataDir = System.getenv().getOrDefault("SQS_DATA_DIR",
-                System.getProperty("java.io.tmpdir", "."));
-        return Path.of(dataDir, "sqs-command-results.wal");
+        long cutoff = System.currentTimeMillis() - ttlMs;
+        results.entrySet().removeIf(e -> {
+            Long at = completedAt.get(e.getKey());
+            if (at == null || at < cutoff) {
+                completedAt.remove(e.getKey());
+                return true;
+            }
+            return false;
+        });
+        Path parent = path.getParent();
+        if (parent == null) {
+            return;
+        }
+        Path tmp = null;
+        boolean moved = false;
+        try {
+            OwnerOnlyFiles.ensureOwnerOnlyDir(parent);
+            tmp = OwnerOnlyFiles.createOwnerOnlyTempFile(
+                    parent, path.getFileName().toString() + ".", ".compact.tmp", false);
+            try (RandomAccessFile tmpRaf = new RandomAccessFile(tmp.toFile(), "rw")) {
+                writeHeader(tmpRaf);
+                for (Map.Entry<String, DaemonCommandResult> entry : results.entrySet()) {
+                    Long at = completedAt.get(entry.getKey());
+                    if (at == null) {
+                        continue;
+                    }
+                    DaemonCommandResult r = entry.getValue();
+                    byte[] body = mapper.writeValueAsBytes(new StoredCommandResult(
+                            r.commandId(), r.type(), r.status(), r.output(), r.error(), at));
+                    if (body.length <= MAX_RECORD) {
+                        writeEntry(tmpRaf, body);
+                    }
+                }
+                tmpRaf.getFD().sync();
+            }
+            currentRaf.close();
+            try {
+                Files.move(tmp, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException ignored) {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING);
+            }
+            moved = true;
+            OwnerOnlyFiles.restrictFileToOwner(path);
+            raf = new RandomAccessFile(path.toFile(), "rw");
+            raf.seek(raf.length());
+        } catch (IOException e) {
+            log.warn("command-result-store: compaction failed ({})", e.getMessage());
+        } finally {
+            if (!moved && tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+
+    private static Path resolvePath(String prop, String configuredDataDir) {
+        if (prop != null && !prop.isBlank()) {
+            return Path.of(prop.trim()).toAbsolutePath().normalize();
+        }
+        String base = (configuredDataDir != null && !configuredDataDir.isBlank())
+                ? configuredDataDir.trim()
+                : System.getenv().getOrDefault("SQS_DATA_DIR", "./data");
+        return Path.of(base).toAbsolutePath().normalize().resolve("wal").resolve("sqs-command-results.wal");
     }
 
     @PreDestroy

@@ -108,6 +108,8 @@ public class ChannelHttpClients {
     }
 
     private void rebuild() {
+        HttpClient oldStandard = this.standard;
+        HttpClient oldStreaming = this.streaming;
         try {
             SSLContext ctx = ChannelTls.build(identity, backendAliasHosts);
             this.sslContext = ctx;
@@ -138,8 +140,22 @@ public class ChannelHttpClients {
             }
             log.warn("channel: TLS context build failed ({}); using default HttpClient", ex.toString());
             this.sslContext = null;
-            this.standard = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
-            this.streaming = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
+            this.standard = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15))
+                    .followRedirects(HttpClient.Redirect.NEVER).build();
+            this.streaming = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15))
+                    .followRedirects(HttpClient.Redirect.NEVER).build();
+        }
+        shutdownClientQuietly(oldStandard);
+        shutdownClientQuietly(oldStreaming);
+    }
+
+    private static void shutdownClientQuietly(HttpClient client) {
+        if (client != null) {
+            try {
+                client.shutdown();
+            } catch (RuntimeException ignored) {
+                // Best-effort release of replaced HttpClient selector/connection pool.
+            }
         }
     }
 }

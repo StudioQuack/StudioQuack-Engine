@@ -54,6 +54,9 @@ public class SetNodeQuotaCommandHandler implements DaemonCommandHandler {
         if (snapshot == null || snapshot.isEmpty()) {
             return DaemonCommandOutcome.failed("set-node-quota: payload requires the nodeQuota snapshot");
         }
+        if (NodeExecutionMeter.parseStrictBoolean(snapshot.get("enforced")) == null) {
+            return DaemonCommandOutcome.failed("set-node-quota: payload requires boolean 'enforced'");
+        }
         try {
             meter.applySnapshot(snapshot);
             haltGuard.onControlPlaneContact();

@@ -43,6 +43,27 @@ class RefOnlyVariableTest {
     }
 
     @Test
+    void assertRefOnly_and_filterToWhitelist_enforce_scalar_and_length_cap_on_non_ref_vars() {
+        assertThrows(IllegalStateException.class,
+                () -> RefOnlyVariableGuard.assertRefOnly(Map.of("route__gw", Map.of("phi", "leak"))));
+        assertThrows(IllegalStateException.class,
+                () -> RefOnlyVariableGuard.assertRefOnly(Map.of("route__gw", List.of("leak"))));
+        assertThrows(IllegalStateException.class,
+                () -> RefOnlyVariableGuard.assertRefOnly(Map.of("__sq_error_message", "x".repeat(1025))));
+
+        RefOnlyVariableGuard.assertRefOnly(Map.of(
+                "route__gw", "x".repeat(1024),
+                "__sq_be_epoch", 42L,
+                "__sq_error_code", "ERR_1"));
+
+        Map<String, Object> filtered = RefOnlyVariableGuard.filterToWhitelist(Map.of(
+                "route__ok", "branchA",
+                "route__badMap", Map.of("phi", 1),
+                "__sq_error_message", "x".repeat(1025)));
+        assertEquals(Map.of("route__ok", "branchA"), filtered);
+    }
+
+    @Test
     void var_builder_emits_only_the_ref() {
         ExecutionContext ctx = new ExecutionContext();
         ctx.setWorkflowExecutionId("exec-1");

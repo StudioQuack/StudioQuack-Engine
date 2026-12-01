@@ -58,7 +58,8 @@ public record EnvironmentEntitlements(
      */
     public EnvironmentEntitlements {
         apiKeyHashes = normalizeHashes(apiKeyHashes);
-        crossEnvInbound = crossEnvInbound == null ? List.of() : List.copyOf(crossEnvInbound);
+        crossEnvInbound = crossEnvInbound == null ? List.of()
+                : crossEnvInbound.stream().filter(java.util.Objects::nonNull).toList();
     }
 
     /**

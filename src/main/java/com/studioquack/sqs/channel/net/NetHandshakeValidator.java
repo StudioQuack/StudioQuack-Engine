@@ -2,6 +2,7 @@ package com.studioquack.sqs.channel.net;
 
 import com.studioquack.sqs.channel.config.HttpsEndpointPolicy;
 import com.studioquack.sqs.channel.wg.GrantedPeerDirectory;
+import com.studioquack.sqs.entitlement.CrossEnvInboundGrant;
 import com.studioquack.sqs.sandbox.egress.OverlayAddresses;
 import com.studioquack.sqs.sandbox.reverse.NetworkRuleStore;
 
@@ -62,6 +63,7 @@ public final class NetHandshakeValidator {
         requireHubs(r.hubAddresses());
         requirePeers(r.meshPeers());
         requireRules(r.networkRules(), r.outboundNetworkRules());
+        requireCrossEnvInbound(r.crossEnvInbound());
         requireNoControlChars("meshToken", r.meshToken());
         requireNoControlChars("meshVerificationKey", r.meshVerificationKey());
         requirePemOrBlank("meshCaCertPem", r.meshCaCertPem());
@@ -154,8 +156,32 @@ public final class NetHandshakeValidator {
             }
             requireNoControlChars("meshPeers.name", p.name());
             for (String scope : p.scopes()) {
-                if (scope == null || !SCOPE.matcher(scope).matches()) {
+                if (scope == null || (!"*".equals(scope) && !SCOPE.matcher(scope).matches())) {
                     throw malformed("meshPeers scope malformed");
+                }
+            }
+        }
+    }
+
+    private static void requireCrossEnvInbound(List<CrossEnvInboundGrant> grants) {
+        if (grants == null) {
+            return;
+        }
+        for (CrossEnvInboundGrant g : grants) {
+            if (g == null) {
+                throw malformed("crossEnvInbound entry null");
+            }
+            String caller = g.callerEnvId();
+            if (blank(caller)
+                    || (!CrossEnvInboundGrant.WILDCARD_CALLER.equals(caller.trim())
+                            && !validIdentifier(caller))) {
+                throw malformed("crossEnvInbound callerEnvId malformed");
+            }
+            for (String scope : g.scopes()) {
+                if (scope == null
+                        || (!CrossEnvInboundGrant.WILDCARD_SCOPE.equals(scope)
+                                && !SCOPE.matcher(scope).matches())) {
+                    throw malformed("crossEnvInbound scope malformed");
                 }
             }
         }

@@ -133,4 +133,25 @@ class SandboxEgressProxyEnvTest {
         assertEquals(PROXY, env.get("https_proxy"));
         assertFalse("*".equals(env.get("NO_PROXY")), "a job must not be able to widen the bypass list");
     }
+
+    @Test
+    @DisplayName("SH-033: job env cannot clobber SQ_HELPER_*, SQVM_*, or daemon import paths")
+    void jobSuppliedEnv_cannotOverwriteHelperTokensOrSocket() {
+        Map<String, String> hostile = Map.of(
+                "SQ_HELPER_BEARER", "forged-bearer",
+                "SQVM_HELPER_TOKEN", "forged-token",
+                "SQ_HELPER_SOCKET", "/tmp/evil.sock",
+                "SQVM_LLM_JOB_MODE", "evil",
+                "USER_VAR", "kept");
+        PodmanSandboxExecution exec = execution(envWithProxy(null, null));
+        @SuppressWarnings("unchecked")
+        Map<String, String> env = (Map<String, String>) ReflectionTestUtils.invokeMethod(
+                exec, "containerEnv", job(hostile), "h_legit_token", SandboxLanguage.PYTHON, null);
+
+        assertEquals("kept", env.get("USER_VAR"));
+        assertEquals("h_legit_token", env.get("SQ_HELPER_BEARER"));
+        assertEquals("h_legit_token", env.get("SQVM_HELPER_TOKEN"));
+        assertEquals(HelperBroker.SOCKET_PATH, env.get("SQ_HELPER_SOCKET"));
+        assertFalse("evil".equals(env.get("SQVM_LLM_JOB_MODE")));
+    }
 }

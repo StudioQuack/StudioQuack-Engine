@@ -55,9 +55,7 @@ public class AiModelProviderProxy {
     private final ObjectMapper mapper;
 
     private final LlmStreamCancellationRegistry streamCancellation;
-    private final HttpClient http = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(5))
-            .build();
+    private final HttpClient http = ProviderDialGuard.newHttpClient(Duration.ofSeconds(5));
 
     @Autowired
     public AiModelProviderProxy(AiModelProviderHolder holder, AiModelLoadState loadState,
@@ -333,7 +331,10 @@ public class AiModelProviderProxy {
 
     /** Buffered provider round-trip used by {@link #forward} and non-SSE {@link #forwardStream}. */
     private ProxyResult sendBuffered(PreparedCall prepared, String method, String runKey) throws Exception {
-        HttpResponse<byte[]> resp = send(prepared.request(), HttpResponse.BodyHandlers.ofByteArray(), runKey);
+        HttpResponse<byte[]> resp = send(
+                prepared.request(),
+                ProviderDialGuard.boundedByteArrayHandler(ProviderDialGuard.MAX_BUFFERED_RESPONSE_BYTES),
+                runKey);
         com.studioquack.sqs.transport.TransferByteMeter.add(
                 prepared.inboundBody() == null ? 0 : prepared.inboundBody().length);
         com.studioquack.sqs.transport.TransferByteMeter.add(resp.body() == null ? 0 : resp.body().length);
@@ -390,6 +391,10 @@ public class AiModelProviderProxy {
      */
     private ProxyResult unreachable(String method, String op, Exception e) {
         log.debug("llm-proxy: {} {} failed: {}", method, op, e.toString());
+        if (e instanceof ProviderDialGuard.ResponseTooLargeException) {
+            return error(502, "provider_response_too_large",
+                    "The AI Model provider response exceeded the 32 MiB limit.");
+        }
         return error(502, "provider_unreachable",
                 "The AI Model provider could not be reached: "
                         + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
@@ -399,6 +404,8 @@ public class AiModelProviderProxy {
     private Route routeFor(String op, AiModelProviderConfig config) {
         return switch (op) {
             case "completion", "chat", "chat/completions", "completions" -> new Route(config.chatUrl(), true);
+            case "embeddings" -> new Route(config.server() == null ? null : joinPath(config.server(), "v1/embeddings"), true);
+            case "tokenize" -> new Route(config.server() == null ? null : joinPath(config.server(), "tokenize"), true);
             case "models" -> new Route(config.modelsUrl(), false);
             case "load" -> new Route(config.loadUrl(), true);
             case "unload" -> new Route(config.unloadUrl(), true);

@@ -10,69 +10,110 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
- * Container environment values must not appear in the podman argv. {@code /proc/<pid>/cmdline} is
- * world-readable and is what process auditing records.
+ * Container environment values must not appear in the podman argv or the host podman process
+ * environment. {@code /proc/<pid>/cmdline} is world-readable, and host {@code podman} client
+ * process environment variables can retarget binaries, TLS trust, or storage configuration.
+ * All container variables are passed exclusively via a mode-0600 {@code --env-file}.
  */
 public final class ContainerEnv {
 
+    /** Strict POSIX environment variable identifier syntax. */
+    private static final Pattern ENV_KEY = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*$");
+
     /**
      * Env names that change how the podman <em>client</em> resolves binaries,
-     * libraries, or its API socket. Never placed in the client environment.
+     * libraries, TLS certificates, or its API socket/storage. Checked case-insensitively
+     * as defense-in-depth alongside {@code --env-file} delivery.
      */
     static final Set<String> CLIENT_CONTROL = Set.of(
             "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_DEBUG", "LD_PROFILE", "LD_ORIGIN_PATH",
+            "LD_SHOW_AUXV", "LD_DYNAMIC_WEAK",
             "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH",
             "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_FALLBACK_FRAMEWORK_PATH",
             "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP",
             "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
-            "DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK");
+            "DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK",
+            "CONTAINERS_CONF", "CONTAINERS_CONF_OVERRIDE", "CONTAINERS_STORAGE_CONF",
+            "CONTAINERS_REGISTRIES_CONF", "CONTAINERS_POLICY_JSON",
+            "CONTAINER_HOST", "CONTAINER_CONNECTION", "CONTAINER_SSHKEY", "REGISTRY_AUTH_FILE",
+            "OPENSSL_CONF", "OPENSSL_ENGINES", "OPENSSL_MODULES", "SSL_CERT_FILE", "SSL_CERT_DIR",
+            "GCONV_PATH", "LOCPATH", "HOSTALIASES", "TZDIR", "NLSPATH");
 
-    /** Argv plus the child-process environment podman will read for bare {@code -e NAME}. */
+    /** Argv plus the (always empty) host child-process environment and the 0600 {@code --env-file}. */
     public record Prepared(List<String> argv, Map<String, String> childEnv, Path envFile) {
     }
 
     private ContainerEnv() {
     }
 
-    /** Appends {@code -e NAME} for every entry. Values are not placed in argv. */
+    /** True when {@code key} is a valid POSIX environment variable name. */
+    public static boolean isValidKey(String key) {
+        return key != null && ENV_KEY.matcher(key).matches();
+    }
+
+    /** Case-insensitive defense-in-depth check for host client-control variables. */
+    public static boolean isClientControl(String key) {
+        if (key == null || key.isEmpty()) {
+            return false;
+        }
+        String upper = key.toUpperCase(Locale.ROOT);
+        return CLIENT_CONTROL.contains(upper)
+                || upper.startsWith("LD_")
+                || upper.startsWith("DYLD_")
+                || upper.startsWith("CONTAINERS_")
+                || upper.startsWith("CONTAINER_")
+                || upper.startsWith("XDG_");
+    }
+
+    /** Appends {@code -e NAME} for every entry after validating key syntax. Values are not placed in argv. */
     public static void appendNameOnly(List<String> argv, Map<String, String> env) {
         if (env == null || env.isEmpty()) {
             return;
         }
         for (Map.Entry<String, String> e : env.entrySet()) {
-            if (e.getKey() == null || e.getKey().isBlank()) {
-                continue;
+            String key = e.getKey();
+            if (key == null || key.isBlank()) {
+                throw new IllegalArgumentException("container env key must not be blank");
+            }
+            if (!isValidKey(key)) {
+                throw new IllegalArgumentException("invalid container env key: " + key);
             }
             argv.add("-e");
-            argv.add(e.getKey());
+            argv.add(key);
         }
     }
 
     /**
-     * Splits {@code containerEnv} into the child-process environment and, when a
-     * name would retarget the podman client, a 0600 env-file. {@code argv} is
-     * the name-only form from {@link #appendNameOnly}; client-control names are
-     * removed from it and replaced with {@code --env-file}.
+     * Writes ALL {@code containerEnv} entries into a mode-0600 {@code --env-file} (stripping
+     * {@code \r}/{@code \n} in values and validating keys against {@code ^[A-Za-z_][A-Za-z0-9_]*$}),
+     * removes bare {@code -e NAME} flags from {@code argv}, and leaves {@code childEnv} empty so
+     * zero container/job environment variables enter the host {@code podman} process environment.
      */
     public static Prepared prepare(List<String> argv, Map<String, String> containerEnv, Path dataDir) {
-        Map<String, String> child = new LinkedHashMap<>();
         Map<String, String> file = new LinkedHashMap<>();
         if (containerEnv != null) {
             for (Map.Entry<String, String> e : containerEnv.entrySet()) {
-                if (e.getKey() == null || e.getKey().isBlank()) {
-                    continue;
+                String key = e.getKey();
+                if (key == null || key.isBlank()) {
+                    throw new IllegalArgumentException("container env key must not be blank");
                 }
-                String value = e.getValue() == null ? "" : e.getValue();
-                if (CLIENT_CONTROL.contains(e.getKey())) {
-                    file.put(e.getKey(), value);
-                } else {
-                    child.put(e.getKey(), value);
+                if (!isValidKey(key)) {
+                    throw new IllegalArgumentException("invalid container env key: " + key);
                 }
+                String rawVal = e.getValue() == null ? "" : e.getValue();
+                if (rawVal.indexOf('\0') >= 0) {
+                    throw new IllegalStateException(
+                            "container env " + key + " contains NUL and cannot be passed to the sandbox");
+                }
+                String cleanVal = rawVal.replace("\r", "").replace("\n", "");
+                file.put(key, cleanVal);
             }
         }
         List<String> out = stripClientControlFlags(argv, file.keySet());
@@ -90,7 +131,7 @@ public final class ContainerEnv {
                 out.add(envFile.toAbsolutePath().toString());
             }
         }
-        return new Prepared(List.copyOf(out), Map.copyOf(child), envFile);
+        return new Prepared(List.copyOf(out), Map.of(), envFile);
     }
 
     /** Daemon data directory: {@code sqs.dataDir} property, else {@code SQS_DATA_DIR}, else {@code ./data}. */
@@ -144,7 +185,7 @@ public final class ContainerEnv {
     private static Path writeEnvFile(Path dataDir, Map<String, String> vars) {
         StringBuilder body = new StringBuilder();
         for (Map.Entry<String, String> e : vars.entrySet()) {
-            if (e.getKey().indexOf('=') >= 0 || e.getKey().indexOf('\n') >= 0 || e.getKey().indexOf('\0') >= 0
+            if (!isValidKey(e.getKey())
                     || e.getValue().indexOf('\n') >= 0 || e.getValue().indexOf('\r') >= 0
                     || e.getValue().indexOf('\0') >= 0) {
                 throw new IllegalStateException(
@@ -156,17 +197,22 @@ public final class ContainerEnv {
             Path dir = dataDir.toAbsolutePath().normalize().resolve("container-env");
             Files.createDirectories(dir);
             posix(dir, "rwx------");
-            Path tmp = dir.resolve("env-" + UUID.randomUUID() + ".tmp");
-            Files.writeString(tmp, body.toString(), StandardCharsets.UTF_8);
-            posix(tmp, "rw-------");
-            Path dest = dir.resolve("env-" + UUID.randomUUID() + ".env");
+            Path tmp = Files.createTempFile(dir, "env-", ".tmp");
             try {
-                Files.move(tmp, dest, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException ex) {
-                Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING);
+                posix(tmp, "rw-------");
+                Files.writeString(tmp, body.toString(), StandardCharsets.UTF_8);
+                posix(tmp, "rw-------");
+                Path dest = dir.resolve("env-" + UUID.randomUUID() + ".env");
+                try {
+                    Files.move(tmp, dest, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException ex) {
+                    Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING);
+                }
+                posix(dest, "rw-------");
+                return dest;
+            } finally {
+                Files.deleteIfExists(tmp);
             }
-            posix(dest, "rw-------");
-            return dest;
         } catch (IOException e) {
             throw new IllegalStateException("could not write the container env-file: " + e.getClass().getSimpleName());
         }

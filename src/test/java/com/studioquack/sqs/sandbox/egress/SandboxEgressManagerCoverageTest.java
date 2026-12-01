@@ -84,6 +84,12 @@ class SandboxEgressManagerCoverageTest {
         assertTrue(ran.isEmpty(), "the bring-up that builds the rules discovers the network itself");
     }
 
+    @Test
+    void sh060_nonDegradedNetworkWithMissingSubnet_throwsIllegalStateException() {
+        // sqs-jobs is NOT in present and NOT degraded → fail closed so READY is not cached.
+        assertThrows(IllegalStateException.class, () -> manager.coverSandboxNetwork("sqs-jobs"));
+    }
+
     private SandboxEgressManager manager() {
         SandboxEgressManager.CommandExec exec = (argv, timeout) -> {
             ran.add(List.copyOf(argv));

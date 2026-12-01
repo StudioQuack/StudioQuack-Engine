@@ -17,6 +17,9 @@ public interface SubPiPendingRepository extends JpaRepository<SubPiPendingEntity
     /** PENDING children NOT stamped with the current boot epoch — the recover-by-fail candidates. */
     List<SubPiPendingEntity> findByStatusAndClientEpochNot(String status, String clientEpoch);
 
+    /** Direct children registered under {@code parentWorkflowExecutionId}. */
+    List<SubPiPendingEntity> findByParentWorkflowExecutionId(String parentWorkflowExecutionId);
+
     /** Terminal rows last touched before {@code cutoff} — the 7-day retention sweep candidates. */
     List<SubPiPendingEntity> findByStatusInAndUpdatedAtBefore(List<String> statuses, OffsetDateTime cutoff);
 }

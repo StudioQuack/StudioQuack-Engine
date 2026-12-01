@@ -56,7 +56,16 @@ public class SetNetworkRulesCommandHandler implements DaemonCommandHandler {
     public DaemonCommandOutcome handle(DaemonCommand command) {
         try {
             String payload = command == null ? null : command.payload();
-            JsonNode root = objectMapper.readTree(payload == null || payload.isBlank() ? "{}" : payload);
+            if (payload == null || payload.isBlank()) {
+                return DaemonCommandOutcome.failed("set-network-rules: missing payload");
+            }
+            JsonNode root = objectMapper.readTree(payload);
+            if (root == null || !root.isObject() || !root.has("rules") || !root.get("rules").isArray()) {
+                return DaemonCommandOutcome.failed("set-network-rules: payload requires a 'rules' array");
+            }
+            if (root.has("outbound") && !root.get("outbound").isNull() && !root.get("outbound").isArray()) {
+                return DaemonCommandOutcome.failed("set-network-rules: 'outbound' must be an array");
+            }
             List<NetworkRuleStore.Rule> parsed = NetworkRuleStore.parse(root);
             List<NetworkRuleStore.OutboundRule> parsedOutbound = NetworkRuleStore.parseOutbound(root);
             networkRuleStore.replaceAll(parsed, parsedOutbound);

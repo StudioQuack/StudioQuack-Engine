@@ -63,10 +63,12 @@ public class CallActivityChildFailureListener implements ExecutionListener {
                 return;
             }
             String superExecutionId = piExecution.getSuperExecutionId();
-            String parentPiId = engine.historicProcessInstances()
+            var historicMatches = engine.historicProcessInstances()
                     .processInstanceId(execution.getProcessInstanceId())
-                    .singleResult()
-                    .getSuperProcessInstanceId();
+                    .listPage(0, 2);
+            String parentPiId = historicMatches.size() == 1
+                    ? historicMatches.get(0).getSuperProcessInstanceId()
+                    : null;
             if (StringUtils.isBlank(parentPiId)) {
                 return;
             }

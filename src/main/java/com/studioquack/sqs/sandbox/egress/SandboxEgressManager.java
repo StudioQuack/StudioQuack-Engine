@@ -423,10 +423,14 @@ public class SandboxEgressManager {
                     false, List.of());
 
             List<List<String>> commands = new ArrayList<>();
+            boolean programIpv6 = OverlayEgressRules.hasIpv6Target(nets) && ip6tablesAvailable();
             boolean resetGrants = firstEver && grantChainStale;
             if (firstEver) {
                 // Reconcile: flush + rebuild the shared skeleton (MASQUERADE + local denies).
                 commands.addAll(OverlayEgressRules.reconcileCommands(next.toPlan(), nets));
+                if (programIpv6) {
+                    commands.addAll(OverlayEgressRules.reconcileIpv6Commands(next.toPlan(), nets));
+                }
                 if (resetGrants) {
                     // Rules already in PERBOX at (re)initialization belong to a dead process's containers.
                     commands.addAll(OverlayEgressRules.resetGrantChainCommands());
@@ -438,8 +442,17 @@ public class SandboxEgressManager {
                             previous.toPlan(), nets)) {
                         runTolerated(del);
                     }
+                    if (programIpv6) {
+                        for (List<String> del6 : OverlayEgressRules.removeNetworkIpv6Commands(
+                                previous.toPlan(), nets)) {
+                            runTolerated(del6);
+                        }
+                    }
                 }
                 commands.addAll(OverlayEgressRules.addNetworkCommands(next.toPlan(), nets));
+                if (programIpv6) {
+                    commands.addAll(OverlayEgressRules.addNetworkIpv6Commands(next.toPlan(), nets));
+                }
             }
             PodmanNetnsTarget machine = netns;
             // A rootless machine's namespace must be held open first, or the rules die with it.
@@ -504,14 +517,22 @@ public class SandboxEgressManager {
             List<SandboxNet> discovered = networkDiscovery.apply(podmanCli);
             List<SandboxNet> present = discovered == null ? List.of() : discovered;
             if (present.stream().noneMatch(net -> net.name().equals(networkName))) {
-                // Pre-netavark (CNI) podman reports no subnet, so there is nothing to hook.
-                log.warn("sandbox.egress: sandbox network {} reports no subnet — it cannot be hooked "
-                        + "into the host firewall", networkName);
-                return;
+                if (SandboxNetworkEnsure.isDegraded(networkName)) {
+                    // Pre-netavark (CNI) podman reports no subnet, so there is nothing to hook.
+                    log.warn("sandbox.egress: sandbox network {} reports no subnet (degraded CNI) — "
+                            + "it cannot be hooked into the host firewall", networkName);
+                    return;
+                }
+                log.error("sandbox.egress: sandbox network {} reports no subnet — refusing attachment",
+                        networkName);
+                throw new IllegalStateException("sandbox network '" + networkName
+                        + "' reports no subnet and cannot be filtered by the host firewall");
             }
             List<SandboxNet> added = new ArrayList<>();
             for (SandboxNet net : present) {
-                if (lastNets.stream().noneMatch(known -> known.subnetCidr().equals(net.subnetCidr()))) {
+                if (lastNets.stream().noneMatch(known -> known.subnetCidr().equals(net.subnetCidr())
+                        && java.util.Objects.equals(known.ipv6SubnetCidr(), net.ipv6SubnetCidr())
+                        && java.util.Objects.equals(known.bridgeIface(), net.bridgeIface()))) {
                     added.add(net);
                 }
             }
@@ -521,7 +542,18 @@ public class SandboxEgressManager {
             PodmanNetnsTarget machine = netns;
             String failure = machine == null ? null : machine.ensureAnchor();
             if (failure == null) {
-                failure = applyAll(OverlayEgressRules.addSubnetCommands(added, present));
+                List<List<String>> cmds = new ArrayList<>(OverlayEgressRules.addSubnetCommands(added, present));
+                if (OverlayEgressRules.hasIpv6Target(added) && ip6tablesAvailable()) {
+                    if (lastNets.stream().noneMatch(SandboxNet::hasIpv6) && defaultNetworkKey != null) {
+                        NetworkState def = networks.get(defaultNetworkKey);
+                        if (def != null) {
+                            cmds.addAll(OverlayEgressRules.reconcileIpv6Commands(def.toPlan(), present));
+                        }
+                    } else {
+                        cmds.addAll(OverlayEgressRules.addSubnetIpv6Commands(added, present));
+                    }
+                }
+                failure = applyAll(cmds);
             }
             if (failure != null) {
                 log.error("sandbox.egress: sandbox network {} could not be hooked into the host firewall "
@@ -817,24 +849,31 @@ public class SandboxEgressManager {
                 LiveGrants live = e.getValue();
                 NetworkState net = enforcedNetwork(live.networkKey());
                 if (net == null) {
-                    // The container's network is gone (finalized under it should not happen — the
-                    // drain waits for empty — but fail closed rather than recompute against a
-                    // network it is not on).
+                    // The container's network is gone: fail closed, retaining any rule whose -D
+                    // failed with a real error (such as xtables lock contention) for the next pass.
+                    List<List<String>> retained = new ArrayList<>();
                     for (List<String> rule : live.appliedRules()) {
                         List<String> del = new ArrayList<>(rule);
                         del.set(1, "-D");
-                        runTolerated(del);
+                        ExecResult r = runElevated(del);
+                        if (!r.ok() && !toleratedFailure(del, r)) {
+                            retained.add(rule);
+                        } else {
+                            killEstablishedFlowForRemovedGrant(rule);
+                        }
                     }
-                    e.setValue(new LiveGrants(live.networkKey(), List.of()));
+                    e.setValue(new LiveGrants(live.networkKey(), List.copyOf(retained)));
                     continue;
                 }
                 List<List<String>> desired = ContainerOverlayGrants.rulesFor(
                         e.getKey(), net.iface(), resolveGrants(net.key()));
                 List<List<String>> applied = live.appliedRules();
+                List<List<String>> nextStoredRules = new ArrayList<>(desired.size());
                 int added = 0;
                 int removed = 0;
                 for (List<String> rule : desired) {
                     if (applied.contains(rule)) {
+                        nextStoredRules.add(rule);
                         continue;
                     }
                     List<String> check = new ArrayList<>(rule);
@@ -847,6 +886,7 @@ public class SandboxEgressManager {
                             continue;
                         }
                     }
+                    nextStoredRules.add(rule);
                     added++;
                 }
                 for (List<String> rule : applied) {
@@ -856,6 +896,14 @@ public class SandboxEgressManager {
                     List<String> del = new ArrayList<>(rule);
                     del.set(1, "-D");
                     ExecResult r = runElevated(del);
+                    if (!r.ok() && !toleratedFailure(del, r)) {
+                        log.warn("sandbox.egress: grant reprogram remove failed for {} (retaining for retry): {}",
+                                e.getKey(), firstLine(r.stderr()));
+                        if (!nextStoredRules.contains(rule)) {
+                            nextStoredRules.add(rule);
+                        }
+                        continue;
+                    }
                     if (!r.ok()) {
                         log.debug("sandbox.egress: grant reprogram remove miss for {}: {}",
                                 e.getKey(), firstLine(r.stderr()));
@@ -870,7 +918,7 @@ public class SandboxEgressManager {
                     log.info("sandbox.egress: reprogrammed {} (+{} -{} rule(s)) after peer/rule change",
                             e.getKey(), added, removed);
                 }
-                e.setValue(new LiveGrants(live.networkKey(), desired));
+                e.setValue(new LiveGrants(live.networkKey(), List.copyOf(nextStoredRules)));
             }
         }
     }
@@ -1078,9 +1126,18 @@ public class SandboxEgressManager {
         return out;
     }
 
+    private boolean ip6tablesAvailable() {
+        try {
+            return runElevated(List.of("ip6tables", "--version")).ok();
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
     /**
      * Tolerate absent-rule checks ({@code -C} miss), chain-exists on {@code -N}, and
-     * {@code ip rule del} misses — same posture as other idempotent overlay-rule markers.
+     * {@code ip rule del} misses — keyed strictly to the operation verb so missing chains/tables
+     * on {@code -A}/{@code -I} or lock failures on {@code -D} never fail open.
      */
     private static boolean isCheck(List<String> argv) {
         return stripSudo(argv).contains("-C");
@@ -1091,14 +1148,30 @@ public class SandboxEgressManager {
             return true;
         }
         List<String> bare = stripSudo(argv);
-        String err = r.stderr().toLowerCase(Locale.ROOT);
-        if (bare.contains("-N") && (err.contains("exist") || err.contains("file exists"))) {
-            return true;
+        if (bare.isEmpty()) {
+            return false;
         }
         if (bare.contains("rule") && bare.contains("del")) {
             return true;
         }
-        return err.contains("exist") || err.contains("already");
+        String err = r.stderr().toLowerCase(Locale.ROOT);
+        boolean ipset = bare.get(0).contains("ipset");
+        if (bare.contains("-N") || (ipset && bare.contains("create"))) {
+            return err.contains("already exists") || err.contains("file exists");
+        }
+        if (bare.contains("-D") || bare.contains("-F") || bare.contains("-X")
+                || (ipset && (bare.contains("destroy") || bare.contains("flush") || bare.contains("del")))) {
+            return err.contains("bad rule")
+                    || err.contains("no chain/target/match")
+                    || err.contains("does not exist");
+        }
+        if (bare.contains("-A") || bare.contains("-I") || (ipset && bare.contains("add"))) {
+            if (err.contains("does not exist")) {
+                return false;
+            }
+            return err.contains("file exists") || err.contains("already exists");
+        }
+        return false;
     }
 
     private static List<String> stripSudo(List<String> argv) {
@@ -1243,13 +1316,15 @@ public class SandboxEgressManager {
             }
         }
         if (jobsInfo != null && jobsInfo.subnetCidr() != null && jobsInfo.gatewayIp() != null) {
-            out.add(new SandboxNet(jobsInfo.name(), jobsInfo.subnetCidr(), jobsInfo.gatewayIp()));
+            out.add(new SandboxNet(jobsInfo.name(), jobsInfo.subnetCidr(), jobsInfo.gatewayIp(),
+                    jobsInfo.ipv6SubnetCidr(), null));
         }
         for (String name : List.of(SandboxNetworks.STATEFUL, SandboxNetworks.BUILD)) {
             SandboxNetworkEnsure.SandboxNetworkInfo info =
                     SandboxNetworkEnsure.inspect(cli, name, runner);
             if (info != null && info.subnetCidr() != null && info.gatewayIp() != null) {
-                out.add(new SandboxNet(info.name(), info.subnetCidr(), info.gatewayIp()));
+                out.add(new SandboxNet(info.name(), info.subnetCidr(), info.gatewayIp(),
+                        info.ipv6SubnetCidr(), null));
             }
         }
         return out;

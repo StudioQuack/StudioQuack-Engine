@@ -70,33 +70,28 @@ public final class SandboxDns {
         return List.copyOf(servers);
     }
 
-    /** IPv4 dotted-quad with each octet 0–255, or an IPv6 literal (any token with ':'). */
-    private static boolean isIpLiteral(String s) {
+    /**
+     * Pure syntactic IPv4 dotted-quad or IPv6 literal validation (zero DNS lookups).
+     * Rejects leading {@code '-'}, {@code '%'} zone IDs, and bracketed literals.
+     */
+    static boolean isIpLiteral(String s) {
         if (s == null || s.isEmpty()) {
             return false;
         }
-        if (s.indexOf(':') >= 0) {
-            // IPv6 literal — podman accepts full/compressed forms; a zone id (fe80::1%eth0)
-            // is meaningless for an upstream resolver but harmless, so no further parsing.
-            return true;
-        }
-        String[] o = s.split("\\.", -1);
-        if (o.length != 4) {
+        if (s.charAt(0) == '-' || s.indexOf('%') >= 0
+                || s.charAt(0) == '[' || s.charAt(s.length() - 1) == ']') {
             return false;
         }
-        for (String octet : o) {
-            if (octet.isEmpty() || octet.length() > 3) {
-                return false;
-            }
-            for (int i = 0; i < octet.length(); i++) {
-                if (!Character.isDigit(octet.charAt(i))) {
-                    return false;
-                }
-            }
-            if (Integer.parseInt(octet) > 255) {
+        for (int i = 0; i < s.length(); i++) {
+            if (Character.isWhitespace(s.charAt(i)) || Character.isISOControl(s.charAt(i))) {
                 return false;
             }
         }
-        return true;
+        try {
+            java.net.InetAddress.ofLiteral(s);
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 }

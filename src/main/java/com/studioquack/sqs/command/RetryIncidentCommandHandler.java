@@ -5,12 +5,15 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studioquack.sqs.channel.command.DaemonCommand;
 import com.studioquack.sqs.channel.command.DaemonCommandHandler;
 import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
+import com.studioquack.sqs.channel.config.SqsChannelProperties;
 import com.studioquack.sqs.engine.SqsEngine;
+import com.studioquack.sqs.engine.halt.ExecutionHaltGuard;
 import com.studioquack.sqs.engine.runtime.EngineVariableNames;
 import com.studioquack.sqs.engine.runtime.HeldJobRequeue;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.activiti.engine.runtime.Job;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
@@ -38,6 +41,11 @@ public class RetryIncidentCommandHandler implements DaemonCommandHandler {
     private final SqsEngine sqsEngine;
     private final HeldJobRequeue heldJobRequeue;
 
+    @Autowired(required = false)
+    private SqsChannelProperties channel;
+    @Autowired(required = false)
+    private ExecutionHaltGuard executionHaltGuard;
+
     @Override
     public String type() {
         return TYPE;
@@ -53,6 +61,15 @@ public class RetryIncidentCommandHandler implements DaemonCommandHandler {
         }
         if (payload == null || !payload.hasProcessInstance()) {
             return DaemonCommandOutcome.failed("retry-incident: payload requires processInstanceId");
+        }
+        try {
+            CommandEnvGuard.resolveAndVerifyEnvId(payload.envId(), channel == null ? null : channel.getEnvId());
+        } catch (CommandEnvGuard.EnvMismatchException envMismatch) {
+            return DaemonCommandOutcome.failed("retry-incident: " + envMismatch.getMessage());
+        }
+        String haltRefusal = executionHaltGuard == null ? null : executionHaltGuard.refusal();
+        if (haltRefusal != null) {
+            return DaemonCommandOutcome.failed("retry-incident: " + haltRefusal);
         }
 
         // The BE may address the run by its workflowExecutionId (business key); map it to the live PI.

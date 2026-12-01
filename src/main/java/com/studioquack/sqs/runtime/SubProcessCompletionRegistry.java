@@ -161,13 +161,100 @@ public class SubProcessCompletionRegistry {
         }
         String current = workflowExecutionId;
         for (int hops = 0; hops < 32; hops++) {
-            String parent = childToParentRunId.get(current);
+            String parent = parentOf(current);
             if (parent == null || parent.equals(current)) {
                 return current;
             }
             current = parent;
         }
         return current;
+    }
+
+    private String parentOf(String childWorkflowExecutionId) {
+        if (childWorkflowExecutionId == null || childWorkflowExecutionId.isBlank()) {
+            return null;
+        }
+        String inMem = childToParentRunId.get(childWorkflowExecutionId);
+        if (inMem != null && !inMem.isBlank()) {
+            return inMem;
+        }
+        if (durablyEnabled()) {
+            try {
+                return repository.findById(childWorkflowExecutionId)
+                        .map(SubPiPendingEntity::getParentWorkflowExecutionId)
+                        .filter(p -> p != null && !p.isBlank())
+                        .orElse(null);
+            } catch (RuntimeException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Direct child sub-PI {@code workflowExecutionId}s registered under {@code parentWorkflowExecutionId}
+     * across both the live in-memory map and the durable {@code sub_pi_pending} table.
+     */
+    public java.util.Set<String> directChildRunIds(String parentWorkflowExecutionId) {
+        if (parentWorkflowExecutionId == null || parentWorkflowExecutionId.isBlank()) {
+            return java.util.Set.of();
+        }
+        java.util.Set<String> children = new java.util.LinkedHashSet<>();
+        synchronized (childToParentRunId) {
+            for (Map.Entry<String, String> entry : childToParentRunId.entrySet()) {
+                if (parentWorkflowExecutionId.equals(entry.getValue())
+                        && entry.getKey() != null && !entry.getKey().isBlank()) {
+                    children.add(entry.getKey());
+                }
+            }
+        }
+        if (durablyEnabled()) {
+            try {
+                for (SubPiPendingEntity row : repository.findByParentWorkflowExecutionId(parentWorkflowExecutionId)) {
+                    if (row != null && row.getChildWorkflowExecutionId() != null
+                            && !row.getChildWorkflowExecutionId().isBlank()) {
+                        children.add(row.getChildWorkflowExecutionId());
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                // Best-effort durable lookup; in-memory links still apply.
+            }
+        }
+        children.remove(parentWorkflowExecutionId);
+        return java.util.Collections.unmodifiableSet(children);
+    }
+
+    /**
+     * Full parent/child sub-PI family tree containing {@code workflowExecutionId} (root + all
+     * descendants, bounded to 256 members with cycle protection).
+     */
+    public java.util.Set<String> familyRunIds(String workflowExecutionId) {
+        if (workflowExecutionId == null || workflowExecutionId.isBlank()) {
+            return java.util.Set.of();
+        }
+        String trimmed = workflowExecutionId.trim();
+        String root = resolveReportableRunId(trimmed);
+        java.util.Set<String> family = new java.util.LinkedHashSet<>();
+        java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>();
+        if (root != null && !root.isBlank()) {
+            family.add(root);
+            queue.add(root);
+        }
+        if (family.add(trimmed)) {
+            queue.add(trimmed);
+        }
+        while (!queue.isEmpty() && family.size() < 256) {
+            String cur = queue.poll();
+            for (String child : directChildRunIds(cur)) {
+                if (family.size() >= 256) {
+                    break;
+                }
+                if (family.add(child)) {
+                    queue.add(child);
+                }
+            }
+        }
+        return java.util.Collections.unmodifiableSet(family);
     }
 
     /**

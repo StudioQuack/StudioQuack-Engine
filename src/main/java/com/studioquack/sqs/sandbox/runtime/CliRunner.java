@@ -227,8 +227,8 @@ public final class CliRunner {
     }
 
     /**
-     * Name-only {@code -e} stays in argv; values go to the child environment. Client-control names
-     * move to a 0600 env-file.
+     * All container environment variables travel exclusively via a mode-0600 {@code --env-file};
+     * zero container/job environment variables are placed in {@link ProcessBuilder#environment()}.
      */
     private static Launched launch(List<String> argv, java.util.Map<String, String> containerEnv) {
         try {
@@ -236,8 +236,11 @@ public final class CliRunner {
                     ? new ContainerEnv.Prepared(argv, java.util.Map.of(), null)
                     : ContainerEnv.prepare(argv, containerEnv, ContainerEnv.dataDir());
             ProcessBuilder pb = new ProcessBuilder(prepared.argv());
-            if (!prepared.childEnv().isEmpty()) {
-                pb.environment().putAll(prepared.childEnv());
+            for (java.util.Map.Entry<String, String> entry : prepared.childEnv().entrySet()) {
+                if (ContainerEnv.isValidKey(entry.getKey())
+                        && !ContainerEnv.isClientControl(entry.getKey())) {
+                    pb.environment().put(entry.getKey(), entry.getValue());
+                }
             }
             pb.redirectErrorStream(false);
             return new Launched(pb, prepared.envFile(), null);

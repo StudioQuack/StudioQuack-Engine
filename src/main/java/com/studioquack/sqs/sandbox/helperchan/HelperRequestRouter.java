@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.studioquack.sqs.aimodel.AiModelProviderProxy;
+import com.studioquack.sqs.channel.net.OverlayAddresses;
 import com.studioquack.sqs.channel.wg.GrantedPeerDirectory;
 import com.studioquack.sqs.channel.wg.mesh.CrossEnvAuthorizationClient;
 import com.studioquack.sqs.command.MessageCorrelationService;
@@ -28,16 +29,20 @@ import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -74,6 +79,21 @@ public class HelperRequestRouter {
 
     /** Cap on per-job {@code llm-request} node-log entries (agent loops can call per iteration). */
     private static final int MAX_LLM_REQUEST_LOGS_PER_JOB = 32;
+    /** Buffered execute/stream ceiling (16 MiB). */
+    static final int MAX_EXECUTE_STREAM_BUFFERED_BYTES = 16 * 1024 * 1024;
+    /** Buffered cross-env peer LLM response ceiling (32 MiB). */
+    public static final int MAX_PEER_LLM_RESPONSE_BYTES = 32 * 1024 * 1024;
+
+    /** Exact allowlist of helper/overlay LLM sub-routes accessible to user sandboxes and peers. */
+    public static final Set<String> ALLOWED_LLM_SUBS = Set.of(
+            "chat", "chat/completions", "completion", "completions",
+            "embeddings", "models", "tokenize");
+    /** Admin model lifecycle routes reserved exclusively for control-plane commands. */
+    public static final Set<String> BLOCKED_ADMIN_LLM_SUBS = Set.of(
+            "load", "unload", "download", "download/status", "download-status");
+    /** Allowed helper endpoints when a sandbox job runs in {@code transform} mode. */
+    static final Set<String> TRANSFORM_MODE_ALLOWED_SUBS = Set.of(
+            "init", "result", "fail", "cancelled", "escalate", "signal", "message");
 
     /** One routed result: an HTTP-shaped status/body/contentType tuple, transport-independent. */
     public record RoutedResponse(int status, byte[] body, String contentType) {
@@ -139,8 +159,14 @@ public class HelperRequestRouter {
     @Autowired(required = false)
     private Redactor redactor;
     private final Map<String, HelperJob> jobsByToken = new ConcurrentHashMap<>();
-    /** Per-token 401 counts in a rolling minute; caps log spam and marks a throttled window. */
-    private final ConcurrentHashMap<String, long[]> unauthWindow = new ConcurrentHashMap<>();
+    private static final int MAX_UNAUTH_WINDOW_ENTRIES = 1024;
+    /** Per-token 401 counts in a rolling minute; bounded O(1) LRU keyed by SHA-256 of the bearer. */
+    private final Map<String, long[]> unauthWindow = new LinkedHashMap<>(128, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, long[]> eldest) {
+            return size() > MAX_UNAUTH_WINDOW_ENTRIES;
+        }
+    };
     private static final int UNAUTH_WARN_EVERY = 8;
     private static final long UNAUTH_WINDOW_MS = 60_000L;
     /**
@@ -360,22 +386,30 @@ public class HelperRequestRouter {
             sink.oneShot(401, "application/json", jsonBytes(Map.of("error", "unauthorized")));
             return;
         }
-        String path = sub == null ? "" : sub;
+        String rawPath = sub == null ? "" : sub;
+        int qIdx = rawPath.indexOf('?');
+        String subPath = qIdx < 0 ? rawPath : rawPath.substring(0, qIdx);
+        String subQuery = qIdx < 0 ? null : rawPath.substring(qIdx + 1);
         byte[] safeBody = body == null ? new byte[0] : body;
         job.beginRequest();
         try {
-            if ("execute/stream".equals(path)) {
+            if (isTransformRestricted(job, subPath)) {
+                sink.oneShot(403, "application/json", jsonBytes(
+                        Map.of("error", "forbidden_in_transform_mode", "path", subPath)));
+                return;
+            }
+            if ("execute/stream".equals(subPath)) {
                 handleExecuteStream(job, safeBody, sink);
                 return;
             }
-            if (path.startsWith("llm/") && wantsStream(safeBody) && HelperSse.acceptsEventStream(accept)) {
-                handleLlmStream(job, method, path.substring("llm/".length()), safeBody, sink);
+            if (subPath.startsWith("llm/") && wantsStream(safeBody) && HelperSse.acceptsEventStream(accept)) {
+                handleLlmStream(job, method, subPath.substring("llm/".length()), subQuery, safeBody, sink);
                 return;
             }
-            RoutedResponse r = dispatch(method, path, job, safeBody);
+            RoutedResponse r = dispatch(method, rawPath, job, safeBody);
             sink.oneShot(r.status(), r.contentType(), r.body());
         } catch (Exception e) {
-            log.debug("helper-router: stream handler error sub={}: {}", path, e.toString());
+            log.debug("helper-router: stream handler error sub={}: {}", subPath, e.toString());
             sink.oneShot(500, "application/json", jsonBytes(Map.of("error", "internal")));
         } finally {
             job.endRequest();
@@ -394,26 +428,47 @@ public class HelperRequestRouter {
             log.debug("helper-router: broker round-trip probe answered 401");
             return;
         }
-        String key = bearer == null ? "" : bearer;
+        String raw = bearer == null ? "" : bearer;
+        String key = sha256Hex(raw);
         long now = System.currentTimeMillis();
-        long[] w = unauthWindow.compute(key, (k, prev) -> {
+        long n;
+        synchronized (unauthWindow) {
+            long[] prev = unauthWindow.get(key);
             if (prev == null || now - prev[0] > UNAUTH_WINDOW_MS) {
-                return new long[]{now, 1L};
+                unauthWindow.put(key, new long[]{now, 1L});
+                n = 1L;
+            } else {
+                prev[1]++;
+                n = prev[1];
             }
-            prev[1]++;
-            return prev;
-        });
-        long n = w[1];
+        }
         if (n <= 3 || n % UNAUTH_WARN_EVERY == 0) {
             log.warn("helper-router: unauthorized bearer (count={} in {}ms window, tokenLen={}, jobs={})",
-                    n, UNAUTH_WINDOW_MS, key.length(), jobsByToken.size());
-        }
-        if (unauthWindow.size() > 2048) {
-            unauthWindow.entrySet().removeIf(e -> now - e.getValue()[0] > UNAUTH_WINDOW_MS);
+                    n, UNAUTH_WINDOW_MS, raw.length(), jobsByToken.size());
         }
     }
 
+    private static String sha256Hex(String input) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(md.digest(input.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            return input.length() <= 64 ? input : input.substring(0, 64);
+        }
+    }
+
+    private static boolean isTransformRestricted(HelperJob job, String subPath) {
+        return job != null && "transform".equalsIgnoreCase(job.jobMode())
+                && !TRANSFORM_MODE_ALLOWED_SUBS.contains(subPath);
+    }
+
     private RoutedResponse dispatch(String method, String sub, HelperJob job, byte[] body) {
+        int qPos = sub.indexOf('?');
+        String subPath = qPos < 0 ? sub : sub.substring(0, qPos);
+        if (isTransformRestricted(job, subPath)) {
+            return RoutedResponse.json(403, jsonBytes(
+                    Map.of("error", "forbidden_in_transform_mode", "path", subPath)));
+        }
         if (sub.startsWith("input/")) {
             return handleInput(job, sub.substring("input/".length()));
         }
@@ -779,7 +834,20 @@ public class HelperRequestRouter {
             return RoutedResponse.json(400, jsonBytes(Map.of("error", "bad json")));
         }
         m.putIfAbsent("at", RFC3339.format(java.time.Instant.now()));
-        job.metrics().add(m);
+        Redactor r = redactor != null ? redactor : new Redactor();
+        Object scrubbed = r.redactTree(m, job.secretLiterals());
+        Map<String, Object> toStore;
+        if (scrubbed instanceof Map<?, ?> map) {
+            toStore = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> e : map.entrySet()) {
+                toStore.put(String.valueOf(e.getKey()), e.getValue());
+            }
+        } else {
+            toStore = m;
+        }
+        if (!job.tryAppendMetric(toStore)) {
+            return RoutedResponse.json(200, jsonBytes(Map.of("ok", false, "truncated", true)));
+        }
         return RoutedResponse.json(200, jsonBytes(Map.of("ok", true)));
     }
 
@@ -815,7 +883,7 @@ public class HelperRequestRouter {
         if (b == null) {
             return RoutedResponse.json(400, jsonBytes(Map.of("error", "bad json")));
         }
-        job.dispatch().add(b);
+        job.tryAppendDispatch(b);
         // Offline/dev echo: hand back an empty list so node-to-node chains are deterministic.
         return RoutedResponse.json(200, jsonBytes(List.of()));
     }
@@ -837,6 +905,16 @@ public class HelperRequestRouter {
      * was already validated in {@link #route}.
      */
     private RoutedResponse handleLlm(HelperJob job, String method, String llmSub, String llmQuery, byte[] body) {
+        RoutedResponse subDenial = checkLlmSubAllowed(llmSub);
+        if (subDenial != null) {
+            return subDenial;
+        }
+        String sanitizedQuery;
+        try {
+            sanitizedQuery = sanitizeLlmQuery(llmQuery);
+        } catch (IllegalArgumentException badQuery) {
+            return RoutedResponse.json(400, jsonBytes(Map.of("error", "invalid_query", "detail", badQuery.getMessage())));
+        }
         // TEST-MOCK: no provider proxy and no envId strip — llm is disabled for the job.
         if (job.mockResponses() != null) {
             return RoutedResponse.json(501, jsonBytes(Map.of("error", "llm_disabled_in_test")));
@@ -869,12 +947,52 @@ public class HelperRequestRouter {
         }
         if (peer.isEmpty()) {
             // Local path — byte-for-byte today's behaviour when no envId was present.
-            AiModelProviderProxy.ProxyResult result = llmProxy.forward(llmSub, method, llmQuery, forwardBody,
+            AiModelProviderProxy.ProxyResult result = llmProxy.forward(llmSub, method, sanitizedQuery, forwardBody,
                     str(job.executionContext().get("workflowExecutionId")));
             return RoutedResponse.raw(result.status(), result.body(), result.contentType());
         }
-        return forwardLlmToPeer(peer.get(), method, llmSub, llmQuery, forwardBody,
+        return forwardLlmToPeer(peer.get(), method, llmSub, sanitizedQuery, forwardBody,
                 str(job.executionContext().get("workflowExecutionId")));
+    }
+
+    public static RoutedResponse checkLlmSubAllowed(String llmSub) {
+        if (llmSub == null || llmSub.isEmpty()) {
+            return RoutedResponse.json(404, "{\"error\":\"no such llm endpoint\"}".getBytes(StandardCharsets.UTF_8));
+        }
+        String normalized = llmSub.trim();
+        if (BLOCKED_ADMIN_LLM_SUBS.contains(normalized)) {
+            return RoutedResponse.json(403, ("{\"error\":\"forbidden_llm_route\","
+                    + "\"detail\":\"LLM model lifecycle routes are restricted to the control plane\"}")
+                    .getBytes(StandardCharsets.UTF_8));
+        }
+        if (!ALLOWED_LLM_SUBS.contains(normalized)) {
+            return RoutedResponse.json(404, "{\"error\":\"no such llm endpoint\"}".getBytes(StandardCharsets.UTF_8));
+        }
+        return null;
+    }
+
+    public static String sanitizeLlmQuery(String rawQuery) {
+        if (rawQuery == null || rawQuery.isBlank()) {
+            return null;
+        }
+        if (rawQuery.length() > 1024) {
+            throw new IllegalArgumentException("query string too long");
+        }
+        for (int i = 0; i < rawQuery.length(); i++) {
+            char c = rawQuery.charAt(i);
+            boolean safe = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '_' || c == '-' || c == '.' || c == '=' || c == '&'
+                    || c == '%' || c == '+' || c == ',' || c == ':';
+            if (!safe) {
+                throw new IllegalArgumentException("unsafe character in query string");
+            }
+        }
+        if (rawQuery.contains("..")) {
+            throw new IllegalArgumentException("unsafe sequence in query string");
+        }
+        return rawQuery;
     }
 
     /**
@@ -1048,6 +1166,10 @@ public class HelperRequestRouter {
                             + "backend that cannot sign cannot cross environments). Re-handshake "
                             + "against a signing backend and retry.");
         }
+        if (meshPeerHttp != null && meshPeerHttp.meshCaPem() == null) {
+            return llmError(503, HelperExecuteService.ERROR_PEER_TLS_NOT_READY,
+                    "cross-env llm to '" + peer.envId() + "' refused: mesh TLS CA is not yet initialized");
+        }
         String address = resolvePeerIp(peer);
         if (address == null || address.isBlank()) {
             return llmError(502, CrossEnvCallException.ERROR_PEER_UNREACHABLE,
@@ -1055,8 +1177,9 @@ public class HelperRequestRouter {
                             + "') is absent or offline in the local mesh map. "
                             + grantedPeerDirectory.size() + " granted peer(s) known.");
         }
-        String baseUrl = peerScheme() + "://" + address + ":" + overlayExecutePort;
-        String url = baseUrl + "/sqs/v1/overlay/llm/" + llmSub;
+        String baseUrl = peerScheme() + "://" + OverlayAddresses.formatHostPort(address, overlayExecutePort);
+        String url = baseUrl + "/sqs/v1/overlay/llm/" + llmSub
+                + (llmQuery == null || llmQuery.isBlank() ? "" : "?" + llmQuery);
         boolean get = "GET".equalsIgnoreCase(method);
         log.info("helper-router: cross-env llm {} {} → peer env={} ('{}') addr={}",
                 method, llmSub, peer.envId(), peer.name(), address);
@@ -1064,10 +1187,12 @@ public class HelperRequestRouter {
         if (llmCancellation != null) {
             llmCancellation.register(runKey, call);
         }
+        HttpResponse.BodyHandler<byte[]> boundedHandler =
+                info -> HelperExecuteService.boundedByteArraySubscriber(MAX_PEER_LLM_RESPONSE_BYTES);
         try {
             HttpResponse<byte[]> resp = sendPeerWithConnectRetry(
                     buildPeerLlmRequest(url, get, body, meshToken, "application/json", call.callId),
-                    HttpResponse.BodyHandlers.ofByteArray(), peer, call);
+                    boundedHandler, peer, call);
             if (resp.statusCode() == 401 && refreshMeshIdentity()) {
                 // The callee authenticates BEFORE parsing the body (MeshPeerAuthenticator), so a
                 // 401 means nothing ran on the peer — one retry cannot double-execute.
@@ -1078,11 +1203,14 @@ public class HelperRequestRouter {
                             peer.envId(), peer.name());
                     resp = sendPeerWithConnectRetry(
                             buildPeerLlmRequest(url, get, body, fresh, "application/json", call.callId),
-                            HttpResponse.BodyHandlers.ofByteArray(), peer, call);
+                            boundedHandler, peer, call);
                 }
             }
             return mapPeerLlmResponse(peer, resp.statusCode(), resp.body(),
                     resp.headers().firstValue("Content-Type").orElse("application/json"));
+        } catch (HelperExecuteService.PeerResponseTooLargeException tooLarge) {
+            return llmError(502, "peer_response_too_large",
+                    "cross-env llm response from " + peer.envId() + " exceeded 32 MiB limit");
         } catch (IOException e) {
             if (call.cancelled) {
                 return llmError(502, "peer_call_cancelled", "cross-env llm to " + peer.envId()
@@ -1116,7 +1244,8 @@ public class HelperRequestRouter {
      * provider SSE chunk-by-chunk (the callee {@code OverlayPeerListener} already does this).
      */
     private void forwardLlmToPeerStream(GrantedPeerDirectory.GrantedPeer peer, String method,
-                                        String llmSub, byte[] body, HelperStreamSink sink, String runKey) {
+                                        String llmSub, String llmQuery, byte[] body,
+                                        HelperStreamSink sink, String runKey) {
         String meshToken = meshIdentity == null ? null : meshIdentity.currentToken().orElse(null);
         if (meshToken == null) {
             RoutedResponse err = llmError(502, CrossEnvCallException.ERROR_PEER_REJECTED_IDENTITY,
@@ -1124,6 +1253,12 @@ public class HelperRequestRouter {
                             + "backend-signed mesh identity (the handshake delivered no meshToken — a "
                             + "backend that cannot sign cannot cross environments). Re-handshake "
                             + "against a signing backend and retry.");
+            sink.oneShot(err.status(), err.contentType(), err.body());
+            return;
+        }
+        if (meshPeerHttp != null && meshPeerHttp.meshCaPem() == null) {
+            RoutedResponse err = llmError(503, HelperExecuteService.ERROR_PEER_TLS_NOT_READY,
+                    "cross-env llm to '" + peer.envId() + "' refused: mesh TLS CA is not yet initialized");
             sink.oneShot(err.status(), err.contentType(), err.body());
             return;
         }
@@ -1136,8 +1271,9 @@ public class HelperRequestRouter {
             sink.oneShot(err.status(), err.contentType(), err.body());
             return;
         }
-        String baseUrl = peerScheme() + "://" + address + ":" + overlayExecutePort;
-        String url = baseUrl + "/sqs/v1/overlay/llm/" + llmSub;
+        String baseUrl = peerScheme() + "://" + OverlayAddresses.formatHostPort(address, overlayExecutePort);
+        String url = baseUrl + "/sqs/v1/overlay/llm/" + llmSub
+                + (llmQuery == null || llmQuery.isBlank() ? "" : "?" + llmQuery);
         boolean get = "GET".equalsIgnoreCase(method);
         log.info("helper-router: cross-env llm {} {} → peer env={} ('{}') addr={} stream=true",
                 method, llmSub, peer.envId(), peer.name(), address);
@@ -1154,6 +1290,7 @@ public class HelperRequestRouter {
                 // 401 = rejected pre-body (MeshPeerAuthenticator); nothing ran — retry once.
                 String fresh = meshIdentity == null ? null : meshIdentity.currentToken().orElse(null);
                 if (fresh != null && !fresh.equals(meshToken)) {
+                    closeQuietly(resp.body());
                     log.info("helper-router: peer {} ('{}') refused the mesh token (401) — "
                             + "re-handshook; retrying the stream once with the fresh identity",
                             peer.envId(), peer.name());
@@ -1164,6 +1301,10 @@ public class HelperRequestRouter {
                 }
             }
             relayPeerLlmStream(peer, resp, sink, call);
+        } catch (HelperExecuteService.PeerResponseTooLargeException tooLarge) {
+            RoutedResponse err = llmError(502, "peer_response_too_large",
+                    "cross-env llm response from " + peer.envId() + " exceeded 32 MiB limit");
+            sink.oneShot(err.status(), err.contentType(), err.body());
         } catch (IOException e) {
             if (call.cancelled) {
                 RoutedResponse err = llmError(502, "peer_call_cancelled",
@@ -1208,7 +1349,7 @@ public class HelperRequestRouter {
             call.relaying(in);
             boolean sse = HelperSse.acceptsEventStream(contentType);
             if (!sse || status == 401 || status == 403) {
-                byte[] all = in == null ? new byte[0] : in.readAllBytes();
+                byte[] all = readBoundedStream(in, MAX_PEER_LLM_RESPONSE_BYTES);
                 RoutedResponse mapped = mapPeerLlmResponse(peer, status, all, contentType);
                 if (mapped.status() >= 400 || !isJsonCompletion(mapped.body())) {
                     sink.oneShot(mapped.status(), mapped.contentType(), mapped.body());
@@ -1393,15 +1534,15 @@ public class HelperRequestRouter {
                     emptyToNull(str(b.get("nodeId"))), emptyToNull(str(b.get("envId"))));
             return RoutedResponse.json(200, jsonBytes(result));
         } catch (CrossEnvCallException crossEnv) {
-            // A recognised cross-env code rides the 502 in an errorCode field. 400-family codes stay 502: the
-            // helper channel is not the auth boundary — the CODE is what the script/user reads.
             log.warn("helper-router: cross-env execute failed job={} port={} code={}: {}",
                     job.id(), portValue, crossEnv.errorCode(), crossEnv.getMessage());
             Map<String, Object> err = new LinkedHashMap<>();
             err.put("errorCode", crossEnv.errorCode());
-            err.put("error", "execute failed");
+            err.put("error", HelperExecuteService.ERROR_PEER_TLS_NOT_READY.equals(crossEnv.errorCode())
+                    ? HelperExecuteService.ERROR_PEER_TLS_NOT_READY : "execute failed");
             err.put("detail", str(crossEnv.getMessage()));
-            return RoutedResponse.json(502, jsonBytes(err));
+            int errStatus = HelperExecuteService.ERROR_PEER_TLS_NOT_READY.equals(crossEnv.errorCode()) ? 503 : 502;
+            return RoutedResponse.json(errStatus, jsonBytes(err));
         } catch (Exception e) {
             log.warn("helper-router: execute failed job={} port={}: {}", job.id(), portValue, e.toString());
             return RoutedResponse.json(502, jsonBytes(Map.of("error", "execute failed", "detail", str(e.getMessage()))));
@@ -1658,27 +1799,44 @@ public class HelperRequestRouter {
         ByteArrayOutputStream buf = new ByteArrayOutputStream();
         int[] status = {200};
         String[] contentType = {HelperSse.CONTENT_TYPE};
+        AtomicBoolean overflowed = new AtomicBoolean(false);
         handleExecuteStream(job, body, new HelperStreamSink() {
             @Override
             public void oneShot(int s, String ct, byte[] bytes) {
                 status[0] = s;
                 contentType[0] = ct == null ? "application/json" : ct;
                 if (bytes != null && bytes.length > 0) {
+                    if ((long) buf.size() + bytes.length > MAX_EXECUTE_STREAM_BUFFERED_BYTES) {
+                        overflowed.set(true);
+                        return;
+                    }
                     buf.writeBytes(bytes);
                 }
             }
 
             @Override
             public void chunk(int s, String ct, byte[] chunk, int seq, boolean done) {
+                if (overflowed.get()) {
+                    return;
+                }
                 status[0] = s;
                 if (ct != null && !ct.isBlank()) {
                     contentType[0] = ct;
                 }
                 if (chunk != null && chunk.length > 0) {
+                    if ((long) buf.size() + chunk.length > MAX_EXECUTE_STREAM_BUFFERED_BYTES) {
+                        overflowed.set(true);
+                        return;
+                    }
                     buf.writeBytes(chunk);
                 }
             }
         });
+        if (overflowed.get()) {
+            return RoutedResponse.json(413, jsonBytes(Map.of(
+                    "error", "stream_response_too_large",
+                    "detail", "buffered execute/stream exceeded 16 MiB limit")));
+        }
         return RoutedResponse.raw(status[0], buf.toByteArray(), contentType[0]);
     }
 
@@ -1769,8 +1927,21 @@ public class HelperRequestRouter {
      * Cross-env overlay asks the peer for SSE ({@link #forwardLlmToPeerStream}) and
      * relays slices onto this sink — a one-shot JSON peer body is reframed as SSE.
      */
-    private void handleLlmStream(HelperJob job, String method, String llmSub, byte[] body,
-                                 HelperStreamSink sink) {
+    private void handleLlmStream(HelperJob job, String method, String llmSub, String llmQuery,
+                                 byte[] body, HelperStreamSink sink) {
+        RoutedResponse subDenial = checkLlmSubAllowed(llmSub);
+        if (subDenial != null) {
+            sink.oneShot(subDenial.status(), subDenial.contentType(), subDenial.body());
+            return;
+        }
+        String sanitizedQuery;
+        try {
+            sanitizedQuery = sanitizeLlmQuery(llmQuery);
+        } catch (IllegalArgumentException badQuery) {
+            sink.oneShot(400, "application/json",
+                    jsonBytes(Map.of("error", "invalid_query", "detail", badQuery.getMessage())));
+            return;
+        }
         if (job.mockResponses() != null) {
             sink.oneShot(501, "application/json", jsonBytes(Map.of("error", "llm_disabled_in_test")));
             return;
@@ -1802,7 +1973,7 @@ public class HelperRequestRouter {
         }
         recordLlmRequestSummary(job, llmSub, forwardBody, true);
         if (peer.isPresent()) {
-            forwardLlmToPeerStream(peer.get(), method, llmSub, forwardBody, sink,
+            forwardLlmToPeerStream(peer.get(), method, llmSub, sanitizedQuery, forwardBody, sink,
                     str(job.executionContext().get("workflowExecutionId")));
             return;
         }
@@ -1812,7 +1983,7 @@ public class HelperRequestRouter {
         // (LlmStreamCancellationRegistry) — otherwise the local LLM server keeps producing
         // tokens for a run that no longer exists.
         String runKey = str(job.executionContext().get("workflowExecutionId"));
-        llmProxy.forwardStream(llmSub, method, forwardBody, (status, contentType, chunk, last) -> {
+        llmProxy.forwardStream(llmSub, method, forwardBody, sanitizedQuery, (status, contentType, chunk, last) -> {
             byte[] bytes = chunk == null ? new byte[0] : chunk;
             String ct = contentType == null || contentType.isBlank() ? "application/json" : contentType;
             if (!usedOneShot.get() && seq.get() == 0 && last && !ct.toLowerCase(java.util.Locale.ROOT)
@@ -1880,12 +2051,54 @@ public class HelperRequestRouter {
         return null;
     }
 
+    private static byte[] readBoundedStream(InputStream in, int maxBytes) throws IOException {
+        if (in == null) {
+            return new byte[0];
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int total = 0;
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            if (n <= 0) {
+                continue;
+            }
+            if ((long) total + n > maxBytes) {
+                throw new HelperExecuteService.PeerResponseTooLargeException(maxBytes);
+            }
+            out.write(buf, 0, n);
+            total += n;
+        }
+        return out.toByteArray();
+    }
+
+    private static void closeQuietly(InputStream in) {
+        if (in != null) {
+            try {
+                in.close();
+            } catch (IOException ignored) {
+                // best-effort stream cleanup
+            }
+        }
+    }
+
     private String peerScheme() {
-        return meshPeerHttp != null && meshPeerHttp.meshCaPem() != null ? "https" : "http";
+        if (meshPeerHttp != null) {
+            if (meshPeerHttp.meshCaPem() == null) {
+                throw new CrossEnvCallException(HelperExecuteService.ERROR_PEER_TLS_NOT_READY,
+                        "mesh TLS CA is not yet initialized");
+            }
+            return "https";
+        }
+        return "http";
     }
 
     private HttpClient peerHttp(String targetEnvId) {
-        if (meshPeerHttp != null && meshPeerHttp.meshCaPem() != null) {
+        if (meshPeerHttp != null) {
+            if (meshPeerHttp.meshCaPem() == null) {
+                throw new CrossEnvCallException(HelperExecuteService.ERROR_PEER_TLS_NOT_READY,
+                        "mesh TLS CA is not yet initialized");
+            }
             return meshPeerHttp.clientFor(targetEnvId);
         }
         return peerLlmHttp;

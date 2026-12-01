@@ -21,8 +21,15 @@ import org.springframework.stereotype.Component;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -457,7 +464,8 @@ public class DependencyInstaller {
     /* ------------------------------------------------------------------ */
 
     private void installPython(DependencyEntry entry, String key, String name, String version) {
-        Path target = config.targetRoot().resolve("python");
+        Path depsRoot = config.targetRoot();
+        Path target = depsRoot.resolve("python");
         try {
             Files.createDirectories(target);
         } catch (IOException e) {
@@ -473,15 +481,38 @@ public class DependencyInstaller {
         if (!ensureInstallNetwork(entry)) {
             return;
         }
-        String cname = registerContainerName(key);
-        Map<String, String> env = installEnv(true);
-        List<String> argv = buildContainerPipArgv(containerRuntime.cli(), imageFor(SandboxLanguage.PYTHON),
-                target.toString(), name, version, cname, env);
-        log.info("deps: installing python name={} version={} mode=container", name,
-                version.isEmpty() ? "latest" : version);
-        CliRunner.Result result = runner.run(argv, config.installTimeout(), env);
-        inFlightContainer.remove(key);
-        finishInstall(entry, key, name, version, target, result, /* python */ true);
+        Path stageDir = null;
+        try {
+            stageDir = createStagingDir(depsRoot);
+            String cname = registerContainerName(key);
+            Map<String, String> env = installEnv(true);
+            List<String> argv = buildContainerPipArgv(containerRuntime.cli(), imageFor(SandboxLanguage.PYTHON),
+                    stageDir.toString(), name, version, cname, env);
+            log.info("deps: installing python name={} version={} mode=container", name,
+                    version.isEmpty() ? "latest" : version);
+            CliRunner.Result result;
+            try {
+                result = runner.run(argv, config.installTimeout(), env);
+            } finally {
+                inFlightContainer.remove(key);
+            }
+            if (result != null && result.ok()) {
+                try {
+                    validateAndMergeStagedInstall(stageDir, target, name, true);
+                } catch (IOException e) {
+                    log.warn("deps: staged python install rejected name={}: {}", name, e.toString());
+                    reporter.report(entry, STATE_FAILED, null, null, null,
+                            "staged dependency rejected: " + e.getMessage());
+                    return;
+                }
+            }
+            finishInstall(entry, key, name, version, target, result, /* python */ true);
+        } catch (IOException e) {
+            reporter.report(entry, STATE_FAILED, null, null, null,
+                    "could not prepare dep staging dir: " + e.getMessage());
+        } finally {
+            deleteTreeNoFollow(stageDir);
+        }
     }
 
     /* ------------------------------------------------------------------ */
@@ -489,7 +520,8 @@ public class DependencyInstaller {
     /* ------------------------------------------------------------------ */
 
     private void installNode(DependencyEntry entry, String key, String name, String version) {
-        Path target = config.targetRoot().resolve("node");
+        Path depsRoot = config.targetRoot();
+        Path target = depsRoot.resolve("node");
         try {
             Files.createDirectories(target);
         } catch (IOException e) {
@@ -505,15 +537,38 @@ public class DependencyInstaller {
         if (!ensureInstallNetwork(entry)) {
             return;
         }
-        String cname = registerContainerName(key);
-        Map<String, String> env = installEnv(false);
-        List<String> argv = buildContainerNpmArgv(containerRuntime.cli(), imageFor(SandboxLanguage.JAVASCRIPT),
-                target.toString(), name, version, cname, env);
-        log.info("deps: installing node name={} version={} mode=container", name,
-                version.isEmpty() ? "latest" : version);
-        CliRunner.Result result = runner.run(argv, config.installTimeout(), env);
-        inFlightContainer.remove(key);
-        finishInstall(entry, key, name, version, target, result, /* python */ false);
+        Path stageDir = null;
+        try {
+            stageDir = createStagingDir(depsRoot);
+            String cname = registerContainerName(key);
+            Map<String, String> env = installEnv(false);
+            List<String> argv = buildContainerNpmArgv(containerRuntime.cli(), imageFor(SandboxLanguage.JAVASCRIPT),
+                    stageDir.toString(), name, version, cname, env);
+            log.info("deps: installing node name={} version={} mode=container", name,
+                    version.isEmpty() ? "latest" : version);
+            CliRunner.Result result;
+            try {
+                result = runner.run(argv, config.installTimeout(), env);
+            } finally {
+                inFlightContainer.remove(key);
+            }
+            if (result != null && result.ok()) {
+                try {
+                    validateAndMergeStagedInstall(stageDir, target, name, false);
+                } catch (IOException e) {
+                    log.warn("deps: staged node install rejected name={}: {}", name, e.toString());
+                    reporter.report(entry, STATE_FAILED, null, null, null,
+                            "staged dependency rejected: " + e.getMessage());
+                    return;
+                }
+            }
+            finishInstall(entry, key, name, version, target, result, /* python */ false);
+        } catch (IOException e) {
+            reporter.report(entry, STATE_FAILED, null, null, null,
+                    "could not prepare dep staging dir: " + e.getMessage());
+        } finally {
+            deleteTreeNoFollow(stageDir);
+        }
     }
 
     /* ------------------------------------------------------------------ */
@@ -587,6 +642,9 @@ public class DependencyInstaller {
         argv.add("ALL");
         argv.add("--security-opt");
         argv.add("no-new-privileges");
+        argv.add("--read-only");
+        argv.add("--tmpfs");
+        argv.add("/tmp:rw,noexec,nosuid,size=256m");
         boolean seccompRequired = containerRuntime != null && containerRuntime.isolationEnforced();
         String seccomp = SeccompProfile.profilePath(seccompRequired);
         if (seccomp != null && !seccomp.isBlank()) {
@@ -739,6 +797,250 @@ public class DependencyInstaller {
         } else {
             log.warn("deps: {} installed on disk but the status echo was not accepted; "
                     + "the next manifest push will retry", name);
+        }
+    }
+
+    private Path createStagingDir(Path depsRoot) throws IOException {
+        Files.createDirectories(depsRoot);
+        Path stageDir = Files.createTempDirectory(depsRoot, ".stage-");
+        try {
+            Files.setPosixFilePermissions(stageDir, PosixFilePermissions.fromString("rwxr-xr-x"));
+        } catch (UnsupportedOperationException | IOException ignore) {
+            // Non-POSIX or restricted filesystem: default permissions apply.
+        }
+        return stageDir;
+    }
+
+    /**
+     * Inspects staged entries on the host without following symlinks, rejects any symlink escaping
+     * {@code stageDir}, and merges installed entries into {@code target} without letting an
+     * unrelated package overwrite already-cached packages.
+     */
+    static void validateAndMergeStagedInstall(Path stageDir, Path target, String requestedName, boolean python)
+            throws IOException {
+        if (stageDir == null || !Files.isDirectory(stageDir, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        Path stageReal = stageDir.toRealPath(LinkOption.NOFOLLOW_LINKS);
+        validateNoEscapingSymlinks(stageReal);
+        Files.createDirectories(target);
+        if (python) {
+            mergeStagedPython(stageReal, target, requestedName);
+        } else {
+            mergeStagedNode(stageReal, target, requestedName);
+        }
+    }
+
+    private static void validateNoEscapingSymlinks(Path stageReal) throws IOException {
+        Files.walkFileTree(stageReal, new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                if (Files.isSymbolicLink(file)) {
+                    resolveSymlinkInsideRoot(stageReal, file, 0);
+                }
+                return FileVisitResult.CONTINUE;
+            }
+        });
+    }
+
+    private static Path resolveSymlinkInsideRoot(Path rootReal, Path linkPath, int depth) throws IOException {
+        if (depth > 16) {
+            throw new IOException("symlink loop in staged dependency: " + linkPath.getFileName());
+        }
+        Path linkTarget = Files.readSymbolicLink(linkPath);
+        if (linkTarget.isAbsolute()) {
+            throw new IOException("absolute symlink in staged dependency is not allowed: " + linkTarget);
+        }
+        Path cur = linkPath.getParent().toRealPath(LinkOption.NOFOLLOW_LINKS);
+        for (Path part : linkTarget) {
+            String seg = part.toString();
+            if (seg.isEmpty() || ".".equals(seg)) {
+                continue;
+            }
+            if ("..".equals(seg)) {
+                cur = cur.getParent();
+                if (cur == null || !cur.startsWith(rootReal)) {
+                    throw new IOException("symlink escapes staging directory: " + linkTarget);
+                }
+                continue;
+            }
+            Path next = cur.resolve(part).normalize();
+            if (!next.startsWith(rootReal)) {
+                throw new IOException("symlink escapes staging directory: " + linkTarget);
+            }
+            if (Files.isSymbolicLink(next)) {
+                cur = resolveSymlinkInsideRoot(rootReal, next, depth + 1);
+            } else {
+                cur = next;
+            }
+        }
+        return cur;
+    }
+
+    private static void mergeStagedPython(Path stageDir, Path target, String requestedName) throws IOException {
+        String wantPep = pep503(requestedName);
+        try (var stream = Files.list(stageDir)) {
+            for (Path child : (Iterable<Path>) stream::iterator) {
+                String fname = child.getFileName().toString();
+                if ("bin".equals(fname) && Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS)) {
+                    Path dstBin = target.resolve("bin");
+                    Files.createDirectories(dstBin);
+                    try (var bins = Files.list(child)) {
+                        for (Path binChild : (Iterable<Path>) bins::iterator) {
+                            Path dstChild = dstBin.resolve(binChild.getFileName());
+                            if (!Files.exists(dstChild, LinkOption.NOFOLLOW_LINKS)) {
+                                moveEntryNoFollow(binChild, dstChild);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Path dst = target.resolve(fname);
+                if (matchesPythonPackageEntry(fname, wantPep)) {
+                    if (fname.endsWith(".dist-info")) {
+                        removeStalePythonDistInfo(target, wantPep, fname);
+                    }
+                    deleteTreeNoFollow(dst);
+                    moveEntryNoFollow(child, dst);
+                } else if (!Files.exists(dst, LinkOption.NOFOLLOW_LINKS)) {
+                    moveEntryNoFollow(child, dst);
+                }
+            }
+        }
+    }
+
+    private static boolean matchesPythonPackageEntry(String fileName, String wantPep) {
+        if (wantPep == null || wantPep.isEmpty()) {
+            return false;
+        }
+        if (fileName.endsWith(".dist-info")) {
+            String base = fileName.substring(0, fileName.length() - ".dist-info".length());
+            int dash = base.lastIndexOf('-');
+            return dash > 0 && pep503(base.substring(0, dash)).equals(wantPep);
+        }
+        String stem = fileName.endsWith(".py")
+                ? fileName.substring(0, fileName.length() - 3)
+                : fileName;
+        return pep503(stem).equals(wantPep);
+    }
+
+    private static void removeStalePythonDistInfo(Path target, String wantPep, String keepName) throws IOException {
+        try (var stream = Files.list(target)) {
+            for (Path existing : (Iterable<Path>) stream::iterator) {
+                String d = existing.getFileName().toString();
+                if (!d.equals(keepName) && d.endsWith(".dist-info") && matchesPythonPackageEntry(d, wantPep)) {
+                    deleteTreeNoFollow(existing);
+                }
+            }
+        }
+    }
+
+    private static void mergeStagedNode(Path stageDir, Path target, String requestedName) throws IOException {
+        Path stagedNm = stageDir.resolve("node_modules");
+        if (!Files.isDirectory(stagedNm, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        Path targetNm = target.resolve("node_modules");
+        Files.createDirectories(targetNm);
+        String wantLower = requestedName == null ? "" : requestedName.trim().toLowerCase(Locale.ROOT);
+        try (var stream = Files.list(stagedNm)) {
+            for (Path pkg : (Iterable<Path>) stream::iterator) {
+                String pname = pkg.getFileName().toString();
+                if (".package-lock.json".equals(pname)) {
+                    continue;
+                }
+                if (".bin".equals(pname) && Files.isDirectory(pkg, LinkOption.NOFOLLOW_LINKS)) {
+                    Path dstBin = targetNm.resolve(".bin");
+                    Files.createDirectories(dstBin);
+                    try (var bins = Files.list(pkg)) {
+                        for (Path binChild : (Iterable<Path>) bins::iterator) {
+                            Path dstChild = dstBin.resolve(binChild.getFileName());
+                            if (!Files.exists(dstChild, LinkOption.NOFOLLOW_LINKS)) {
+                                moveEntryNoFollow(binChild, dstChild);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (pname.startsWith("@") && Files.isDirectory(pkg, LinkOption.NOFOLLOW_LINKS)) {
+                    Path dstScope = targetNm.resolve(pname);
+                    Files.createDirectories(dstScope);
+                    try (var scoped = Files.list(pkg)) {
+                        for (Path scopedPkg : (Iterable<Path>) scoped::iterator) {
+                            String fullName = (pname + "/" + scopedPkg.getFileName().toString())
+                                    .toLowerCase(Locale.ROOT);
+                            Path dstScoped = dstScope.resolve(scopedPkg.getFileName());
+                            if (fullName.equals(wantLower)) {
+                                deleteTreeNoFollow(dstScoped);
+                                moveEntryNoFollow(scopedPkg, dstScoped);
+                            } else if (!Files.exists(dstScoped, LinkOption.NOFOLLOW_LINKS)) {
+                                moveEntryNoFollow(scopedPkg, dstScoped);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Path dstPkg = targetNm.resolve(pname);
+                if (pname.toLowerCase(Locale.ROOT).equals(wantLower)) {
+                    deleteTreeNoFollow(dstPkg);
+                    moveEntryNoFollow(pkg, dstPkg);
+                } else if (!Files.exists(dstPkg, LinkOption.NOFOLLOW_LINKS)) {
+                    moveEntryNoFollow(pkg, dstPkg);
+                }
+            }
+        }
+    }
+
+    private static void moveEntryNoFollow(Path src, Path dst) throws IOException {
+        try {
+            Files.move(src, dst, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            copyTreeNoFollow(src, dst);
+            deleteTreeNoFollow(src);
+        }
+    }
+
+    private static void copyTreeNoFollow(Path src, Path dst) throws IOException {
+        Files.walkFileTree(src, new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
+                Files.createDirectories(dst.resolve(src.relativize(dir)));
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                Path rel = dst.resolve(src.relativize(file));
+                if (Files.isSymbolicLink(file)) {
+                    Files.createSymbolicLink(rel, Files.readSymbolicLink(file));
+                } else {
+                    Files.copy(file, rel, LinkOption.NOFOLLOW_LINKS, StandardCopyOption.REPLACE_EXISTING);
+                }
+                return FileVisitResult.CONTINUE;
+            }
+        });
+    }
+
+    static void deleteTreeNoFollow(Path root) {
+        if (root == null || !Files.exists(root, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        try {
+            Files.walkFileTree(root, new SimpleFileVisitor<>() {
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                    Files.deleteIfExists(file);
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult postVisitDirectory(Path dir, IOException exc) throws IOException {
+                    Files.deleteIfExists(dir);
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+        } catch (IOException e) {
+            log.debug("deps: staging cleanup failed path={}: {}", root, e.getMessage());
         }
     }
 

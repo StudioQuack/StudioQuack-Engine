@@ -17,6 +17,7 @@ const READY_PATH = BASE + '.ready';
 const LOG_PATH = BASE + '.log';
 const WORKDIR = process.env.SQ_RUNNER_WORKDIR || '/sandbox';
 const FILES_DIR = path.join(WORKDIR, 'files');
+const MAX_REQUEST_BYTES = 128 * 1024 * 1024;
 const PRELOADS = String(process.env.SQ_RUNNER_PRELOADS || '')
   .split(',').map((m) => m.trim()).filter(Boolean);
 
@@ -167,7 +168,15 @@ function isCancel(req) {
 // Lays the job out as the cold bootstrap would: script + files in the tmpfs, the exact environment
 // `podman exec` gave the client plus the resolved secrets (never written to disk), cwd, argv.
 function prepareJob(req) {
-  const scriptName = path.basename(String(req.script_name || 'main.js'));
+  const rawScript = String(req.script_name || 'main.js');
+  if (rawScript.includes('/') || rawScript.includes('\\') || rawScript.includes('\0')
+      || rawScript === '.' || rawScript === '..') {
+    throw new Error('sandbox.script: refused slashed name');
+  }
+  const scriptName = path.basename(rawScript);
+  if (!scriptName || scriptName === '.' || scriptName === '..') {
+    throw new Error('sandbox.script: refused slashed name');
+  }
   const scriptPath = path.join(WORKDIR, scriptName);
   fs.mkdirSync(WORKDIR, { recursive: true });
   fs.writeFileSync(scriptPath, Buffer.from(String(req.script_b64 || ''), 'base64'));
@@ -238,16 +247,34 @@ function onRequest(server, conn, req) {
 }
 
 function onConnection(server, conn) {
-  let buf = '';
-  conn.setEncoding('utf8');
+  let chunks = [];
+  let total = 0;
   conn.on('error', () => {});
   conn.on('data', (chunk) => {
-    if (buf === null) return;
-    buf += chunk;
-    const nl = buf.indexOf('\n');
-    if (nl < 0) return;
-    const line = buf.slice(0, nl);
-    buf = null;
+    if (chunks === null) return;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    const nl = buf.indexOf(0x0a);
+    if (nl < 0) {
+      total += buf.length;
+      if (total > MAX_REQUEST_BYTES) {
+        chunks = null;
+        reply(conn, { ok: false, error: 'sq-node-runner: request exceeds maximum size' });
+        conn.destroy();
+        return;
+      }
+      chunks.push(buf);
+      return;
+    }
+    total += nl;
+    if (total > MAX_REQUEST_BYTES) {
+      chunks = null;
+      reply(conn, { ok: false, error: 'sq-node-runner: request exceeds maximum size' });
+      conn.destroy();
+      return;
+    }
+    chunks.push(buf.subarray(0, nl));
+    const line = Buffer.concat(chunks).toString('utf8');
+    chunks = null;
     let req;
     try {
       req = JSON.parse(line);
@@ -278,7 +305,7 @@ async function main() {
   });
   server.listen(SOCKET_PATH, () => {
     try {
-      fs.chmodSync(SOCKET_PATH, 0o666);
+      fs.chmodSync(SOCKET_PATH, 0o600);
     } catch (_) {
       // Same uid as every exec in the container; the mode is belt and braces.
     }

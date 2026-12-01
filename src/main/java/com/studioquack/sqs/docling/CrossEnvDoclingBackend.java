@@ -1,5 +1,6 @@
 package com.studioquack.sqs.docling;
 
+import com.studioquack.sqs.channel.net.OverlayAddresses;
 import com.studioquack.sqs.channel.wg.OverlayPeerDirectory;
 import com.studioquack.sqs.sandbox.reverse.NetworkRuleStore;
 import lombok.extern.slf4j.Slf4j;
@@ -92,7 +93,8 @@ public class CrossEnvDoclingBackend {
         // image still reaches convert with the original bytes.
         DoclingImagePreprocessor.PreparedDocument prepared =
                 imagePreprocessor.prepare(bytes, filename, mimeType);
-        String peerBaseUrl = "http://" + overlayAddress.get() + ":" + DOCLING_OVERLAY_PORT;
+        String peerBaseUrl = "http://"
+                + OverlayAddresses.formatHostPort(overlayAddress.get(), DOCLING_OVERLAY_PORT);
         // A peer-scoped client per call: conversions are seconds-to-minutes, so the construction
         // cost is noise, and nothing per-target needs caching between runs.
         DoclingClient peerClient = new DoclingClient(peerBaseUrl, convertTimeoutSeconds,

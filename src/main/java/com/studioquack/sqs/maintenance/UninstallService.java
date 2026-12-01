@@ -5,7 +5,9 @@ import com.studioquack.sqs.channel.wg.WindowsOverlayFirewall;
 import com.studioquack.sqs.sandbox.egress.PodmanNetnsTarget;
 import com.studioquack.sqs.sandbox.runtime.CliRunner;
 import com.studioquack.sqs.sandbox.runtime.ContainerRuntime;
+import com.studioquack.sqs.sandbox.stateful.StatefulRunArgs;
 import com.studioquack.sqs.sandbox.warmpool.WarmPool;
+import com.studioquack.sqs.secrets.OwnerOnlyFiles;
 import com.studioquack.sqs.secrets.inventory.ClientSecretInventoryService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
@@ -14,6 +16,7 @@ import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -33,8 +36,11 @@ import java.util.List;
 @Service
 public class UninstallService {
 
-    /** Provenance labels {@code HardeningArgs}/stateful runs stamp, so a reaper can find leftovers. */
-    private static final List<String> SANDBOX_LABELS = List.of("studioquack.sqs", "studioquack.sqs.stateful");
+    /** Provenance labels {@code HardeningArgs}/stateful/temporary runs stamp, so a reaper can find leftovers. */
+    static final List<String> SANDBOX_LABELS = List.of(
+            "studioquack.sqs",
+            "studioquack.sqs.stateful",
+            StatefulRunArgs.TEMPORARY_LABEL);
     private static final Duration REAP_TIMEOUT = Duration.ofSeconds(20);
 
     /** Uninstall marker the platform installers read. */
@@ -185,13 +191,15 @@ public class UninstallService {
             }
             try {
                 Path tombstone = p.resolveSibling(p.getFileName().toString() + ".uninstalled");
-                Files.deleteIfExists(tombstone);
-                String body = Files.readString(p);
-                Files.move(p, tombstone);
-                // Marker so operators see why a manual launch will not enroll.
-                Files.writeString(tombstone, body
-                        + "\n# INVALIDATED by uninstall at " + java.time.Instant.now()
-                        + " — env deleted; do not restore without a fresh enrollment bearer.\n");
+                String invalidatedNote = "# INVALIDATED uninstalledAt=" + java.time.Instant.now()
+                        + " - INVALIDATED by uninstall; do not restore without a fresh enrollment bearer.\n";
+                OwnerOnlyFiles.writeAtomic(tombstone, invalidatedNote.getBytes(StandardCharsets.UTF_8));
+                // Scrub raw bearer bytes from the original inode before unlinking.
+                try {
+                    OwnerOnlyFiles.writeAtomic(p, invalidatedNote.getBytes(StandardCharsets.UTF_8));
+                } catch (Exception ignored) {
+                }
+                Files.deleteIfExists(p);
                 anyCleared = true;
                 notes.add("enrollment config invalidated: " + p + " -> " + tombstone.getFileName());
                 log.info("uninstall: enrollment config invalidated path={}", p);

@@ -10,7 +10,10 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 import org.springframework.beans.factory.annotation.Value;
 
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -56,20 +59,30 @@ public class DaemonCommandRegistry {
 
     /**
      * Engine-management commands that must never queue behind a wedged handler on the heartbeat command lane: they
-     * run on the dispatcher's immediate lane instead of the serial one. The serial lane preserves execution order
-     * for workload commands (deploy → start-run), but a handler that blocks (a wedged Podman/Postgres call after a
-     * host sleep) must not delay the very commands that recover the engine — {@code net-reconnect} above all,
-     * since it is the only path that re-establishes the overlay the blocked lane depends on.
+     * run on the dispatcher's dedicated emergency pool instead of the serial lane.
      */
     public static final Set<String> IMMEDIATE_LANE_TYPES = Set.of(
-            "restart", "net-reconnect", "vm-reset", "update-daemon", "update-preview",
+            "restart", "net-reconnect", "vm-reset", "update-daemon", "update-preview");
+
+    /**
+     * Webhook ingress commands routed onto their own bounded virtual-thread lane so webhook floods can neither
+     * exhaust OS threads nor delay emergency management commands.
+     */
+    public static final Set<String> WEBHOOK_LANE_TYPES = Set.of(
             "ingest-webhook-key-event");
 
     /**
-     * True when {@code type} must run on the immediate lane (see {@link #IMMEDIATE_LANE_TYPES}).
+     * True when {@code type} must run on the immediate emergency lane (see {@link #IMMEDIATE_LANE_TYPES}).
      */
     public static boolean isImmediateLaneType(String type) {
         return type != null && IMMEDIATE_LANE_TYPES.contains(type);
+    }
+
+    /**
+     * True when {@code type} runs on the dedicated bounded webhook lane (see {@link #WEBHOOK_LANE_TYPES}).
+     */
+    public static boolean isWebhookLaneType(String type) {
+        return type != null && WEBHOOK_LANE_TYPES.contains(type);
     }
 
     /**
@@ -90,6 +103,19 @@ public class DaemonCommandRegistry {
      * CommandId → in-flight-or-completed execution, claimed atomically so only one thread runs it.
      */
     private final Map<String, Dispatch> resultCache = new ConcurrentHashMap<>();
+    private static final int MAX_VERIFIED_DRAFT_KEYS = 512;
+    /**
+     * Bounded LRU of process keys ({@code Process_<workflowId>__draft_<token>}) whose ephemeral deploy payload
+     * passed {@link #verifyZeroPhiEphemeralBpmnDeploy(String)}. Only those keys may run via {@code start-run}
+     * over the heartbeat fallback.
+     */
+    private final Set<String> verifiedZeroPhiDraftKeys = Collections.synchronizedSet(
+            Collections.newSetFromMap(new LinkedHashMap<String, Boolean>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                    return size() > MAX_VERIFIED_DRAFT_KEYS;
+                }
+            }));
 
     /**
      * How long a completed result is remembered so a re-ship re-reports instead of re-executing.
@@ -391,9 +417,15 @@ public class DaemonCommandRegistry {
     }
 
     /**
-     * Tolerated forward clock skew between BE and daemon for {@code issuedAt}.
+     * Tolerated forward clock skew between control plane and daemon for {@code issuedAt}.
      */
     static final long ISSUED_AT_FUTURE_SKEW_MS = 5 * 60_000L;
+    /**
+     * Tightened replay window (15 minutes) for ephemeral high-frequency UI polls, which are not persisted in
+     * {@link DurableCommandResultStore} and expire on the control plane after 10 minutes. Durable commands keep
+     * the full {@link #dedupTtlMs} (7 days) so daemons waking from offline sleep still accept queued work.
+     */
+    static final long EPHEMERAL_POLL_MAX_AGE_MS = 15 * 60_000L;
 
     private boolean commandMacOk(DaemonCommand command) {
         if (channelKemIkm == null) {
@@ -413,10 +445,10 @@ public class DaemonCommandRegistry {
                     command.commandId(), command.type());
             return false;
         }
-        // Replay window: the dedup cache is in-memory, so a captured signed command would
-        // run again after a restart. issuedAt is under the MAC, so an attacker cannot
-        // refresh it; bound its age to the same TTL the dedup cache uses.
-        if (!issuedAtFresh(command.issuedAt())) {
+        long maxAgeMs = isHighFrequencyPoll(command.type())
+                ? Math.min(dedupTtlMs, EPHEMERAL_POLL_MAX_AGE_MS)
+                : dedupTtlMs;
+        if (!issuedAtFresh(command.issuedAt(), maxAgeMs)) {
             log.warn("channel: refusing stale or unstamped signed command id={} type={} issuedAt={}",
                     command.commandId(), command.type(), command.issuedAt());
             return false;
@@ -424,7 +456,7 @@ public class DaemonCommandRegistry {
         return true;
     }
 
-    private boolean issuedAtFresh(String issuedAt) {
+    private static boolean issuedAtFresh(String issuedAt, long maxAgeMs) {
         if (issuedAt == null || issuedAt.isBlank()) {
             return false;
         }
@@ -435,7 +467,7 @@ public class DaemonCommandRegistry {
             return false;
         }
         long now = System.currentTimeMillis();
-        return issued <= now + ISSUED_AT_FUTURE_SKEW_MS && now - issued <= dedupTtlMs;
+        return issued <= now + ISSUED_AT_FUTURE_SKEW_MS && now - issued <= maxAgeMs;
     }
 
     private DaemonCommandResult refuseUnauthenticated(DaemonCommand command, String inboundTransport) {
@@ -543,12 +575,13 @@ public class DaemonCommandRegistry {
     }
 
     /**
-     * Heartbeat-lane admission: emergency recovery commands, read-only log pulls ({@code run-logs} /
-     * {@code engine-logs}), and zero-PHI ephemeral none-start/none-end drafts (deploy + start-run) may fall back
-     * to the HMAC-signed HTTPS heartbeat channel when the private-network overlay is unreachable (e.g. corporate
-     * firewalls blocking UDP). Customer scripts, secrets, and PHI remain strictly overlay-only.
+     * Heartbeat-lane admission: emergency recovery commands, redacted {@code FileMode.REF_ONLY} read-only log pulls
+     * ({@code run-logs} / {@code engine-logs}), and verified zero-PHI ephemeral none-start/none-end drafts (deploy +
+     * matching start-run) may fall back to the KEM-MAC-authenticated HTTPS heartbeat channel when the private-network
+     * overlay is unreachable (e.g. corporate firewalls blocking UDP). Customer scripts, secrets, and PHI remain
+     * strictly overlay-only.
      */
-    static boolean isHeartbeatLanePermitted(DaemonCommand command) {
+    boolean isHeartbeatLanePermitted(DaemonCommand command) {
         if (command == null || command.type() == null) {
             return false;
         }
@@ -557,65 +590,123 @@ public class DaemonCommandRegistry {
             return true;
         }
         if ("deploy".equals(type)) {
-            return isZeroPhiEphemeralBpmnDeploy(command.payload());
+            String draftKey = verifyZeroPhiEphemeralBpmnDeploy(command.payload());
+            if (draftKey != null) {
+                verifiedZeroPhiDraftKeys.add(draftKey);
+                return true;
+            }
+            return false;
         }
         if ("start-run".equals(type)) {
-            return isZeroPhiDraftStartRun(command.payload());
+            return isZeroPhiDraftStartRun(command.payload(), verifiedZeroPhiDraftKeys);
         }
         return false;
     }
 
-    private static boolean isZeroPhiEphemeralBpmnDeploy(String rawPayload) {
+    static boolean isZeroPhiEphemeralBpmnDeploy(String rawPayload) {
+        return verifyZeroPhiEphemeralBpmnDeploy(rawPayload) != null;
+    }
+
+    private static String verifyZeroPhiEphemeralBpmnDeploy(String rawPayload) {
         if (rawPayload == null || rawPayload.isBlank()) {
-            return false;
+            return null;
         }
         try {
             JsonNode root = PAYLOAD_JSON.readTree(rawPayload);
             if (!root.path("ephemeral").asBoolean(false)) {
-                return false;
+                return null;
             }
-            if (root.path("draftToken").asText("").isBlank()) {
-                return false;
+            String workflowId = root.path("workflowId").asText("").trim();
+            String draftToken = root.path("draftToken").asText("").trim();
+            if (workflowId.isEmpty() || draftToken.isEmpty()) {
+                return null;
             }
             if (!isAbsentOrEmpty(root.get("nodeScripts"))
                     || !isAbsentOrEmpty(root.get("nodeImages"))
                     || !isAbsentOrEmpty(root.get("globalParams"))
                     || !isAbsentOrEmpty(root.get("projectVariables"))) {
-                return false;
+                return null;
             }
             JsonNode nodes = root.get("nodes");
             if (nodes == null || !nodes.isArray() || nodes.isEmpty() || nodes.size() > 4) {
-                return false;
+                return null;
             }
+            Set<String> allowedNodeIds = new LinkedHashSet<>();
             for (JsonNode n : nodes) {
+                if (n == null || !n.isObject()) {
+                    return null;
+                }
+                String nodeId = n.path("id").asText("").trim();
+                if (nodeId.isEmpty()) {
+                    return null;
+                }
                 JsonNode data = n.get("data");
                 if (data == null || !data.isObject()) {
-                    return false;
+                    return null;
                 }
                 String bpmnType = data.path("bpmnType").asText("").trim().toLowerCase(java.util.Locale.ROOT);
                 if (!"start.event".equals(bpmnType) && !"end.event".equals(bpmnType)) {
-                    return false;
+                    return null;
                 }
                 if (!isAbsentOrEmpty(data.get("templateScript"))
                         || !isAbsentOrEmpty(data.get("configurationParameters"))
                         || !data.path("jobType").asText("").isBlank()) {
-                    return false;
+                    return null;
+                }
+                allowedNodeIds.add(nodeId);
+            }
+            JsonNode edges = root.get("edges");
+            if (edges != null && !edges.isNull()) {
+                if (!edges.isArray() || edges.size() > 8) {
+                    return null;
+                }
+                for (JsonNode e : edges) {
+                    if (e == null || !e.isObject()) {
+                        return null;
+                    }
+                    String src = e.path("source").asText("").trim();
+                    String tgt = e.path("target").asText("").trim();
+                    if (src.isEmpty() || tgt.isEmpty()
+                            || !allowedNodeIds.contains(src) || !allowedNodeIds.contains(tgt)) {
+                        return null;
+                    }
+                    if (!isPureStructuralEdge(e)) {
+                        return null;
+                    }
+                    JsonNode edgeData = e.get("data");
+                    if (edgeData != null && !edgeData.isNull()) {
+                        if (!edgeData.isObject() || !isPureStructuralEdge(edgeData)) {
+                            return null;
+                        }
+                    }
                 }
             }
-            return true;
+            return "Process_" + workflowId + "__draft_" + draftToken;
         } catch (Exception ignored) {
-            return false;
+            return null;
         }
     }
 
-    private static boolean isZeroPhiDraftStartRun(String rawPayload) {
+    private static boolean isPureStructuralEdge(JsonNode node) {
+        return isAbsentOrEmpty(node.get("transformScript"))
+                && isAbsentOrEmpty(node.get("joltSpec"))
+                && isAbsentOrEmpty(node.get("conditionExpression"))
+                && isAbsentOrEmpty(node.get("transformationSpecs"))
+                && isAbsentOrEmpty(node.get("directives"))
+                && isAbsentOrEmpty(node.get("script"))
+                && isAbsentOrEmpty(node.get("expression"));
+    }
+
+    private static boolean isZeroPhiDraftStartRun(String rawPayload, Set<String> verifiedDraftKeys) {
         if (rawPayload == null || rawPayload.isBlank()) {
             return false;
         }
         try {
             JsonNode root = PAYLOAD_JSON.readTree(rawPayload);
-            String processKey = root.path("processKey").asText("");
-            if (!processKey.contains("__draft_")) {
+            String processKey = root.path("processKey").asText("").trim();
+            if (!processKey.contains("__draft_")
+                    || verifiedDraftKeys == null
+                    || !verifiedDraftKeys.contains(processKey)) {
                 return false;
             }
             if (!isAbsentOrEmpty(root.get("seedVars"))) {

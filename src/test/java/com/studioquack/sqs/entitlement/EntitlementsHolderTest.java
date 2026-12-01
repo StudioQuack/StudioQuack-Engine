@@ -86,13 +86,25 @@ class EntitlementsHolderTest {
     }
 
     @Test
-    void applyIfFresh_nullStampFailsOpen() {
+    void applyIfFresh_nullStampFailsOpen_andPreservesExistingWatermark() {
         EntitlementsHolder holder = new EntitlementsHolder(1);
 
         assertTrue(holder.applyIfFresh(new EnvironmentEntitlements(20, false, false, false), null),
                 "an unstamped caller must never be blocked by the guard");
 
         assertEquals(20, holder.logRetentionDays());
+    }
+
+    @Test
+    void applyIfFresh_nullSnapshotReturnsFalseWithoutAdvancingWatermark() {
+        EntitlementsHolder holder = new EntitlementsHolder(1);
+        java.time.Instant t1 = java.time.Instant.parse("2026-08-26T01:49:10Z");
+        java.time.Instant t2 = java.time.Instant.parse("2026-08-26T02:00:00Z");
+
+        assertFalse(holder.applyIfFresh(null, t2), "null snapshot must not advance lastAppliedIssuedAt");
+        assertTrue(holder.applyIfFresh(new EnvironmentEntitlements(14, true, false, false), t1),
+                "legitimate snapshot older than the rejected null call must still apply");
+        assertEquals(14, holder.logRetentionDays());
     }
 
     // A pushed retention above the ceiling, including unlimited (-1), is clamped.

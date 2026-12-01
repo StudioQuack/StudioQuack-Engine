@@ -49,21 +49,14 @@ class DoclingContainerTest {
         }
     }
 
-    /** {@code -e NAME} in argv, value only in the recorded process environment. */
+    /** {@code --env-file} in argv (no {@code -e} or raw value in argv), value recorded from the env file. */
     private static void assertEnv(FakeOciCli cli, java.util.List<String> argv, String name, String value) {
-        int flag = -1;
-        for (int i = 0; i + 1 < argv.size(); i++) {
-            if ("-e".equals(argv.get(i)) && name.equals(argv.get(i + 1))) {
-                flag = i;
-                break;
-            }
-        }
-        assertTrue(flag >= 0, "missing -e " + name + " in " + argv);
-        assertFalse(argv.stream().anyMatch(a -> a.startsWith(name + "=") || a.equals(value) && value.length() > 3),
+        assertTrue(argv.contains("--env-file"), "missing --env-file in " + argv);
+        assertFalse(argv.stream().anyMatch(a -> a.startsWith(name + "=") || (a.equals(value) && value.length() > 3)),
                 "env value must not be an argv element: " + name);
         int idx = cli.calls.indexOf(argv);
-        assertTrue(idx >= 0 && idx < cli.envs.size(), "no recorded env for the run");
-        assertEquals(value, cli.envs.get(idx).get(name));
+        assertTrue(idx >= 0 && idx < cli.effectiveEnvs.size(), "no recorded env for the run");
+        assertEquals(value, cli.effectiveEnvs.get(idx).get(name));
     }
 
     private static int freePort() throws IOException {

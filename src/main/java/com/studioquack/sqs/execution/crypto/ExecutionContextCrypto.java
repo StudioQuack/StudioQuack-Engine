@@ -194,7 +194,7 @@ public class ExecutionContextCrypto {
             // Fail-loud: encryption was REQUESTED (key configured); silently
             // persisting plaintext would be a security downgrade.
             throw new IllegalStateException(
-                    "execution_context seal failed (aad=" + aad + "): " + e.getMessage(), e);
+                    "execution_context seal failed: " + e.getMessage(), e);
         }
     }
 
@@ -204,8 +204,20 @@ public class ExecutionContextCrypto {
                     "execution_context row is encrypted but no decryption key is configured — "
                             + "supply the ContextKeyProvider key that sealed it");
         }
+        Object versionObj = envelope.get(VERSION_FIELD);
+        if (!(versionObj instanceof Integer || versionObj instanceof Long
+                || versionObj instanceof Short || versionObj instanceof Byte)
+                || ((Number) versionObj).longValue() != CURRENT_VERSION) {
+            throw new IllegalStateException(
+                    "execution_context open failed: unsupported envelope version " + versionObj);
+        }
+        Object markerObj = envelope.get(MARKER);
+        if (!(markerObj instanceof String markerStr) || markerStr.isEmpty()) {
+            throw new IllegalStateException(
+                    "execution_context open failed: malformed envelope ciphertext");
+        }
         try {
-            byte[] wire = Base64.getDecoder().decode(String.valueOf(envelope.get(MARKER)));
+            byte[] wire = Base64.getDecoder().decode(markerStr);
             if (wire.length <= IV_BYTES) {
                 throw new IllegalStateException("ciphertext too short");
             }
@@ -221,7 +233,7 @@ public class ExecutionContextCrypto {
             throw e;
         } catch (Exception e) {
             throw new IllegalStateException(
-                    "execution_context open failed (aad=" + aad + "): " + e.getMessage(), e);
+                    "execution_context open failed: " + e.getMessage(), e);
         }
     }
 }

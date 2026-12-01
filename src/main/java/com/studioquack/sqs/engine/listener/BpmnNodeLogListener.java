@@ -75,8 +75,13 @@ public class BpmnNodeLogListener implements ActivitiEventListener {
     /** True sentinels only — generator-inserted {@code gwfork_}/{@code gwjoin_} are real BPMN activities. */
     private static final String[] SKIP_ACTIVITY_PREFIXES = {
             "wait_", "errgate_", "errcode_", "err_", "btimer_", "bmsg_", "bsig_", "besc_",
-            "failroute_", "hold_",
+            "failroute_", "hold_", "pin_", "catch_",
             "start_duck_", "end_duck_", "start_sub_", "end_sub_", "flow_"
+    };
+
+    /** Synthetic timeout / event-based-gateway suffixes emitted around catch/send-and-wait nodes. */
+    private static final String[] SKIP_ACTIVITY_SUFFIXES = {
+            "_ebg", "_timeout", "_timeout_end", "_timeout_err"
     };
 
     /** Generator-inserted parallel fork/join — not in the authored graph; synthesize a parallel.gateway log. */
@@ -342,6 +347,11 @@ public class BpmnNodeLogListener implements ActivitiEventListener {
         }
         for (String prefix : SKIP_ACTIVITY_PREFIXES) {
             if (activityId.startsWith(prefix)) {
+                return true;
+            }
+        }
+        for (String suffix : SKIP_ACTIVITY_SUFFIXES) {
+            if (activityId.endsWith(suffix)) {
                 return true;
             }
         }

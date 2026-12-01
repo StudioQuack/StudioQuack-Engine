@@ -1,7 +1,12 @@
 package com.studioquack.sqs.web;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.mock.web.MockHttpServletRequest;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -50,11 +55,42 @@ class LoopbackOpsGuardTest {
         assertThat(LoopbackOpsGuard.rejectReason(req)).contains("loopback-only");
     }
 
+    @AfterEach
+    void resetGuard() {
+        LoopbackOpsGuard.resetForTests();
+    }
+
     @Test
     void ipv6LoopbackIsLoopback() {
         MockHttpServletRequest req = loopbackPost();
         req.setRemoteAddr("::1");
         req.addHeader(LoopbackOpsGuard.HOST_OP_HEADER, "1");
         assertThat(LoopbackOpsGuard.rejectReason(req)).isEmpty();
+    }
+
+    @Test
+    void requireTokenModeEnforcesGeneratedHostOpTokenOnDestructiveOpsWhileHealthAcceptsInstaller(@TempDir Path tmp)
+            throws Exception {
+        String token = LoopbackOpsGuard.initHostOpToken(tmp, true);
+        assertThat(token).matches("[0-9a-f]{64}");
+        assertThat(Files.readString(tmp.resolve("config/host-op.token")).trim()).isEqualTo(token);
+
+        MockHttpServletRequest legacyUninstall = loopbackPost();
+        legacyUninstall.addHeader(LoopbackOpsGuard.HOST_OP_HEADER, "1");
+        assertThat(LoopbackOpsGuard.rejectReason(legacyUninstall)).contains("invalid X-SQS-Host-Op token");
+
+        MockHttpServletRequest installerOnDestructive = new MockHttpServletRequest("POST", "/sqs/v1/ops/replaced");
+        installerOnDestructive.setRemoteAddr("127.0.0.1");
+        installerOnDestructive.addHeader(LoopbackOpsGuard.HOST_OP_HEADER, "installer");
+        assertThat(LoopbackOpsGuard.rejectReason(installerOnDestructive)).contains("invalid X-SQS-Host-Op token");
+
+        MockHttpServletRequest validUninstall = loopbackPost();
+        validUninstall.addHeader(LoopbackOpsGuard.HOST_OP_HEADER, token);
+        assertThat(LoopbackOpsGuard.rejectReason(validUninstall)).isEmpty();
+
+        MockHttpServletRequest opsHealth = new MockHttpServletRequest("GET", "/sqs/v1/ops/health");
+        opsHealth.setRemoteAddr("127.0.0.1");
+        opsHealth.addHeader(LoopbackOpsGuard.HOST_OP_HEADER, "installer");
+        assertThat(LoopbackOpsGuard.rejectReason(opsHealth)).isEmpty();
     }
 }

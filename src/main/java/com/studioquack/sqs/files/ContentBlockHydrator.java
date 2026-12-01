@@ -29,19 +29,29 @@ public class ContentBlockHydrator {
         this.clientFileStore = clientFileStore;
     }
 
+    /** Builds a {@link FileAccessScope} for {@code runId} and {@code workflowId} via the backing store. */
+    public FileAccessScope buildAccessScope(String runId, String workflowId) {
+        return clientFileStore == null ? null : clientFileStore.buildAccessScope(runId, workflowId);
+    }
+
     /** Walk {@code trees} in place and fill missing {@code data} from a {@code sq-file:} handle. */
     public void hydrate(Object... trees) {
+        hydrateScoped(FileAccessScope.current(), trees);
+    }
+
+    /** Scoped walk enforcing {@link FileAccessScope} on {@code sq-file:} handles. */
+    public void hydrateScoped(FileAccessScope scope, Object... trees) {
         if (trees == null) {
             return;
         }
         Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         for (Object tree : trees) {
-            walk(tree, visited, 0);
+            walk(tree, visited, 0, scope);
         }
     }
 
     @SuppressWarnings("unchecked")
-    private void walk(Object node, Set<Object> visited, int depth) {
+    private void walk(Object node, Set<Object> visited, int depth, FileAccessScope scope) {
         if (node == null || depth > MAX_WALK_DEPTH) {
             return;
         }
@@ -49,16 +59,16 @@ public class ContentBlockHydrator {
             if (!visited.add(map)) {
                 return;
             }
-            maybeHydrateBlock((Map<Object, Object>) map);
+            maybeHydrateBlock((Map<Object, Object>) map, scope);
             for (Object value : map.values()) {
-                walk(value, visited, depth + 1);
+                walk(value, visited, depth + 1, scope);
             }
         } else if (node instanceof List<?> list) {
             if (!visited.add(list)) {
                 return;
             }
             for (Object element : list) {
-                walk(element, visited, depth + 1);
+                walk(element, visited, depth + 1, scope);
             }
         }
     }
@@ -67,7 +77,7 @@ public class ContentBlockHydrator {
      * Hydratable when {@code fileId} <em>or</em> {@code source} is {@code sq-file:<id>}.
      * The bare token {@code sq-file} is a kind/source marker, not a handle.
      */
-    private void maybeHydrateBlock(Map<Object, Object> map) {
+    private void maybeHydrateBlock(Map<Object, Object> map, FileAccessScope scope) {
         Object handle = resolveHandle(map);
         if (handle == null) {
             return;
@@ -80,7 +90,9 @@ public class ContentBlockHydrator {
         if (existing instanceof String s && !s.isBlank()) {
             return; // already hydrated
         }
-        var stored = clientFileStore.resolve(handle);
+        var stored = scope != null
+                ? clientFileStore.resolveScoped(handle, scope)
+                : clientFileStore.resolve(handle);
         if (stored.isEmpty()) {
             log.warn("content-block hydrate: handle {} could not be resolved; leaving without data",
                     handle);

@@ -355,17 +355,25 @@ public final class HardeningArgs {
         }
     }
 
+    private static final java.util.regex.Pattern SAFE_IMAGE_REF_PATTERN =
+            java.util.regex.Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$");
+
     /**
-     * Fail-closed image-ref check at the last line before argv emission. The CLI parses flags until
-     * the first positional, so a ref that is blank or begins with {@code -} would be consumed as a
-     * FLAG ({@code --privileged}, {@code --cap-add}, …) instead of as the image — the one argv slot a
-     * pullable image reference can reach.
+     * Fail-closed image-ref check at the boundary and before argv emission. Rejects null/blank,
+     * leading {@code -}, whitespace/control characters, {@code ..}, length &gt; 255, or characters
+     * outside standard OCI registry/repository/tag/digest syntax ({@code A-Za-z0-9._/:@-}).
      */
     public static String requireSafeImageRef(String image) {
         if (image == null || image.isBlank() || image.startsWith("-")) {
             throw new IllegalArgumentException(
                     "refused sandbox image ref " + (image == null ? "<null>" : "'" + image + "'")
                             + ": blank or leading '-' would be parsed as a runtime flag, not an image");
+        }
+        if (!image.equals(image.trim()) || image.length() > 255 || image.contains("..")
+                || !SAFE_IMAGE_REF_PATTERN.matcher(image).matches()) {
+            throw new IllegalArgumentException(
+                    "refused sandbox image ref '" + image
+                            + "': contains invalid characters, '..', whitespace, or exceeds 255 characters");
         }
         return image;
     }

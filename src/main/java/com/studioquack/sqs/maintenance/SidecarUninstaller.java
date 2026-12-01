@@ -4,13 +4,23 @@ import com.studioquack.sqs.maintenance.HostServiceUninstaller.HostEnv;
 import com.studioquack.sqs.maintenance.HostServiceUninstaller.LiveHostEnv;
 import com.studioquack.sqs.maintenance.ServiceManagerDetector.ServiceManager;
 import com.studioquack.sqs.sandbox.egress.PodmanNetnsTarget;
+import com.studioquack.sqs.sandbox.stateful.StatefulRunArgs;
+import com.studioquack.sqs.secrets.OwnerOnlyFiles;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -82,22 +92,32 @@ public class SidecarUninstaller {
             if (!isMac() && !isLinux()) {
                 return SidecarResult.notSpawned("unsupported OS for side-car uninstall: " + hostEnv.osName());
             }
-            Plan plan = resolvePlan(removeDeps, removePodman, ackGraceMillis);
-            String script = buildScript(plan);
-            Path scriptPath = plan.scriptPath();
-            Files.createDirectories(scriptPath.getParent());
-            Files.writeString(scriptPath, script);
-            trySetExecutable(scriptPath);
+            Path createdScript = null;
+            boolean spawnedOk = false;
+            try {
+                Plan plan = resolvePlan(removeDeps, removePodman, ackGraceMillis);
+                createdScript = plan.scriptPath();
+                String script = buildScript(plan);
+                writeRestrictedScript(createdScript, script.getBytes(StandardCharsets.UTF_8));
 
-            String launch = "nohup /bin/sh " + shQuote(scriptPath.toString())
-                    + " >/dev/null 2>&1 </dev/null &";
-            boolean ok = spawner.spawnDetached(List.of("/bin/sh", "-c", launch));
-            if (!ok) {
-                return SidecarResult.notSpawned("side-car launcher exited non-zero (" + scriptPath + ")");
+                String launch = "nohup /bin/sh " + shQuote(createdScript.toString())
+                        + " >/dev/null 2>&1 </dev/null &";
+                boolean ok = spawner.spawnDetached(List.of("/bin/sh", "-c", launch));
+                if (!ok) {
+                    return SidecarResult.notSpawned("side-car launcher exited non-zero (" + createdScript + ")");
+                }
+                spawnedOk = true;
+                log.info("uninstall: detached side-car spawned script={} label={} removeDeps={} removePodman={} netCli={}",
+                        createdScript, plan.primaryLabel(), removeDeps, removePodman, plan.netCli());
+                return new SidecarResult(true, createdScript.toString(), plan.primaryLabel(), plan.notes());
+            } finally {
+                if (!spawnedOk && createdScript != null) {
+                    try {
+                        Files.deleteIfExists(createdScript);
+                    } catch (IOException ignored) {
+                    }
+                }
             }
-            log.info("uninstall: detached side-car spawned script={} label={} removeDeps={} removePodman={} netCli={}",
-                    scriptPath, plan.primaryLabel(), removeDeps, removePodman, plan.netCli());
-            return new SidecarResult(true, scriptPath.toString(), plan.primaryLabel(), plan.notes());
         } catch (Exception e) {
             String msg = "side-car spawn failed: " + safe(e);
             log.warn("uninstall: {}", msg);
@@ -109,7 +129,7 @@ public class SidecarUninstaller {
     // plan resolution
     // ---------------------------------------------------------------------
 
-    private Plan resolvePlan(boolean removeDeps, boolean removePodman, long ackGraceMillis) {
+    private Plan resolvePlan(boolean removeDeps, boolean removePodman, long ackGraceMillis) throws IOException {
         List<String> notes = new ArrayList<>();
         boolean mac = isMac();
         long uid = hostEnv.userId();
@@ -130,9 +150,8 @@ public class SidecarUninstaller {
         // `sleep`.
         long graceSec = Math.max(1L, (Math.max(0, ackGraceMillis) + 2_000L + 999L) / 1000L);
 
-        String ts = Long.toString(System.currentTimeMillis());
-        String leaf = "sq-uninstall-" + (pro ? "sqs-pro" : "sqs") + "-" + pid + "-" + ts + ".sh";
-        Path scriptPath = scriptDir.resolve(leaf);
+        String prefix = "sq-uninstall-" + (pro ? "sqs-pro" : "sqs") + "-" + pid + "-";
+        Path scriptPath = createRestrictedScriptFile(prefix);
 
         if (mac && launchdLabels.isEmpty()) {
             notes.add("no launchd label resolved — teardown will stop the daemon by pid + pkill only");
@@ -160,7 +179,8 @@ public class SidecarUninstaller {
         Path storeBase = Path.of(storeDir).toAbsolutePath().normalize().resolve("sqs-engine");
 
         return new Plan(mac, uid, home, launchdLabels, systemd.orElse(null),
-                pid, jarStem, List.of("studioquack.sqs", "studioquack.sqs.stateful"),
+                pid, jarStem,
+                List.of("studioquack.sqs", "studioquack.sqs.stateful", StatefulRunArgs.TEMPORARY_LABEL),
                 removeDeps, deps.toString(), removePodman, netCli,
                 graceSec, scriptPath, storeBase.toString(), notes);
     }
@@ -289,9 +309,11 @@ public class SidecarUninstaller {
         b.append("# d) Dependency cache — removed ONLY when the operator opted in.\n");
         if (plan.removeDeps()) {
             b.append("rm -rf ").append(shQuote(plan.depsDir())).append(" 2>/dev/null || true\n");
-            b.append("echo \"side-car: dependency cache removed (").append(plan.depsDir()).append(")\"\n\n");
+            b.append("printf 'side-car: dependency cache removed (%s)\\n' ")
+                    .append(shQuote(plan.depsDir())).append("\n\n");
         } else {
-            b.append("# kept: ").append(plan.depsDir()).append(" (reinstall reuses the preloaded packages)\n\n");
+            b.append("# kept: ").append(plan.depsDir().replace('\n', ' ').replace('\r', ' '))
+                    .append(" (reinstall reuses the preloaded packages)\n\n");
         }
 
         // Unconditional, unlike the dependency cache: the store holds the user's Duckbot conversations and
@@ -304,7 +326,8 @@ public class SidecarUninstaller {
         b.append("rm -f ").append(shQuote(plan.storeBase() + ".mv.db")).append(" ")
                 .append(shQuote(plan.storeBase() + ".trace.db")).append(" ")
                 .append(shQuote(plan.storeBase() + ".lock.db")).append(" 2>/dev/null || true\n");
-        b.append("echo \"side-car: embedded store removed (").append(plan.storeBase()).append(".*)\"\n\n");
+        b.append("printf 'side-car: store base removed (%s)\\n' ")
+                .append(shQuote(plan.storeBase())).append("\n\n");
 
         b.append("# f) Remove our own script and exit.\n");
         b.append("rm -f ").append(shQuote(plan.scriptPath().toString())).append(" 2>/dev/null || true\n");
@@ -476,11 +499,39 @@ public class SidecarUninstaller {
         return Path.of(tmp);
     }
 
-    private void trySetExecutable(Path path) {
-        try {
-            path.toFile().setExecutable(true, true);
-        } catch (Exception ignored) {
-            // Not fatal — we invoke it via `/bin/sh <script>`, not by exec bit.
+    /**
+     * Atomically creates an empty {@code rwx------} ({@code 0700}) temporary script file via
+     * {@code O_EXCL} inside {@link #scriptDir} so neither sticky-{@code /tmp} symlink races nor
+     * read exposure to other local users is possible.
+     */
+    private Path createRestrictedScriptFile(String prefix) throws IOException {
+        if (Files.exists(scriptDir, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(scriptDir)) {
+            throw new IOException("Refusing symbolic link scriptDir: " + scriptDir);
+        }
+        if (Files.notExists(scriptDir, LinkOption.NOFOLLOW_LINKS)) {
+            OwnerOnlyFiles.ensureOwnerOnlyDir(scriptDir);
+        }
+        if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+            var attr = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"));
+            return Files.createTempFile(scriptDir, prefix, ".sh", attr);
+        }
+        Path tmp = Files.createTempFile(scriptDir, prefix, ".sh");
+        OwnerOnlyFiles.restrictFileToOwner(tmp);
+        tmp.toFile().setExecutable(true, true);
+        return tmp;
+    }
+
+    private static void writeRestrictedScript(Path scriptPath, byte[] bytes) throws IOException {
+        try (FileChannel ch = FileChannel.open(
+                scriptPath,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+                LinkOption.NOFOLLOW_LINKS)) {
+            ByteBuffer buf = ByteBuffer.wrap(bytes);
+            while (buf.hasRemaining()) {
+                ch.write(buf);
+            }
+            ch.force(true);
         }
     }
 

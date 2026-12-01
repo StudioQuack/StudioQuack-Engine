@@ -27,8 +27,8 @@ class EnrollRetryPolicyTest {
 
         EnrollmentClient.EnrollmentException status404 =
                 new EnrollmentClient.EnrollmentException("enroll: status 404 body=");
-        assertTrue(SqsChannelBootstrap.isEnvDeletedOnBackend(status404));
-        assertFalse(SqsChannelBootstrap.isRetryableBootstrapFailure(status404));
+        assertFalse(SqsChannelBootstrap.isEnvDeletedOnBackend(status404));
+        assertTrue(SqsChannelBootstrap.isRetryableBootstrapFailure(status404));
     }
 
     @Test

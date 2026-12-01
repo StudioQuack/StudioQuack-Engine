@@ -250,6 +250,28 @@ class StatefulInstanceReconcileTest {
 
         StatefulInstance adopted = manager.resolveRunning("env-1", "myenv/pg:1").orElseThrow();
         assertFalse(adopted.dispatchCapable(), "unlabeled survivor stays FIFO");
+        assertEquals(StatefulCaps.defaults(), adopted.caps(),
+                "unlabeled user survivor defaults to StatefulCaps.defaults(), never uncapped");
+    }
+
+    @Test
+    void adoptsCapsFromLabelOnUserSurvivorAndKeepsBuiltinLibraryUncapped() {
+        psIds = List.of("ctr-user", "ctr-lib");
+        Map<String, String> userLabels = new java.util.LinkedHashMap<>(
+                provenance("env-1", "myenv/pg:1", "inst_user"));
+        userLabels.put(StatefulCaps.CAPS_LABEL, "4:2048:8192");
+        inspectById.put("ctr-user", inspectJson("ctr-user", "running", userLabels, "2026-08-10T10:00:00Z"));
+        inspectById.put("ctr-lib", inspectJson("ctr-lib", "running",
+                provenance("env-1", "sq-local/sq-builtin-node-library:1.0.0", "sq-builtin-node-library"),
+                "2026-08-10T10:00:00Z"));
+
+        manager.reconcileWithHost();
+
+        StatefulInstance user = manager.resolveRunning("env-1", "myenv/pg:1").orElseThrow();
+        assertEquals(new StatefulCaps(4, 2048, 8192, null), user.caps());
+
+        StatefulInstance lib = manager.resolveRunning("env-1", "sq-local/sq-builtin-node-library:1.0.0").orElseThrow();
+        assertEquals(StatefulCaps.uncapped(), lib.caps());
     }
 
     /**

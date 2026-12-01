@@ -295,4 +295,38 @@ class SandboxEgressManagerGrantsTest {
         assertTrue(ran.stream().noneMatch(a -> isPerbox(a, "-A", BOX_A) || isPerbox(a, "-D", BOX_A)),
                 "a released slot's bridge IP must never be handed a grant by a later churn");
     }
+
+    @Test
+    void sh100_failedGrantDeleteIsRetainedAndRetriedOnNextReprogram() {
+        java.util.concurrent.atomic.AtomicBoolean lockContention =
+                new java.util.concurrent.atomic.AtomicBoolean(true);
+        List<List<String>> calls = new ArrayList<>();
+        SandboxEgressManager.CommandExec flakyExec = (argv, timeout) -> {
+            calls.add(List.copyOf(argv));
+            if (argv.contains("-C")) {
+                return new ExecResult(false, 1, "Bad rule");
+            }
+            if (lockContention.get() && argv.contains("-D") && argv.contains(OverlayEgressRules.CHAIN_PERBOX)) {
+                return new ExecResult(false, 4, "iptables: Resource temporarily unavailable.");
+            }
+            return new ExecResult(true, 0, "");
+        };
+        SandboxEgressManager flaky = SandboxEgressManager.forTest("auto", true, true, "sqnet0",
+                Platform.supported(), "/usr/bin/podman", flakyExec, cli -> NETS, directory, store);
+        flaky.overlayUp("100.64.1.7/32");
+        store.replaceAll(List.of(), List.of(new NetworkRuleStore.OutboundRule("engine-b", 2222)));
+        directory.replace("sqnet0", Map.of("engine-b", "100.64.1.9"));
+        assertTrue(flaky.applyContainerGrants(BOX_A));
+        calls.clear();
+
+        // Revoke while xtables lock fails -D: rule must stay tracked for retry.
+        store.replaceAll(List.of(), List.of());
+        assertEquals(1, perbox(calls, "-D", BOX_A).size());
+
+        // Lock clears; next reprogram retries -D and succeeds.
+        calls.clear();
+        lockContention.set(false);
+        flaky.reprogramLiveGrants();
+        assertEquals(1, perbox(calls, "-D", BOX_A).size(), "retained stale grant deleted on retry");
+    }
 }

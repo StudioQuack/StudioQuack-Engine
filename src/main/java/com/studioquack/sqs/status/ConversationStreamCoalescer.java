@@ -45,6 +45,8 @@ final class ConversationStreamCoalescer {
 
     private static final String EVENT_DELTA = "stream-delta";
     private static final String EVENT_END = "stream-end";
+    /** Minimum byte weight charged for non-delta barrier frames so barrier floods hit the lane cap. */
+    static final int BARRIER_MIN_WEIGHT_BYTES = 256;
 
     /** Where a drained batch goes: one dispatcher task per submitted frame. */
     interface BatchSink {
@@ -109,7 +111,7 @@ final class ConversationStreamCoalescer {
             synchronized (lane) {
                 lane.lastActivityMs = System.currentTimeMillis();
                 lane.pending.addLast(frame);
-                lane.pendingBytes += deltaBytes(frame);
+                lane.pendingBytes += frameWeightBytes(frame);
                 if (EVENT_END.equals(frame.event())) {
                     lane.endSeen = true;
                 }
@@ -176,16 +178,15 @@ final class ConversationStreamCoalescer {
     }
 
     /**
-     * Submit merged batches until the pending queue empties. Each submitted task re-enters
-     * {@link #onPostComplete} when its POST returns, which is what clocks the next batch.
+     * Submit at most ONE merged batch when no POST is currently in flight; {@link #onPostComplete}
+     * clocks the next batch once the in-flight HTTP request finishes.
      */
     private void drainLocked(Lane lane) {
-        while (!lane.pending.isEmpty()) {
+        if (!lane.postInFlight && !lane.pending.isEmpty()) {
             ConversationStreamEvent group = nextGroupLocked(lane);
-            if (group == null) {
-                break;
+            if (group != null) {
+                submitLocked(lane, group);
             }
-            submitLocked(lane, group);
         }
     }
 
@@ -228,7 +229,7 @@ final class ConversationStreamCoalescer {
         if (first == null) {
             return null;
         }
-        lane.pendingBytes -= deltaBytes(first);
+        lane.pendingBytes -= frameWeightBytes(first);
         if (!EVENT_DELTA.equals(first.event()) || first.delta() == null) {
             return first;
         }
@@ -245,7 +246,7 @@ final class ConversationStreamCoalescer {
                 break;
             }
             lane.pending.pollFirst();
-            lane.pendingBytes -= nextBytes;
+            lane.pendingBytes -= frameWeightBytes(next);
             merged.append(next.delta());
             bytes += nextBytes;
         }
@@ -254,7 +255,7 @@ final class ConversationStreamCoalescer {
                 merged.toString(), first.seq(), first.msgOrder(), first.nodeLabel());
     }
 
-    /** Drop the oldest buffered deltas past the lane cap; barriers are never dropped. */
+    /** Drop the oldest buffered deltas first past the lane cap, then non-end barriers, preserving stream-end. */
     private void enforceLaneCap(Lane lane) {
         if (lane.pendingBytes <= maxLaneBufferBytes) {
             return;
@@ -271,8 +272,19 @@ final class ConversationStreamCoalescer {
             if (!EVENT_DELTA.equals(frame.event())) {
                 continue;
             }
-            lane.pendingBytes -= deltaBytes(frame);
+            lane.pendingBytes -= frameWeightBytes(frame);
             it.remove();
+        }
+        if (lane.pendingBytes > maxLaneBufferBytes) {
+            Iterator<ConversationStreamEvent> barrierIt = lane.pending.iterator();
+            while (barrierIt.hasNext() && lane.pendingBytes > maxLaneBufferBytes) {
+                ConversationStreamEvent frame = barrierIt.next();
+                if (EVENT_END.equals(frame.event())) {
+                    continue;
+                }
+                lane.pendingBytes -= frameWeightBytes(frame);
+                barrierIt.remove();
+            }
         }
     }
 
@@ -290,5 +302,20 @@ final class ConversationStreamCoalescer {
 
     private static int deltaBytes(ConversationStreamEvent frame) {
         return frame.delta() == null ? 0 : frame.delta().getBytes(StandardCharsets.UTF_8).length;
+    }
+
+    private static int frameWeightBytes(ConversationStreamEvent frame) {
+        int d = deltaBytes(frame);
+        if (EVENT_DELTA.equals(frame.event()) && d > 0) {
+            return d;
+        }
+        int meta = stringUtf8Len(frame.event())
+                + stringUtf8Len(frame.channel())
+                + stringUtf8Len(frame.nodeLabel());
+        return BARRIER_MIN_WEIGHT_BYTES + d + meta;
+    }
+
+    private static int stringUtf8Len(String s) {
+        return s == null ? 0 : s.getBytes(StandardCharsets.UTF_8).length;
     }
 }

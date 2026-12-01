@@ -1,14 +1,18 @@
 package com.studioquack.sqs.docling;
 
+import com.studioquack.sqs.sandbox.oci.HardeningArgs;
 import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager;
 import com.studioquack.sqs.sandbox.stateful.StatefulStatus;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Comparator;
+import java.util.stream.Stream;
 
 /**
  * ASR (voice/audio transcription) layer for the daemon-managed Docling side-car. The stock
@@ -42,7 +46,7 @@ public class DoclingAsrImageBuilder {
             USER 0
             COPY --from=ghcr.io/astral-sh/uv:0.8.19 /uv /usr/local/bin/uv
             RUN uv pip install --python /opt/app-root/bin/python --no-cache \\
-                    "openai-whisper>=20250625" imageio-ffmpeg \\
+                    "openai-whisper==20250625" "imageio-ffmpeg==0.6.0" \\
                 && ln -sf "$(/opt/app-root/bin/python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" \\
                     /usr/local/bin/ffmpeg
             USER 1001
@@ -69,20 +73,22 @@ public class DoclingAsrImageBuilder {
      * derived ASR image, building it on first use.
      */
     public String resolveRuntimeImage(String baseImage) {
+        String verifiedBase = HardeningArgs.requireSafeImageRef(baseImage);
         if (!asrEnabled) {
-            return baseImage;
+            return verifiedBase;
         }
-        String derivedRef = derivedRefFor(baseImage);
+        String derivedRef = derivedRefFor(verifiedBase);
         if (statefulInstanceManager.imageExists(derivedRef)) {
             return derivedRef;
         }
         log.info("docling: building the ASR layer image {} from {} (one-time per host; budget {}s) "
                 + "— adds openai-whisper + a static ffmpeg so voice/audio files transcribe",
-                derivedRef, baseImage, buildTimeout.getSeconds());
+                derivedRef, verifiedBase, buildTimeout.getSeconds());
+        Path dir = null;
         try {
-            Path dir = Files.createTempDirectory("sq-docling-asr-");
+            dir = Files.createTempDirectory("sq-docling-asr-");
             Path containerFile = dir.resolve("Containerfile");
-            Files.writeString(containerFile, CONTAINERFILE.formatted(baseImage));
+            Files.writeString(containerFile, CONTAINERFILE.formatted(verifiedBase));
             // hostNetwork: the build's RUN steps fetch from PyPI/OpenAI CDN, and a private build
             // namespace's DNS breaks on hosts with stub-resolver forwarding (DGX OS) even when the
             // host itself resolves fine. The Containerfile is daemon-fixed and trusted.
@@ -93,12 +99,29 @@ public class DoclingAsrImageBuilder {
                 return derivedRef;
             }
         } catch (Exception e) {
-            log.warn("docling: ASR layer build failed for base {}: {}", baseImage, e.toString());
+            log.warn("docling: ASR layer build failed for base {}: {}", verifiedBase, e.toString());
+        } finally {
+            deleteTempDirQuietly(dir);
         }
         log.warn("docling: falling back to the base image {} — document conversion is unaffected, "
                 + "but audio/video files (voice notes) will fail until the ASR layer builds",
-                baseImage);
-        return baseImage;
+                verifiedBase);
+        return verifiedBase;
+    }
+
+    private static void deleteTempDirQuietly(Path dir) {
+        if (dir == null) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(dir)) {
+            walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException ignored) {
+                }
+            });
+        } catch (IOException ignored) {
+        }
     }
 
     /** {@code quay.io/docling-project/docling-serve-cpu:latest} → {@code localhost/…:latest-asr1}. */

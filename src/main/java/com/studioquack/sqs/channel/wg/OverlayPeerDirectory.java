@@ -27,6 +27,8 @@ public class OverlayPeerDirectory {
      */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.studioquack.sqs.channel.net.PeerAddressResolver peerAddressResolver;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private GrantedPeerDirectory grantedPeerDirectory;
 
     /**
      * Network key (interface name) → that network's {@code envId → overlay IP} view.
@@ -121,7 +123,7 @@ public class OverlayPeerDirectory {
         if (envId == null || envId.isBlank()) {
             return Optional.empty();
         }
-        if (peerAddressResolver != null) {
+        if (peerAddressResolver != null && isAuthorizedMember(envId)) {
             Optional<String> fromAgent = peerAddressResolver.resolve(envId);
             if (fromAgent.isPresent()) {
                 return fromAgent;
@@ -138,7 +140,7 @@ public class OverlayPeerDirectory {
                 continue;
             }
             String addr = e.getValue().get(envId);
-            if (addr != null) {
+            if (addr != null && !addr.isBlank()) {
                 return Optional.of(addr);
             }
         }
@@ -155,8 +157,8 @@ public class OverlayPeerDirectory {
         if (envId == null || envId.isBlank()) {
             return Optional.empty();
         }
-        // Single mesh: network key is no longer a routing dimension.
-        if (peerAddressResolver != null) {
+        // Single mesh: network key is no longer a routing dimension, but membership is still gated.
+        if (peerAddressResolver != null && isAuthorizedMember(envId)) {
             Optional<String> fromAgent = peerAddressResolver.resolve(envId);
             if (fromAgent.isPresent()) {
                 return fromAgent;
@@ -168,6 +170,19 @@ public class OverlayPeerDirectory {
         Map<String, String> view = byNetwork.get(networkKey);
         String hit = view == null ? null : view.get(envId);
         return (hit == null || hit.isBlank()) ? Optional.empty() : Optional.of(hit);
+    }
+
+    private boolean isAuthorizedMember(String envId) {
+        if (grantedPeerDirectory != null
+                && grantedPeerDirectory.find(envId).filter(p -> envId.equals(p.envId())).isPresent()) {
+            return true;
+        }
+        for (Map<String, String> view : byNetwork.values()) {
+            if (view != null && view.containsKey(envId)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -193,11 +208,18 @@ public class OverlayPeerDirectory {
         this.peerAddressResolver = resolver;
     }
 
+    public void setGrantedPeerDirectory(GrantedPeerDirectory grantedPeerDirectory) {
+        this.grantedPeerDirectory = grantedPeerDirectory;
+    }
+
     /**
      * Cleared when the overlay goes down, so a stale address is never dialled.
      */
     public void clear() {
         byNetwork.clear();
+        if (peerAddressResolver != null) {
+            peerAddressResolver.invalidate();
+        }
         changeListener.run();
     }
 

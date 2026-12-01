@@ -286,6 +286,7 @@ public final class ForeignEdgeInputResolver {
                                                                  Map<InOutValueDto, String> carrierByRow) {
         List<InOutValueDto> out = new ArrayList<>();
         Map<String, List<String>> subtreeByCaller = new HashMap<>();
+        Map<String, Map<String, List<InOutValueDto>>> childOutputsByExec = new HashMap<>();
         for (ForeignRow fr : foreignRows) {
             String pinnedId = fr.row().getSourceNodeId();
             if (!missedNodeIds.contains(pinnedId)) {
@@ -297,8 +298,8 @@ public final class ForeignEdgeInputResolver {
                     k -> collectCallerSubtree(store, ref.getExecutionId(), callerNodeId));
             List<InOutValueDto> matches = new ArrayList<>();
             for (String childId : childExecIds) {
-                Map<String, List<InOutValueDto>> byNode =
-                        store.collectOutputsByNode(childId, Set.of(pinnedId));
+                Map<String, List<InOutValueDto>> byNode = childOutputsByExec.computeIfAbsent(
+                        childId, id -> store.collectOutputsByNode(id, missedNodeIds));
                 List<InOutValueDto> produced = byNode == null ? null : byNode.get(pinnedId);
                 if (CollectionUtils.isEmpty(produced)) {
                     continue;
@@ -336,6 +337,9 @@ public final class ForeignEdgeInputResolver {
                                                      String callerNodeId) {
         List<String> included = new ArrayList<>();
         Set<String> visited = new HashSet<>();
+        if (StringUtils.isNotBlank(parentExecutionId)) {
+            visited.add(parentExecutionId);
+        }
         ArrayDeque<String> queue = new ArrayDeque<>();
         boolean capHit = enqueueInvocations(store.subPiInvocationsOf(parentExecutionId),
                 callerNodeId, true, visited, included, queue);
@@ -345,7 +349,7 @@ public final class ForeignEdgeInputResolver {
         }
         if (capHit) {
             log.warn("foreign-edge: sub-pi index visit cap parent={} visited={}",
-                    parentExecutionId, visited.size());
+                    parentExecutionId, included.size());
         }
         return included;
     }
@@ -371,12 +375,11 @@ public final class ForeignEdgeInputResolver {
             if (filterByCaller && !StringUtils.equals(callerNodeId, inv.callerNodeId())) {
                 continue;
             }
-            if (visited.contains(inv.childExecutionId())) {
+            if (!visited.add(inv.childExecutionId())) {
                 continue;
             }
-            visited.add(inv.childExecutionId());
             included.add(inv.childExecutionId());
-            if (visited.size() >= SUB_PI_VISIT_CAP) {
+            if (included.size() >= SUB_PI_VISIT_CAP) {
                 return true;
             }
             queue.add(inv.childExecutionId());

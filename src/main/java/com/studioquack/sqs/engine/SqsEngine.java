@@ -112,7 +112,7 @@ public class SqsEngine {
             try {
                 byte[] bytes = res.getValue().getBytes(StandardCharsets.UTF_8);
                 model = new BpmnXMLConverter().convertToBpmnModel(
-                        () -> new ByteArrayInputStream(bytes), false, false);
+                        () -> new ByteArrayInputStream(bytes), false, true);
             } catch (Exception ex) {
                 continue; // an unparseable resource fails properly at builder.deploy()
             }
@@ -205,6 +205,23 @@ public class SqsEngine {
                 .stream()
                 .mapToLong(def -> historyService.createHistoricProcessInstanceQuery()
                         .processDefinitionId(def.getId())
+                        .count())
+                .sum();
+    }
+
+    /**
+     * Number of process instances that have FINISHED against any definition in {@code deploymentId}.
+     * Used by {@link EphemeralDeploymentReaper} so an active run's unfinished historic row is never
+     * mistaken for a completed run.
+     */
+    public long finishedHistoricInstanceCount(String deploymentId) {
+        return repositoryService.createProcessDefinitionQuery()
+                .deploymentId(deploymentId)
+                .list()
+                .stream()
+                .mapToLong(def -> historyService.createHistoricProcessInstanceQuery()
+                        .processDefinitionId(def.getId())
+                        .finished()
                         .count())
                 .sum();
     }
@@ -527,12 +544,18 @@ public class SqsEngine {
         if (businessKey == null || businessKey.isBlank() || signalName == null || signalName.isBlank()) {
             return null;
         }
-        return executions()
+        List<Execution> matches = executions()
                 // Same child-execution rationale as findMessageEventExecution: the
                 // businessKey lives on the PI root, the subscription on the child.
                 .processInstanceBusinessKey(businessKey, true)
                 .signalEventSubscriptionName(signalName)
-                .singleResult();
+                .listPage(0, 2);
+        if (matches.size() > 1) {
+            log.warn("findSignalEventExecution: ambiguous signal catch businessKey={} signalName={} — treating as no-match",
+                    businessKey, signalName);
+            return null;
+        }
+        return matches.size() == 1 ? matches.get(0) : null;
     }
 
     /**
@@ -686,10 +709,19 @@ public class SqsEngine {
 
     /** Resolves the single waiting execution for {@code (businessKey, activityId)}. */
     public Execution findWaitingExecution(String businessKey, String activityId) {
-        return executions()
+        if (businessKey == null || businessKey.isBlank() || activityId == null || activityId.isBlank()) {
+            return null;
+        }
+        List<Execution> matches = executions()
                 .processInstanceBusinessKey(businessKey)
                 .activityId(activityId)
-                .singleResult();
+                .listPage(0, 2);
+        if (matches.size() > 1) {
+            log.warn("findWaitingExecution: ambiguous waiting execution businessKey={} activityId={} — treating as no-match",
+                    businessKey, activityId);
+            return null;
+        }
+        return matches.size() == 1 ? matches.get(0) : null;
     }
 
     /**

@@ -58,7 +58,8 @@ class ConversationCommandHandlerTest {
         store.append("conv-h", "u1", "mk", null, "user", "question", null);
         store.append("conv-h", "u1", "mk", null, "assistant", "answer", null);
 
-        DaemonCommandOutcome outcome = run("{\"op\":\"history\",\"conversationId\":\"conv-h\"}");
+        DaemonCommandOutcome outcome = run(
+                "{\"op\":\"history\",\"conversationId\":\"conv-h\",\"userId\":\"u1\"}");
 
         assertTrue(outcome.succeeded(), outcome.error());
         List<Map<String, Object>> messages = messagesOf(outcome);
@@ -73,7 +74,8 @@ class ConversationCommandHandlerTest {
     void missingOp_defaultsToHistory() throws Exception {
         store.append("conv-default", "u1", "mk", null, "user", "hi", null);
 
-        DaemonCommandOutcome outcome = run("{\"conversationId\":\"conv-default\"}");
+        DaemonCommandOutcome outcome = run(
+                "{\"conversationId\":\"conv-default\",\"userId\":\"u1\"}");
 
         assertTrue(outcome.succeeded(), outcome.error());
         assertEquals(1, messagesOf(outcome).size());
@@ -98,7 +100,8 @@ class ConversationCommandHandlerTest {
                 List.of(new ConversationFileRefDto("64aa", "a.pdf", "application/pdf", 3L,
                         "document", Instant.now().toString())));
 
-        DaemonCommandOutcome outcome = run("{\"op\":\"history\",\"conversationId\":\"conv-files\"}");
+        DaemonCommandOutcome outcome = run(
+                "{\"op\":\"history\",\"conversationId\":\"conv-files\",\"userId\":\"u1\"}");
 
         String rendered = outcome.output();
         assertTrue(rendered.contains("64aa"), rendered);
@@ -112,7 +115,8 @@ class ConversationCommandHandlerTest {
                 List.of(new com.studioquack.sqs.status.ConversationOutputCallback.ThinkingSection(
                         "agent-1", "Tax Bot", "plan the lookup")));
 
-        DaemonCommandOutcome outcome = run("{\"op\":\"history\",\"conversationId\":\"conv-think\"}");
+        DaemonCommandOutcome outcome = run(
+                "{\"op\":\"history\",\"conversationId\":\"conv-think\",\"userId\":\"u1\"}");
 
         assertTrue(outcome.succeeded(), outcome.error());
         List<Map<String, Object>> messages = messagesOf(outcome);
@@ -133,7 +137,8 @@ class ConversationCommandHandlerTest {
         store.append("conv-del", "u1", "mk", null, "user", "a", null);
         store.append("conv-del", "u1", "mk", null, "assistant", "b", null);
 
-        DaemonCommandOutcome outcome = run("{\"op\":\"delete\",\"conversationId\":\"conv-del\"}");
+        DaemonCommandOutcome outcome = run(
+                "{\"op\":\"delete\",\"conversationId\":\"conv-del\",\"userId\":\"u1\"}");
 
         assertTrue(outcome.succeeded(), outcome.error());
         assertEquals(2, mapper.readValue(outcome.output(), Map.class).get("deleted"));
@@ -157,10 +162,29 @@ class ConversationCommandHandlerTest {
     @Test
     @DisplayName("an unknown conversation is an empty thread, not an error")
     void unknownConversation_isEmpty() throws Exception {
-        DaemonCommandOutcome outcome = run("{\"op\":\"history\",\"conversationId\":\"nope\"}");
+        DaemonCommandOutcome outcome = run(
+                "{\"op\":\"history\",\"conversationId\":\"nope\",\"userId\":\"u1\"}");
 
         assertTrue(outcome.succeeded(), outcome.error());
         assertTrue(messagesOf(outcome).isEmpty());
+    }
+
+    @Test
+    @DisplayName("missing or blank userId fails closed instead of falling back to unscoped access")
+    void blankUserId_failsClosed() {
+        store.append("conv-secret", "owner", "mk", null, "user", "confidential", null);
+
+        DaemonCommandOutcome missingHistory = run("{\"op\":\"history\",\"conversationId\":\"conv-secret\"}");
+        assertFalse(missingHistory.succeeded());
+        assertTrue(missingHistory.error().contains(ConversationCommandHandler.ERROR_USER_ID_REQUIRED),
+                missingHistory.error());
+
+        DaemonCommandOutcome blankDelete = run(
+                "{\"op\":\"delete\",\"conversationId\":\"conv-secret\",\"userId\":\"   \"}");
+        assertFalse(blankDelete.succeeded());
+        assertTrue(blankDelete.error().contains(ConversationCommandHandler.ERROR_USER_ID_REQUIRED),
+                blankDelete.error());
+        assertEquals(1, store.history("conv-secret").size());
     }
 
     @Test

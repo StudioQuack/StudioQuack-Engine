@@ -125,4 +125,65 @@ class OciBuildContextStoreTest {
         // Best-effort: second delete must not throw.
         store.deleteContext(BUILD_ID);
     }
+
+    @Test
+    void startupSweepsStaleContextsAndSeedsFreshQuotas() throws IOException {
+        java.time.Instant t0 = java.time.Instant.parse("2026-12-01T00:00:00Z");
+        OciBuildContextStore initial = new OciBuildContextStore(
+                tempDir, java.time.Clock.fixed(t0, java.time.ZoneOffset.UTC));
+        initial.writeFile("stale-build", "a.txt", "stale".getBytes(StandardCharsets.UTF_8));
+        initial.writeFile("fresh-build", "b.txt", "fresh-bytes".getBytes(StandardCharsets.UTF_8));
+
+        // Age stale-build past 2h TTL while keeping fresh-build recent.
+        Path staleDir = initial.contextDir("stale-build");
+        java.nio.file.attribute.FileTime oldTime = java.nio.file.attribute.FileTime.from(
+                t0.minus(java.time.Duration.ofHours(3)));
+        Files.setLastModifiedTime(staleDir.resolve("a.txt"), oldTime);
+        Files.setLastModifiedTime(staleDir, oldTime);
+
+        OciBuildContextStore restarted = new OciBuildContextStore(
+                tempDir, java.time.Clock.fixed(t0, java.time.ZoneOffset.UTC));
+
+        assertFalse(restarted.contextExists("stale-build"), "stale context > 2h must be swept on startup");
+        assertTrue(restarted.contextExists("fresh-build"), "fresh context <= 2h must survive");
+        assertEquals(11L, restarted.totalBytes("fresh-build"), "quota seeded from disk on restart");
+        assertEquals(11L, restarted.daemonTotalBytes(), "daemon-wide total seeded on restart");
+    }
+
+    @Test
+    void enforcesDaemonWide250MibStagingCeiling() throws IOException {
+        // 5 workspaces × 50 MiB = 250 MiB; the 6th workspace write must be refused.
+        byte[] fiveMib = new byte[(int) OciBuildContextStore.MAX_FILE_BYTES];
+        for (int ws = 0; ws < 5; ws++) {
+            String bid = "ws-" + ws;
+            for (int f = 0; f < 10; f++) {
+                store.writeFile(bid, "part-" + f + ".bin", fiveMib);
+            }
+        }
+        assertEquals(OciBuildContextStore.MAX_DAEMON_STAGING_BYTES, store.daemonTotalBytes());
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                () -> store.writeFile("ws-overflow", "extra.bin", new byte[]{1}));
+        assertTrue(ex.getMessage().contains("250"), ex.getMessage());
+        assertEquals(0L, store.totalBytes("ws-overflow"));
+    }
+
+    @Test
+    void writeFile_refusesSymlinkEscapeAndRollsBackQuota() throws IOException {
+        Path outsideDir = tempDir.resolve("outside-secret");
+        Files.createDirectories(outsideDir);
+        Path ctxDir = store.contextDir(BUILD_ID);
+        Files.createDirectories(ctxDir);
+        Path linkDir = ctxDir.resolve("linked");
+        try {
+            Files.createSymbolicLink(linkDir, outsideDir);
+        } catch (UnsupportedOperationException | IOException symlinkUnsupported) {
+            return;
+        }
+
+        assertThrows(IllegalArgumentException.class,
+                () -> store.writeFile(BUILD_ID, "linked/pwn.txt", "evil".getBytes(StandardCharsets.UTF_8)));
+        assertEquals(0L, store.totalBytes(BUILD_ID), "failed symlink write must roll back workspace quota");
+        assertEquals(0L, store.daemonTotalBytes(), "failed symlink write must roll back daemon quota");
+        assertFalse(Files.exists(outsideDir.resolve("pwn.txt")));
+    }
 }

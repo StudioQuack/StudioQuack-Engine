@@ -115,6 +115,54 @@ class StatefulLauncherTest {
                 StatefulLauncher.cancelJson("job-1"));
     }
 
+    @Test
+    void abortInFlight_interruptsOnlyTargetedRequestKey() throws Exception {
+        FakeOciCli blockingCli = new FakeOciCli();
+        java.util.concurrent.CountDownLatch bothEntered = new java.util.concurrent.CountDownLatch(2);
+        java.util.concurrent.CountDownLatch releaseB = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean aInterrupted = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicBoolean bInterrupted = new java.util.concurrent.atomic.AtomicBoolean();
+
+        blockingCli.responder = argv -> {
+            String stdin = new String(blockingCli.lastStdin, StandardCharsets.UTF_8);
+            boolean isReqA = stdin.contains("req-A");
+            bothEntered.countDown();
+            try {
+                if (isReqA) {
+                    Thread.sleep(10_000L);
+                } else {
+                    releaseB.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                }
+            } catch (InterruptedException ie) {
+                if (isReqA) {
+                    aInterrupted.set(true);
+                } else {
+                    bInterrupted.set(true);
+                }
+                Thread.currentThread().interrupt();
+            }
+            return new OciCli.Result(0, "{}", "", false);
+        };
+
+        StatefulLauncher isolatedLauncher = new StatefulLauncher(blockingCli, new StatefulRuntimeProperties());
+        StatefulInstance inst = instance();
+        Thread threadA = new Thread(() -> isolatedLauncher.invoke(
+                inst, "req-A", "{\"id\":\"req-A\"}", null, null, "env-1", false, null), "invoke-A");
+        Thread threadB = new Thread(() -> isolatedLauncher.invoke(
+                inst, "req-B", "{\"id\":\"req-B\"}", null, null, "env-1", false, null), "invoke-B");
+        threadA.start();
+        threadB.start();
+        assertTrue(bothEntered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+
+        isolatedLauncher.abortInFlight(inst, "req-A");
+        threadA.join(2_000L);
+        releaseB.countDown();
+        threadB.join(2_000L);
+
+        assertTrue(aInterrupted.get(), "targeted request req-A must be interrupted");
+        assertFalse(bInterrupted.get(), "concurrent request req-B on same container must NOT be interrupted");
+    }
+
     /** No argv element is an env value (bearer, socket path, port). */
     private static void assertNoEnvValues(List<String> argv) {
         assertFalse(argv.stream().anyMatch(a -> a.contains("h_job_1") || a.contains("/tmp/sq-helper.sock")

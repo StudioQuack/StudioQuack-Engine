@@ -119,6 +119,11 @@ public class CorrelateMessageCommandHandler implements DaemonCommandHandler {
         if (payload == null) {
             return DaemonCommandOutcome.failed("correlate-message: payload requires messageName");
         }
+        try {
+            CommandEnvGuard.resolveAndVerifyEnvId(payload.envId(), channel == null ? null : channel.getEnvId());
+        } catch (CommandEnvGuard.EnvMismatchException envMismatch) {
+            return DaemonCommandOutcome.failed("correlate-message: " + envMismatch.getMessage());
+        }
 
         // Inline zero-knowledge verification for daemon-custodied ENGINE_WIDE API keys.
         // Must run before touching Activiti; absent envelope falls through to the legacy path.

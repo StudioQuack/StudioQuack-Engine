@@ -1,54 +1,164 @@
 package com.studioquack.sqs.secrets.os;
 
+import com.studioquack.sqs.secrets.OwnerOnlyFiles;
 import lombok.extern.slf4j.Slf4j;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.security.SecureRandom;
 import java.util.List;
 import java.util.Optional;
 
 /**
- * Derives the machine-bound master key for {@link MachineBoundFileSecretManager} from the host's
- * stable machine identity — on Linux the systemd {@code machine-id(5)}. The key is derived, never
- * stored: every boot re-derives the identical AES-256 key, which is exactly what makes the sealed
- * store reboot-persistent (the failure mode of the kernel-keyring backend).
+ * Derives the machine-bound master key for {@link MachineBoundFileSecretManager}.
+ *
+ * <p>Version 2 combines the host's {@code machine-id(5)} with a persistent 32-byte random key stored
+ * at {@code <dataDir>/secrets/machine-bound-local.key} (mode {@code 0600} inside a {@code 0700}
+ * directory) and an optional {@code CREDENTIALS_DIRECTORY} credential when supplied by the service
+ * manager, while preserving Version 1 derivation so pre-upgrade entries open seamlessly.
  */
 @Slf4j
 final class MachineBoundKeySource {
 
-    /** Fixed HKDF salt — versioned so a future format change can rotate. */
-    private static final byte[] SALT =
+    /** Legacy v1 HKDF salt — kept forever so pre-upgrade entries decrypt without secret loss. */
+    private static final byte[] SALT_V1 =
             "com.studioquack.sqs.machine-bound.v1".getBytes(StandardCharsets.UTF_8);
 
+    /** Version 2 HKDF salt combining machine-id + local 0600 random key (+ optional systemd cred). */
+    static final byte[] SALT_V2 =
+            "com.studioquack.sqs.machine-bound.v2".getBytes(StandardCharsets.UTF_8);
+
+    static final String LOCAL_KEY_RELATIVE_PATH = "secrets/machine-bound-local.key";
+    static final String SYSTEMD_CREDENTIAL_NAME = "sqs-machine-bound.key";
 
     private static final List<Path> LINUX_MACHINE_ID_PATHS = List.of(
             Path.of("/etc/machine-id"),
             Path.of("/var/lib/dbus/machine-id"));
 
     private static final int KEY_BYTES = 32;
+    private static final SecureRandom RANDOM = new SecureRandom();
 
     private MachineBoundKeySource() {
     }
 
     /**
-     * Derives the host's machine-bound AES-256 key, or empty when no usable machine identity exists on
-     * this platform (non-Linux hosts use their native persistent stores instead).
+     * Derives the legacy v1 host machine-bound AES-256 key, or empty when no usable machine identity
+     * exists on this platform (non-Linux hosts use their native persistent stores instead).
      *
      * @param servicePrefix The custody namespace ({@code sqs.secrets.os.service-prefix}); used as the
      * HKDF {@code info} so two prefixes on one host derive distinct keys
      */
     static Optional<SecretKeySpec> derive(String servicePrefix) {
-        String os = System.getProperty("os.name", "").toLowerCase();
-        if (!os.contains("linux")) {
+        if (!isLinuxHost()) {
             return Optional.empty();
         }
-        return readMachineId(LINUX_MACHINE_ID_PATHS)
-                .map(id -> hkdfSha256(id.getBytes(StandardCharsets.UTF_8), SALT,
+        return deriveV1(LINUX_MACHINE_ID_PATHS, servicePrefix);
+    }
+
+    /** Package-private seam for deterministic v1 derivation in unit tests. */
+    static Optional<SecretKeySpec> deriveV1(List<Path> machineIdPaths, String servicePrefix) {
+        return readMachineId(machineIdPaths)
+                .map(id -> hkdfSha256(id.getBytes(StandardCharsets.UTF_8), SALT_V1,
                         infoBytes(servicePrefix), KEY_BYTES))
                 .map(raw -> new SecretKeySpec(raw, "AES"));
+    }
+
+    /**
+     * Derives the v2 AES-256 key combining {@code machineId || 0x00 || localRandomKey} (plus optional
+     * {@code CREDENTIALS_DIRECTORY} credential when present), persisting the 32-byte local random key
+     * atomically on first boot.
+     */
+    static Optional<SecretKeySpec> deriveV2(Path dataDir, String servicePrefix) {
+        if (!isLinuxHost() || dataDir == null) {
+            return Optional.empty();
+        }
+        return deriveV2(LINUX_MACHINE_ID_PATHS, dataDir, servicePrefix, systemCredentialsDir());
+    }
+
+    /** Package-private seam for hermetic v2 derivation and migration tests on any OS. */
+    static Optional<SecretKeySpec> deriveV2(List<Path> machineIdPaths,
+                                            Path dataDir,
+                                            String servicePrefix,
+                                            Path credentialsDir) {
+        Optional<String> idOpt = readMachineId(machineIdPaths);
+        if (idOpt.isEmpty() || dataDir == null) {
+            return Optional.empty();
+        }
+        byte[] localKey = loadOrCreateLocalKey(dataDir.resolve(LOCAL_KEY_RELATIVE_PATH));
+        byte[] idBytes = idOpt.get().getBytes(StandardCharsets.UTF_8);
+        ByteArrayOutputStream ikm = new ByteArrayOutputStream(idBytes.length + 1 + localKey.length + 64);
+        ikm.writeBytes(idBytes);
+        ikm.write(0x00);
+        ikm.writeBytes(localKey);
+        readOptionalCredential(credentialsDir).ifPresent(cred -> {
+            ikm.write(0x00);
+            ikm.writeBytes(cred);
+        });
+        byte[] raw = hkdfSha256(ikm.toByteArray(), SALT_V2, infoBytes(servicePrefix), KEY_BYTES);
+        return Optional.of(new SecretKeySpec(raw, "AES"));
+    }
+
+    static byte[] loadOrCreateLocalKey(Path keyFile) {
+        try {
+            if (Files.exists(keyFile, LinkOption.NOFOLLOW_LINKS)) {
+                if (Files.isSymbolicLink(keyFile) || !Files.isRegularFile(keyFile, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new SecretStoreUnavailableException(
+                            "machine-bound local key path is not a regular file: " + keyFile);
+                }
+                byte[] existing = Files.readAllBytes(keyFile);
+                if (existing.length != KEY_BYTES) {
+                    throw new SecretStoreUnavailableException(
+                            "machine-bound local key has unexpected length (" + existing.length + " bytes): " + keyFile);
+                }
+                OwnerOnlyFiles.restrictFileToOwner(keyFile);
+                return existing;
+            }
+            byte[] generated = new byte[KEY_BYTES];
+            RANDOM.nextBytes(generated);
+            OwnerOnlyFiles.writeAtomic(keyFile, generated);
+            return generated;
+        } catch (SecretStoreUnavailableException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new SecretStoreUnavailableException(
+                    "failed to load or persist machine-bound local key at " + keyFile, e);
+        }
+    }
+
+    private static Optional<byte[]> readOptionalCredential(Path credentialsDir) {
+        if (credentialsDir == null) {
+            return Optional.empty();
+        }
+        Path credFile = credentialsDir.resolve(SYSTEMD_CREDENTIAL_NAME);
+        try {
+            if (!Files.exists(credFile, LinkOption.NOFOLLOW_LINKS)) {
+                return Optional.empty();
+            }
+            if (Files.isSymbolicLink(credFile) || !Files.isRegularFile(credFile, LinkOption.NOFOLLOW_LINKS)) {
+                log.warn("machine-bound key source: ignoring non-regular credential {}", credFile);
+                return Optional.empty();
+            }
+            byte[] cred = Files.readAllBytes(credFile);
+            return cred.length == 0 ? Optional.empty() : Optional.of(cred);
+        } catch (IOException e) {
+            throw new SecretStoreUnavailableException(
+                    "machine-bound key source: credential exists but could not be read: " + credFile, e);
+        }
+    }
+
+    private static Path systemCredentialsDir() {
+        String env = System.getenv("CREDENTIALS_DIRECTORY");
+        return (env == null || env.isBlank()) ? null : Path.of(env.trim());
+    }
+
+    private static boolean isLinuxHost() {
+        return System.getProperty("os.name", "").toLowerCase().contains("linux");
     }
 
     /** First readable, well-formed machine-id wins; a malformed one is skipped with a warning. */

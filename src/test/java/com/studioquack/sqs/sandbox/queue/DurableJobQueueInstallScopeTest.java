@@ -67,11 +67,9 @@ class DurableJobQueueInstallScopeTest {
         assertEquals(0, envB.queuedCount(), "queuedCount is install-scoped");
         assertTrue(envB.lease().isEmpty(), "lease must not return a foreign-env job");
 
-        // Unscoped-by-id ops still work on the full map (in-flight / explicit id).
-        assertTrue(envB.get("job-a").isPresent(), "get(id) is not install-scoped");
-        Optional<DurableJobQueue.Job> byId = envB.leaseById("job-a");
-        assertTrue(byId.isPresent(), "leaseById is not install-scoped");
-        assertEquals(JobState.RUNNING, byId.get().state);
+        // By-id ops also enforce install scoping so foreign-install jobs can neither be read nor leased.
+        assertTrue(envB.get("job-a").isEmpty(), "get(id) is install-scoped");
+        assertTrue(envB.leaseById("job-a").isEmpty(), "leaseById is install-scoped");
         envB.close();
     }
 
@@ -121,9 +119,10 @@ class DurableJobQueueInstallScopeTest {
                 "legacy unstamped rows are hidden, not adopted");
         assertTrue(q.lease().isEmpty(),
                 "legacy unstamped rows are hidden, not adopted");
-        // Still present in the full map for explicit get.
-        assertTrue(q.get("legacy-job").isPresent(),
-                "legacy job remains in full map; only scoped views hide it");
+        assertTrue(q.get("legacy-job").isEmpty(),
+                "legacy unstamped rows are hidden from get(id) under enrolled env");
+        assertTrue(q.leaseById("legacy-job").isEmpty(),
+                "legacy unstamped rows are hidden from leaseById under enrolled env");
         q.close();
     }
 
@@ -180,8 +179,10 @@ class DurableJobQueueInstallScopeTest {
         assertEquals(0, blank.counts().total());
         assertTrue(blank.lease().isEmpty(),
                 "blank current env must not lease stamped jobs");
-        assertTrue(blank.get("job-a").isPresent(),
-                "get(id) still finds the stamped job on the full map");
+        assertTrue(blank.get("job-a").isEmpty(),
+                "blank current env must not read stamped foreign jobs via get(id)");
+        assertTrue(blank.leaseById("job-a").isEmpty(),
+                "blank current env must not lease stamped foreign jobs via leaseById");
         blank.close();
     }
 }

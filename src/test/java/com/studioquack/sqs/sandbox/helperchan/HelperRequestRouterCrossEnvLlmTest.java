@@ -462,6 +462,35 @@ class HelperRequestRouterCrossEnvLlmTest {
         assertEquals("", seenBody.get(), "a GET forward carries no body");
     }
 
+    @Test
+    void adminLlmRoutesBlocked_transformModeRestricted_andMetricRedacted() {
+        for (String blocked : new String[]{"load", "unload", "download", "download/status"}) {
+            HelperRequestRouter.RoutedResponse r = postLlm(blocked, "{\"model\":\"m\"}");
+            assertEquals(403, r.status(), "admin LLM route must be blocked on helper channel: " + blocked);
+        }
+
+        String txToken = router.register(HelperJob.builder("job-tx", "python")
+                .jobMode("transform")
+                .executionContext(new LinkedHashMap<>(Map.of("envId", SELF_ENV_ID)))
+                .build());
+        assertEquals(200, router.route("GET", "init", txToken, new byte[0]).status());
+        assertEquals(403, router.route("POST", "execute", txToken, "{}".getBytes(StandardCharsets.UTF_8)).status());
+        assertEquals(403, router.route("POST", "llm/chat", txToken, "{}".getBytes(StandardCharsets.UTF_8)).status());
+        assertEquals(403, router.route("POST", "connect/open", txToken, "{}".getBytes(StandardCharsets.UTF_8)).status());
+        assertEquals(403, router.route("GET", "full-context", txToken, new byte[0]).status());
+
+        HelperJob secretJob = HelperJob.builder("job-sec", "python")
+                .secretLiterals(java.util.Set.of("super-secret-value-12345"))
+                .build();
+        String secToken = router.register(secretJob);
+        assertEquals(200, router.route("POST", "metric", secToken,
+                "{\"name\":\"m1\",\"tag\":\"bearer super-secret-value-12345\"}"
+                        .getBytes(StandardCharsets.UTF_8)).status());
+        assertEquals(1, secretJob.metrics().size());
+        assertFalse(String.valueOf(secretJob.metrics().get(0)).contains("super-secret-value-12345"),
+                "secret literals must be redacted from recorded metrics");
+    }
+
     /** Collects routeStream callbacks for the cross-env stream hop assertions. */
     private static final class CollectingSink implements HelperStreamSink {
         private final java.util.List<String> chunks = new java.util.ArrayList<>();

@@ -308,4 +308,28 @@ class SidecarUninstallerTest {
 
         assertFalse(result.spawned());
     }
+
+    @Test
+    void sidecarScript_isCreated0700_reapsTemporaryContainers_andEscapesDepsDirInPrintf() throws Exception {
+        Path tmp = Files.createTempDirectory("sq-sidecar-sec");
+        Path trickyDeps = tmp.resolve("deps$(touch /tmp/pwn)");
+        FakeHostEnv host = new FakeHostEnv("Linux", tmp.toString(), 1000L);
+        host.env.put("SQS_SERVICE_LABEL", "studioquack-sqs");
+        host.env.put("SQS_DEPS_DIR", trickyDeps.toString());
+        SidecarUninstaller sidecar = new SidecarUninstaller(mock(Environment.class), host, new CapturingSpawner(), tmp);
+
+        SidecarUninstaller.SidecarResult result = sidecar.spawn(ServiceManager.SYSTEMD, true, false, 0L);
+        assertTrue(result.spawned());
+        Path scriptPath = Path.of(result.scriptPath());
+        if (java.nio.file.FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+            assertEquals(
+                    java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"),
+                    Files.getPosixFilePermissions(scriptPath));
+        }
+        String script = Files.readString(scriptPath);
+        assertTrue(script.contains("studioquack.sqs.temporary"), script);
+        assertTrue(script.contains("printf 'side-car: dependency cache removed (%s)\\n' '" + trickyDeps + "'"),
+                "depsDir must be single-quoted via shQuote in printf rather than double-quoted echo: " + script);
+        assertFalse(script.contains("echo \"side-car: dependency cache removed"), script);
+    }
 }

@@ -3,6 +3,7 @@ package com.studioquack.sqs.sandbox.secrets;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studioquack.common.dto.flow.NodeDto;
 import com.studioquack.sqs.command.store.DeployedArtifactStore;
+import com.studioquack.sqs.engine.WorkflowGraph;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -52,20 +53,26 @@ public class DeployedSecretBindingGuard {
      */
     public void verifyNodeBindings(String deployArtifactKey, String nodeId, NodeDto currentNode,
                                    List<NodeDto> graphFallback, Map<String, Object> inputVars) {
+        verifyNodeBindings(deployArtifactKey, nodeId, currentNode, graphFallback, inputVars, false);
+    }
+
+    public void verifyNodeBindings(String deployArtifactKey, String nodeId, NodeDto currentNode,
+                                   List<NodeDto> graphFallback, Map<String, Object> inputVars,
+                                   boolean peerOriginated) {
         Set<String> attempted = new LinkedHashSet<>();
-        collectRefs(toTree(currentNode), attempted);
+        collectRefs(toTree(currentNode, nodeId), attempted);
         collectRefs(inputVars, attempted);
         if (attempted.isEmpty()) {
             return;
         }
 
-        NodeDto deployedNode = findNode(deployArtifactKey, nodeId, graphFallback);
+        NodeDto deployedNode = findNode(deployArtifactKey, nodeId, graphFallback, peerOriginated);
         if (deployedNode == null) {
             throw new SecretBindingViolation(nodeId, attempted,
                     "no deployed binding source for the node — refusing to resolve any secret");
         }
         Set<String> bound = new LinkedHashSet<>();
-        collectRefs(toTree(deployedNode), bound);
+        collectRefs(toTree(deployedNode, nodeId), bound);
 
         Set<String> foreign = new TreeSet<>(attempted);
         foreign.removeAll(bound);
@@ -75,14 +82,26 @@ public class DeployedSecretBindingGuard {
         }
     }
 
-    /** The deployed graph's node, else the fallback graph's node, else null. */
-    private NodeDto findNode(String deployArtifactKey, String nodeId, List<NodeDto> graphFallback) {
-        List<NodeDto> deployed = artifactStore.loadDeployedGraph(deployArtifactKey)
-                .map(DeployedArtifactStore.DeployedGraph::nodes)
-                .filter(nodes -> !nodes.isEmpty())
-                .orElse(null);
+    /**
+     * Resolves the deployed node from {@link DeployedArtifactStore}; allows {@code graphFallback}
+     * strictly for non-peer ephemeral Designer drafts ({@code __draft_}) when no artifact row exists.
+     */
+    private NodeDto findNode(String deployArtifactKey, String nodeId,
+                             List<NodeDto> graphFallback, boolean peerOriginated) {
+        List<NodeDto> deployed = deployArtifactKey == null ? null
+                : artifactStore.loadDeployedGraph(deployArtifactKey)
+                        .map(DeployedArtifactStore.DeployedGraph::nodes)
+                        .filter(nodes -> !nodes.isEmpty())
+                        .orElse(null);
         NodeDto hit = findById(deployed, nodeId);
-        return hit != null ? hit : findById(graphFallback, nodeId);
+        if (hit != null) {
+            return hit;
+        }
+        boolean localDraft = !peerOriginated
+                && deployArtifactKey != null
+                && deployArtifactKey.contains(WorkflowGraph.DRAFT_MARKER)
+                && deployed == null;
+        return localDraft ? findById(graphFallback, nodeId) : null;
     }
 
     private static NodeDto findById(List<NodeDto> nodes, String nodeId) {
@@ -97,16 +116,18 @@ public class DeployedSecretBindingGuard {
         return null;
     }
 
-    /** DTOs → generic tree so the walk covers every nested shape the resolver understands. */
-    private Object toTree(Object dto) {
+    /** DTOs → generic tree so the walk covers every nested shape the resolver understands. Fail-closed. */
+    private Object toTree(Object dto, String nodeId) {
         if (dto == null) {
             return null;
         }
         try {
             return objectMapper.convertValue(dto, Object.class);
-        } catch (IllegalArgumentException e) {
-            log.warn("secret-binding-guard: could not convert node to a walkable tree: {}", e.getMessage());
-            return null;
+        } catch (RuntimeException e) {
+            log.warn("secret-binding-guard: could not convert node={} to a walkable tree: {}",
+                    nodeId, e.getMessage());
+            throw new SecretBindingViolation(nodeId, Set.of("<unconvertible>"),
+                    "could not convert node to walkable tree for secret binding check");
         }
     }
 

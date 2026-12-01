@@ -14,13 +14,16 @@ import org.springframework.stereotype.Component;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -69,6 +72,12 @@ public class StatefulShellSessionManager {
     static final Duration IDLE_TIMEOUT = Duration.ofMinutes(10);
     static final Duration HARD_CAP = Duration.ofMinutes(60);
     static final Duration BATCH_WINDOW = Duration.ofMillis(50);
+    /** Idle delay before flushing an unterminated line (so interactive prompts still render promptly). */
+    static final long IDLE_FLUSH_MS = 40L;
+    /** Trailing chars retained across forced mid-line flushes so secrets split across 8 KiB reads redact cleanly. */
+    static final int REDACTION_TAIL_HOLD_CHARS = 256;
+    /** Force-flush threshold for newline-free streams while retaining {@link #REDACTION_TAIL_HOLD_CHARS}. */
+    static final int PENDING_FORCE_FLUSH_CHARS = 4096;
     static final int BATCH_BYTES = 8 * 1024;
     static final int MAX_CHUNK_CHARS = 16_384;
     static final Duration REAPER_PERIOD = Duration.ofSeconds(30);
@@ -118,6 +127,7 @@ public class StatefulShellSessionManager {
     private final ConcurrentHashMap<String, Session> sessions = new ConcurrentHashMap<>();
     /** Serialises open admit (cap + duplicate sessionId) before the process is started. */
     private final Object openLock = new Object();
+    private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
     private final ExecutorService readerPool;
     /** One thread for interrupt side-execs — must not block readers or the reaper. */
     private final ExecutorService sideExecPool;
@@ -191,9 +201,12 @@ public class StatefulShellSessionManager {
         String resolvedInstance = instanceId == null || instanceId.isBlank()
                 ? inst.instanceId() : instanceId;
 
-        // Record the container-side shell PID so Ctrl-C can SIGINT its children (pipe ≠ TTY).
+        // Record the container-side shell PID safely (mode 0600, noclobber after rm -f so pre-planted
+        // symlinks/FIFOs in /tmp cannot be followed) so Ctrl-C can SIGINT its children (pipe != TTY).
         String pidFile = pidFileFor(sessionId);
-        String wrapper = "echo $$ > '" + pidFile + "'; export TERM=dumb; PS1=; PS2=; exec " + SHELL;
+        String wrapper = "umask 077; set -C; rm -f '" + pidFile + "'; echo $$ > '" + pidFile
+                + "'; set +C; trap 'rm -f '\\''" + pidFile + "'\\''' EXIT; "
+                + "export TERM=dumb; PS1=; PS2=; exec " + SHELL;
         List<String> argv = List.of(
                 cli.cliPath(), "exec", "-i", inst.containerName(), SHELL, "-c", wrapper);
 
@@ -339,6 +352,7 @@ public class StatefulShellSessionManager {
 
     @PreDestroy
     public void shutdown() {
+        shuttingDown.set(true);
         List<Session> all = new ArrayList<>(sessions.values());
         for (Session s : all) {
             closeInternal(s, REASON_DAEMON_ERROR);
@@ -366,10 +380,12 @@ public class StatefulShellSessionManager {
             return;
         }
         // Portable: walk /proc and SIGINT every process whose ppid is our shell (no pkill required).
+        // Parse PPID after the last ')' in /proc/$pid/stat so process names containing spaces/parens
+        // never shift field indices ($1 after ')' is state, $2 is ppid).
         String script = "spid=$(cat '" + session.pidFile + "' 2>/dev/null) || exit 0; "
                 + "[ -n \"$spid\" ] || exit 0; "
                 + "for c in /proc/[0-9]*; do "
-                + "ppid=$(awk '{print $4}' \"$c/stat\" 2>/dev/null) || continue; "
+                + "ppid=$(sed 's/^.*)//' \"$c/stat\" 2>/dev/null | awk '{print $2}') || continue; "
                 + "[ \"$ppid\" = \"$spid\" ] || continue; "
                 + "kill -INT \"${c#/proc/}\" 2>/dev/null || true; "
                 + "done";
@@ -420,6 +436,12 @@ public class StatefulShellSessionManager {
             return;
         }
         byte[] buf = new byte[BATCH_BYTES];
+        // Stateful UTF-8 decoder preserves incomplete trailing multibyte sequences across read() chunks.
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(CodingErrorAction.REPLACE);
+        ByteBuffer byteBuf = ByteBuffer.allocate(BATCH_BYTES + 8);
+        CharBuffer charBuf = CharBuffer.allocate(BATCH_BYTES + 8);
         try {
             while (!session.closed.get()) {
                 int first = stream.read(buf, 0, buf.length);
@@ -451,11 +473,13 @@ public class StatefulShellSessionManager {
                     total += n;
                     session.touch();
                 }
-                String raw = new String(buf, 0, total, StandardCharsets.UTF_8);
-                if ("stdout".equals(streamName)) {
-                    processStdoutBatch(session, raw);
-                } else {
-                    emitUserOutput(session, streamName, raw);
+                String raw = decodeChunk(decoder, byteBuf, charBuf, buf, total, false);
+                if (!raw.isEmpty()) {
+                    if ("stdout".equals(streamName)) {
+                        processStdoutBatch(session, raw);
+                    } else {
+                        emitUserOutput(session, streamName, raw);
+                    }
                 }
             }
         } catch (IOException ex) {
@@ -464,6 +488,14 @@ public class StatefulShellSessionManager {
                         streamName, session.sessionId, ex.toString());
             }
         } finally {
+            String tailDecoded = decodeChunk(decoder, byteBuf, charBuf, buf, 0, true);
+            if (!tailDecoded.isEmpty() && !session.closed.get()) {
+                if ("stdout".equals(streamName)) {
+                    processStdoutBatch(session, tailDecoded);
+                } else {
+                    emitUserOutput(session, streamName, tailDecoded);
+                }
+            }
             if ("stdout".equals(streamName) && session.stdoutCarry.length() > 0 && !session.closed.get()) {
                 // EOF: treat a trailing marker without newline as complete.
                 processStdoutBatch(session, "");
@@ -471,12 +503,31 @@ public class StatefulShellSessionManager {
                     flushStdoutCarryAtEof(session);
                 }
             }
+            if (!session.closed.get()) {
+                flushStreamLineBuffer(session, streamName);
+            }
             // Stream EOF usually means the exec process exited; emit the terminal frame
             // promptly rather than waiting for the next reaper tick.
             if (!session.process.isAlive()) {
                 closeInternal(session, REASON_CLOSED_BY_USER);
             }
         }
+    }
+
+    private static String decodeChunk(CharsetDecoder decoder, ByteBuffer byteBuf, CharBuffer charBuf,
+                                      byte[] src, int len, boolean endOfInput) {
+        if (len > 0) {
+            byteBuf.put(src, 0, len);
+        }
+        byteBuf.flip();
+        charBuf.clear();
+        decoder.decode(byteBuf, charBuf, endOfInput);
+        if (endOfInput) {
+            decoder.flush(charBuf);
+        }
+        byteBuf.compact();
+        charBuf.flip();
+        return charBuf.toString();
     }
 
     /**
@@ -566,6 +617,8 @@ public class StatefulShellSessionManager {
     }
 
     private void onCommandDone(Session session, String code) {
+        // Flush any unterminated stdout before resetting per-command cap and emitting the done marker.
+        flushStreamLineBuffer(session, "stdout");
         session.bytesSinceCmdDone.set(0);
         session.outputSuppressed.set(false);
         session.truncationNotified.set(false);
@@ -591,25 +644,99 @@ public class StatefulShellSessionManager {
         if (session.outputSuppressed.get()) {
             return;
         }
+        StreamLineBuffer lineBuf = session.lineBufferFor(streamName);
+        boolean scheduleIdle = false;
+        long scheduledEpoch = 0L;
+        synchronized (lineBuf.lock) {
+            lineBuf.buf.append(raw);
+            long epoch = ++lineBuf.epoch;
+            int lastNl = lineBuf.buf.lastIndexOf("\n");
+            if (lastNl >= 0) {
+                String completeLines = lineBuf.buf.substring(0, lastNl + 1);
+                lineBuf.buf.delete(0, lastNl + 1);
+                emitRedactedAndCapped(session, streamName, completeLines);
+            }
+            if (lineBuf.buf.length() >= PENDING_FORCE_FLUSH_CHARS) {
+                // Hold trailing REDACTION_TAIL_HOLD_CHARS so tokens/secrets spanning chunk boundaries
+                // are redacted intact when the next chunk arrives.
+                int splitAt = lineBuf.buf.length() - REDACTION_TAIL_HOLD_CHARS;
+                String prefix = lineBuf.buf.substring(0, splitAt);
+                lineBuf.buf.delete(0, splitAt);
+                emitRedactedAndCapped(session, streamName, prefix);
+            }
+            if (lineBuf.buf.length() > 0 && !session.outputSuppressed.get()) {
+                scheduleIdle = true;
+                scheduledEpoch = epoch;
+            }
+        }
+        if (scheduleIdle && !session.closed.get() && !shuttingDown.get()) {
+            final long expectedEpoch = scheduledEpoch;
+            try {
+                reaper.schedule(() -> flushIdleLineBuffer(session, streamName, expectedEpoch),
+                        IDLE_FLUSH_MS, TimeUnit.MILLISECONDS);
+            } catch (Exception ignored) {
+                // executor shutting down — closeInternal flushes/terminates
+            }
+        }
+    }
+
+    private void flushIdleLineBuffer(Session session, String streamName, long expectedEpoch) {
+        if (session.closed.get()) {
+            return;
+        }
+        StreamLineBuffer lineBuf = session.lineBufferFor(streamName);
+        synchronized (lineBuf.lock) {
+            if (session.closed.get() || lineBuf.epoch != expectedEpoch || lineBuf.buf.length() == 0) {
+                return;
+            }
+            String pending = lineBuf.buf.toString();
+            lineBuf.buf.setLength(0);
+            emitRedactedAndCapped(session, streamName, pending);
+        }
+    }
+
+    private void flushStreamLineBuffer(Session session, String streamName) {
+        StreamLineBuffer lineBuf = session.lineBufferFor(streamName);
+        synchronized (lineBuf.lock) {
+            if (lineBuf.buf.length() == 0) {
+                return;
+            }
+            lineBuf.epoch++;
+            String pending = lineBuf.buf.toString();
+            lineBuf.buf.setLength(0);
+            emitRedactedAndCapped(session, streamName, pending);
+        }
+    }
+
+    private void emitRedactedAndCapped(Session session, String streamName, String raw) {
+        if (raw == null || raw.isEmpty() || session.closed.get() || session.outputSuppressed.get()) {
+            return;
+        }
         String redacted = redactor.redact(raw);
         if (redacted == null || redacted.isEmpty()) {
             return;
         }
         int cap = maxBytesPerCommand.get();
-        long prev = session.bytesSinceCmdDone.get();
-        if (prev >= cap) {
-            suppressOutput(session);
-            return;
-        }
-        int allowed = (int) Math.min(redacted.length(), cap - prev);
+        int len = redacted.length();
+        // Atomic CAS clamp so concurrent stdout and stderr readers never exceed cap combined.
+        long prev;
+        int allowed;
+        do {
+            prev = session.bytesSinceCmdDone.get();
+            if (prev >= cap) {
+                allowed = 0;
+                break;
+            }
+            allowed = (int) Math.min(len, cap - prev);
+        } while (!session.bytesSinceCmdDone.compareAndSet(prev, prev + allowed));
+
         if (allowed <= 0) {
             suppressOutput(session);
             return;
         }
-        String toEmit = allowed < redacted.length() ? redacted.substring(0, allowed) : redacted;
-        session.bytesSinceCmdDone.addAndGet(toEmit.length());
+        String toEmit = allowed < len ? redacted.substring(0, allowed) : redacted;
         emitChunked(session, streamName, toEmit);
-        if (allowed < redacted.length() || session.bytesSinceCmdDone.get() >= cap) {
+        if (allowed < len || prev + allowed >= cap) {
             suppressOutput(session);
         }
     }
@@ -657,28 +784,57 @@ public class StatefulShellSessionManager {
             return;
         }
         try {
-            session.process.destroy();
-            session.process.destroyForcibly();
-        } catch (Exception ignored) {
-            // best-effort
+            try {
+                session.process.destroy();
+                session.process.destroyForcibly();
+            } catch (Exception ignored) {
+                // best-effort
+            }
+            try {
+                session.process.getOutputStream().close();
+            } catch (Exception ignored) {
+                // best-effort
+            }
+            if (!shuttingDown.get() && session.cliPath != null && session.containerName != null
+                    && session.pidFile != null) {
+                try {
+                    sideExecPool.execute(() -> removePidFile(session));
+                } catch (Exception ignored) {
+                    // best-effort
+                }
+            }
+            Map<String, Object> frame = new LinkedHashMap<>();
+            frame.put("sessionId", session.sessionId);
+            frame.put("event", "closed");
+            frame.put("reason", reason);
+            safePost(session.envId, session.sessionId, frame);
+        } finally {
+            // Always clean up session map regardless of callback outcome.
+            sessions.remove(session.sessionId, session);
         }
+    }
+
+    private void removePidFile(Session session) {
+        Process side = null;
         try {
-            session.process.getOutputStream().close();
+            side = processFactory.start(List.of(
+                    session.cliPath, "exec", session.containerName, "rm", "-f", session.pidFile));
+            if (!side.waitFor(2, TimeUnit.SECONDS)) {
+                side.destroyForcibly();
+            }
         } catch (Exception ignored) {
-            // best-effort
+            // best-effort cleanup
+        } finally {
+            if (side != null && side.isAlive()) {
+                side.destroyForcibly();
+            }
         }
-        Map<String, Object> frame = new LinkedHashMap<>();
-        frame.put("sessionId", session.sessionId);
-        frame.put("event", "closed");
-        frame.put("reason", reason);
-        safePost(session.envId, session.sessionId, frame);
-        sessions.remove(session.sessionId, session);
     }
 
     private void safePost(String envId, String sessionId, Map<String, Object> frame) {
         try {
             callback.postOutput(envId, sessionId, frame);
-        } catch (Exception ex) {
+        } catch (Throwable ex) {
             log.warn("stateful-shell callback failed sessionId={}: {}", sessionId, ex.toString());
         }
     }
@@ -745,28 +901,25 @@ public class StatefulShellSessionManager {
     }
 
     /**
-     * Platform-managed Docling: instanceId {@code docling} (ignore case) or imageRef whose
-     * lowercase form contains {@code docling-serve}. Delegates to {@link BespokeFilePaths}
-     * which also normalises {@code /} → {@code -} for ref matching.
+     * Platform-managed instance guard ({@code docling} and {@code sq-builtin-node-library}).
+     * Delegates to {@link StatefulInstance#isPlatformManaged()} and {@link BespokeFilePaths}.
      */
     static boolean isPlatformManaged(StatefulInstance inst) {
-        if (BespokeFilePaths.isPlatformManaged(inst)) {
-            return true;
-        }
-        // Brief also allows a plain lowercase substring check without normalisation.
         if (inst == null) {
             return false;
         }
-        String id = inst.instanceId();
-        if (id != null && "docling".equalsIgnoreCase(id.trim())) {
-            return true;
-        }
-        String ref = inst.imageRef();
-        return ref != null && ref.toLowerCase(Locale.ROOT).contains("docling-serve");
+        return inst.isPlatformManaged() || BespokeFilePaths.isPlatformManaged(inst);
     }
 
     private static String message(Throwable t) {
         return t.getMessage() == null ? t.toString() : t.getMessage();
+    }
+
+    /** Per-stream line/sliding-tail buffer so secrets split across read() calls redact intact. */
+    private static final class StreamLineBuffer {
+        final Object lock = new Object();
+        final StringBuilder buf = new StringBuilder();
+        long epoch;
     }
 
     /** One live shell binding. */
@@ -785,6 +938,8 @@ public class StatefulShellSessionManager {
         final Object stdinLock = new Object();
         /** Carry for stdout marker that may span BATCH_WINDOW batches. */
         final StringBuilder stdoutCarry = new StringBuilder();
+        final StreamLineBuffer stdoutLineBuf = new StreamLineBuffer();
+        final StreamLineBuffer stderrLineBuf = new StreamLineBuffer();
         final AtomicLong bytesSinceCmdDone = new AtomicLong();
         final AtomicBoolean outputSuppressed = new AtomicBoolean(false);
         final AtomicBoolean truncationNotified = new AtomicBoolean(false);
@@ -801,6 +956,10 @@ public class StatefulShellSessionManager {
             this.pidFile = pidFile;
             this.openedAt = Instant.now();
             this.lastActivityAt = this.openedAt;
+        }
+
+        StreamLineBuffer lineBufferFor(String streamName) {
+            return "stdout".equals(streamName) ? stdoutLineBuf : stderrLineBuf;
         }
 
         void touch() {

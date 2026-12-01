@@ -124,8 +124,9 @@ public class SqBoundaryEventDelegate implements ExecutionListener {
                 Instant.now());
 
         InOutValueDto published = seal(ctx, cfg, hostNodeId, handlerEdge, payload);
-        log.info("sqBoundaryEventDelegate.published boundary={} host={} handler={} payload={}",
-                cfg.getId(), hostNodeId, handlerEdge.getTarget(), payload);
+        log.info("sqBoundaryEventDelegate.published boundaryId={} kind={} host={} handler={} keys={}",
+                cfg.getId(), cfg.getType(), hostNodeId, handlerEdge.getTarget(),
+                payload == null ? java.util.Set.of() : payload.keySet());
         reportErrorPublication(ctx, cfg, published);
     }
 

@@ -38,6 +38,11 @@ public class MacKeychainSecretManager extends CliBackedSecretManager {
         return "macos-keychain";
     }
 
+    /** Maximum interactive command line length safely below {@code security -i}'s 4096-byte buffer. */
+    private static final int MAX_INTERACTIVE_LINE_CHARS = 3900;
+    /** Parser/usage error returned by {@code /usr/bin/security} when options are rejected. */
+    private static final int ERR_USAGE = 2;
+
     @Override
     public Optional<String> get(String service, String account) {
         CliRunner.Result r = run(List.of(securityPath, "find-generic-password",
@@ -55,23 +60,61 @@ public class MacKeychainSecretManager extends CliBackedSecretManager {
                 return Optional.empty();
             }
         }
-        if (r.exitCode() != ERR_NOT_FOUND) {
-            // Not a clean "absent" — surface as a breadcrumb but still return empty so get-or-create
-            // can proceed (a put with -U will repair a corrupt/locked slot).
-            log.debug("keychain: find-generic-password service={} account={} exit={} err={}",
-                    service, account, r.exitCode(), r.stderr());
+        if (!r.timedOut() && r.exitCode() == ERR_NOT_FOUND) {
+            return Optional.empty();
         }
-        return Optional.empty();
+        throw new SecretStoreUnavailableException("keychain find-generic-password failed service=" + service
+                + " account=" + account + " exit=" + r.exitCode() + " timedOut=" + r.timedOut()
+                + " err=" + r.stderr());
     }
 
     @Override
     public void put(String service, String account, String secret) {
-        CliRunner.Result r = run(List.of(securityPath, "add-generic-password",
-                "-a", account, "-s", service, "-U", "-w", enc(secret)));
-        if (!r.ok()) {
-            throw new OsSecretException("keychain add-generic-password failed service=" + service
-                    + " account=" + account + " exit=" + r.exitCode() + " err=" + r.stderr());
+        String encoded = enc(secret);
+        String interactiveCmd = buildInteractiveAddCommand(service, account, encoded);
+        if (interactiveCmd != null && interactiveCmd.length() <= MAX_INTERACTIVE_LINE_CHARS) {
+            CliRunner.Result r = run(List.of(securityPath, "-i"), interactiveCmd);
+            if (r.ok()) {
+                return;
+            }
+            if (r.exitCode() != ERR_USAGE) {
+                throw new OsSecretException("keychain add-generic-password (-i) failed service=" + service
+                        + " account=" + account + " exit=" + r.exitCode() + " err=" + r.stderr());
+            }
+            log.warn("keychain: interactive security -i rejected command syntax (exit=2) for service={} account={}; "
+                    + "falling back to direct invocation", service, account);
         }
+        CliRunner.Result fallback = run(List.of(securityPath, "add-generic-password",
+                "-a", account, "-s", service, "-U", "-w", encoded));
+        if (!fallback.ok()) {
+            throw new OsSecretException("keychain add-generic-password failed service=" + service
+                    + " account=" + account + " exit=" + fallback.exitCode() + " err=" + fallback.stderr());
+        }
+    }
+
+    /**
+     * Builds the single-line command fed to {@code security -i} on stdin so {@code encoded} (Base64)
+     * never appears in process {@code argv} ({@code ps}). Returns {@code null} if {@code service} or
+     * {@code account} contains raw newline/NUL characters that {@code security -i} cannot parse on one line.
+     */
+    static String buildInteractiveAddCommand(String service, String account, String base64Secret) {
+        if (service == null || account == null || base64Secret == null) {
+            return null;
+        }
+        if (containsLineBreakOrNul(service) || containsLineBreakOrNul(account) || containsLineBreakOrNul(base64Secret)) {
+            return null;
+        }
+        return "add-generic-password -a \"" + escapeInteractiveToken(account)
+                + "\" -s \"" + escapeInteractiveToken(service)
+                + "\" -U -w \"" + escapeInteractiveToken(base64Secret) + "\"\n";
+    }
+
+    private static boolean containsLineBreakOrNul(String s) {
+        return s.indexOf('\n') >= 0 || s.indexOf('\r') >= 0 || s.indexOf('\0') >= 0;
+    }
+
+    private static String escapeInteractiveToken(String s) {
+        return s.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 
     @Override

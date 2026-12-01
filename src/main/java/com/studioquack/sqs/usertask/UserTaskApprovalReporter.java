@@ -9,14 +9,17 @@ import com.studioquack.sqs.engine.listener.BpmnNodeLogPayloads;
 import com.studioquack.sqs.engine.runtime.EngineVariableNames;
 import com.studioquack.sqs.status.SandboxLogCallback;
 import lombok.extern.slf4j.Slf4j;
+import org.activiti.engine.TaskService;
 import org.activiti.engine.repository.ProcessDefinition;
 import org.activiti.engine.task.Task;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-import java.nio.charset.StandardCharsets;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -54,6 +57,9 @@ public class UserTaskApprovalReporter {
     private final UserTaskApprovalSink sink;
     private final ObjectProvider<SandboxLogCallback> sandboxLogCallback;
     private final ObjectMapper mapper;
+
+    @Autowired(required = false)
+    private ObjectProvider<TaskService> taskServiceProvider;
 
     /** Task ids the backend acknowledged (or refused for good) in this process. */
     private final Set<String> settled = ConcurrentHashMap.newKeySet();
@@ -103,18 +109,46 @@ public class UserTaskApprovalReporter {
             return;
         }
         try {
-            List<Task> parked = engine.listActiveUserTasks(SWEEP_LIMIT);
+            TaskService taskService = taskServiceProvider == null ? null : taskServiceProvider.getIfAvailable();
             Set<String> activeIds = new HashSet<>();
-            for (Task task : parked) {
-                activeIds.add(task.getId());
-                if (!settled.contains(task.getId())) {
-                    reportAsync(new ParkedUserTask(task.getId(), task.getProcessInstanceId(),
-                            task.getProcessDefinitionId(), task.getTaskDefinitionKey(), task.getName(),
-                            engine.findBusinessKey(task.getProcessInstanceId())));
+            if (taskService != null) {
+                int offset = 0;
+                while (offset < 100_000) {
+                    List<Task> page = taskService.createTaskQuery()
+                            .active()
+                            .orderByTaskCreateTime()
+                            .asc()
+                            .listPage(offset, SWEEP_LIMIT);
+                    if (page == null || page.isEmpty()) {
+                        break;
+                    }
+                    for (Task task : page) {
+                        activeIds.add(task.getId());
+                        if (!settled.contains(task.getId())) {
+                            reportAsync(new ParkedUserTask(task.getId(), task.getProcessInstanceId(),
+                                    task.getProcessDefinitionId(), task.getTaskDefinitionKey(), task.getName(),
+                                    engine.findBusinessKey(task.getProcessInstanceId())));
+                        }
+                    }
+                    if (page.size() < SWEEP_LIMIT) {
+                        break;
+                    }
+                    offset += page.size();
                 }
-            }
-            if (parked.size() < SWEEP_LIMIT) {
                 settled.retainAll(activeIds);
+            } else {
+                List<Task> parked = engine.listActiveUserTasks(SWEEP_LIMIT);
+                for (Task task : parked) {
+                    activeIds.add(task.getId());
+                    if (!settled.contains(task.getId())) {
+                        reportAsync(new ParkedUserTask(task.getId(), task.getProcessInstanceId(),
+                                task.getProcessDefinitionId(), task.getTaskDefinitionKey(), task.getName(),
+                                engine.findBusinessKey(task.getProcessInstanceId())));
+                    }
+                }
+                if (parked.size() < SWEEP_LIMIT) {
+                    settled.retainAll(activeIds);
+                }
             }
         } catch (RuntimeException ex) {
             log.warn("user-task.approval: reconcile sweep failed: {}", ex.toString());
@@ -123,6 +157,10 @@ public class UserTaskApprovalReporter {
 
     private void deliver(ParkedUserTask parked) {
         try {
+            if (engineProvider.getIfAvailable() == null) {
+                // Engine not ready yet — do NOT mark settled so the next reconcile announces this task.
+                return;
+            }
             Map<String, Object> report = buildReport(parked);
             if (report == null) {
                 settled.add(parked.taskId());
@@ -237,10 +275,55 @@ public class UserTaskApprovalReporter {
     }
 
     private int serializedSize(Map<String, Object> values) {
+        BoundedCountingOutputStream out = new BoundedCountingOutputStream(MAX_VALUES_BYTES);
         try {
-            return mapper.writeValueAsString(values).getBytes(StandardCharsets.UTF_8).length;
+            mapper.writeValue(out, values);
+            return out.count;
+        } catch (LimitExceededException over) {
+            return MAX_VALUES_BYTES + 1;
         } catch (Exception ex) {
             return Integer.MAX_VALUE;
+        }
+    }
+
+    private static final class LimitExceededException extends IOException {
+        static final LimitExceededException INSTANCE = new LimitExceededException();
+
+        private LimitExceededException() {
+            super("MAX_VALUES_BYTES exceeded");
+        }
+
+        @Override
+        public synchronized Throwable fillInStackTrace() {
+            return this;
+        }
+    }
+
+    private static final class BoundedCountingOutputStream extends OutputStream {
+        private final int limit;
+        int count;
+
+        BoundedCountingOutputStream(int limit) {
+            this.limit = limit;
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            if (++count > limit) {
+                throw LimitExceededException.INSTANCE;
+            }
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            if (len <= 0) {
+                return;
+            }
+            if (count > limit - len) {
+                count = limit + 1;
+                throw LimitExceededException.INSTANCE;
+            }
+            count += len;
         }
     }
 

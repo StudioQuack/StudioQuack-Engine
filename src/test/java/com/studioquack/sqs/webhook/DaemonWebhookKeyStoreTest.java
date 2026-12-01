@@ -115,7 +115,7 @@ class DaemonWebhookKeyStoreTest {
         var revokedCheck = store.verify(refId, rotated.keyId(), DaemonWebhookKeyStore.AUTH_MODE_URL_KEY,
                 rotatedParsed.secret(), EngineApiKeyScope.NODE_SCOPED);
         assertFalse(revokedCheck.valid());
-        assertEquals("revoked_api_key", revokedCheck.failureReason());
+        assertEquals("invalid_api_secret", revokedCheck.failureReason());
         assertTrue(store.revoke(refId, rotated.keyId()));
         assertTrue(store.revoke("whk_nonexistent000000000000", null));
         assertThrows(IllegalStateException.class, () -> store.rotate(refId, rotated.keyId()));
@@ -143,15 +143,15 @@ class DaemonWebhookKeyStoreTest {
         assertFalse(missingSecret.valid());
         assertEquals("invalid_api_secret", missingSecret.failureReason());
 
-        // Rejected under NODE_SCOPED with key_scope_mismatch.
+        // Rejected under NODE_SCOPED with generic external reason (no oracle).
         var wrongScopeDirect = store.verifySecret(refId, created.keyId(), parsed.secret(), EngineApiKeyScope.NODE_SCOPED);
         assertFalse(wrongScopeDirect.valid());
-        assertEquals("key_scope_mismatch", wrongScopeDirect.failureReason());
+        assertEquals("invalid_api_secret", wrongScopeDirect.failureReason());
 
         var wrongScopeDispatch = store.verify(refId, created.keyId(), DaemonWebhookKeyStore.AUTH_MODE_URL_KEY,
                 parsed.secret(), EngineApiKeyScope.NODE_SCOPED);
         assertFalse(wrongScopeDispatch.valid());
-        assertEquals("key_scope_mismatch", wrongScopeDispatch.failureReason());
+        assertEquals("invalid_api_secret", wrongScopeDispatch.failureReason());
 
         // Rotate preserves ENGINE_WIDE scope.
         var rotated = store.rotate(refId, created.keyId());
@@ -161,7 +161,7 @@ class DaemonWebhookKeyStoreTest {
         var rotatedWrongScope = store.verifySecret(refId, rotated.keyId(), rotatedParsed.secret(),
                 EngineApiKeyScope.NODE_SCOPED);
         assertFalse(rotatedWrongScope.valid());
-        assertEquals("key_scope_mismatch", rotatedWrongScope.failureReason());
+        assertEquals("invalid_api_secret", rotatedWrongScope.failureReason());
     }
 
     @Test
@@ -178,15 +178,15 @@ class DaemonWebhookKeyStoreTest {
         assertTrue(secretOk.valid());
         assertEquals(EngineApiKeyScope.NODE_SCOPED, secretOk.keyScope());
 
-        // Rejected under ENGINE_WIDE with key_scope_mismatch.
+        // Rejected under ENGINE_WIDE with generic external reason (no oracle).
         var wrongScopeDirect = store.verifySecret(refId, created.keyId(), parsed.secret(), EngineApiKeyScope.ENGINE_WIDE);
         assertFalse(wrongScopeDirect.valid());
-        assertEquals("key_scope_mismatch", wrongScopeDirect.failureReason());
+        assertEquals("invalid_api_secret", wrongScopeDirect.failureReason());
 
         var wrongScopeDispatch = store.verify(refId, created.keyId(), DaemonWebhookKeyStore.AUTH_MODE_HEADER_KEY,
                 parsed.secret(), EngineApiKeyScope.ENGINE_WIDE);
         assertFalse(wrongScopeDispatch.valid());
-        assertEquals("key_scope_mismatch", wrongScopeDispatch.failureReason());
+        assertEquals("invalid_api_secret", wrongScopeDispatch.failureReason());
 
         // Missing secret is always rejected regardless of authMode.
         var noSecretNode = store.verify(refId, created.keyId(), DaemonWebhookKeyStore.AUTH_MODE_HEADER_KEY,
@@ -197,7 +197,7 @@ class DaemonWebhookKeyStoreTest {
         var noSecretWrongScope = store.verify(refId, created.keyId(), DaemonWebhookKeyStore.AUTH_MODE_HEADER_KEY,
                 null, EngineApiKeyScope.ENGINE_WIDE);
         assertFalse(noSecretWrongScope.valid());
-        assertEquals("key_scope_mismatch", noSecretWrongScope.failureReason());
+        assertEquals("invalid_api_secret", noSecretWrongScope.failureReason());
     }
 
     @Test

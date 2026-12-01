@@ -1,9 +1,14 @@
 package com.studioquack.sqs.sandbox.helperchan;
 
 import com.studioquack.sqs.sandbox.stateful.StatefulEndpointResolver;
+import com.studioquack.sqs.sandbox.stateful.StatefulInstance;
+import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Lazy;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
@@ -104,18 +109,34 @@ public class HelperConnectService {
     private final int maxStreamsPerJob;
     private final Duration connectTimeout;
     private final Duration idleTimeout;
+    private final String daemonEnvId;
+    @Nullable
+    private final StatefulInstanceManager statefulInstances;
     private final Map<String, Stream> streams = new ConcurrentHashMap<>();
     private final ScheduledExecutorService reaper;
 
     public HelperConnectService(
             StatefulEndpointResolver resolver,
+            int maxStreamsPerJob,
+            long connectTimeoutMs,
+            long idleTimeoutSeconds) {
+        this(resolver, maxStreamsPerJob, connectTimeoutMs, idleTimeoutSeconds, "", null);
+    }
+
+    @Autowired
+    public HelperConnectService(
+            StatefulEndpointResolver resolver,
             @Value("${sqs.sandbox.connect.max-streams-per-job:8}") int maxStreamsPerJob,
             @Value("${sqs.sandbox.connect.connect-timeout-ms:5000}") long connectTimeoutMs,
-            @Value("${sqs.sandbox.connect.idle-timeout-seconds:600}") long idleTimeoutSeconds) {
+            @Value("${sqs.sandbox.connect.idle-timeout-seconds:600}") long idleTimeoutSeconds,
+            @Value("${sqs.env-id:}") String daemonEnvId,
+            @Lazy @Nullable StatefulInstanceManager statefulInstances) {
         this.resolver = resolver;
         this.maxStreamsPerJob = Math.max(1, maxStreamsPerJob);
         this.connectTimeout = Duration.ofMillis(Math.max(250L, connectTimeoutMs));
         this.idleTimeout = Duration.ofSeconds(Math.max(30L, idleTimeoutSeconds));
+        this.daemonEnvId = daemonEnvId == null ? "" : daemonEnvId.trim();
+        this.statefulInstances = statefulInstances;
         this.reaper = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "helper-connect-reaper");
             t.setDaemon(true);
@@ -272,13 +293,49 @@ public class HelperConnectService {
             throw new ConnectException(Failure.FORBIDDEN,
                     "'" + endpoint.containerName() + "' is not a StudioQuack stateful instance");
         }
-        String callerEnv = Optional.ofNullable(job.executionContext().get("envId"))
-                .map(String::valueOf).map(String::trim).filter(v -> !v.isEmpty()).orElse(null);
-        String ownerEnv = endpoint.envId();
-        if (callerEnv != null && ownerEnv != null && !callerEnv.equals(ownerEnv)) {
+        String imageRef = resolveEndpointImageRef(endpoint);
+        String nameCandidate = stripStatefulPrefix(endpoint.containerName());
+        if (StatefulInstance.isPlatformManagedInstance(endpoint.instanceId(), imageRef)
+                || StatefulInstance.isPlatformManagedInstance(nameCandidate, imageRef)) {
+            throw new ConnectException(Failure.FORBIDDEN,
+                    "'" + endpoint.containerName() + "' is a platform-managed instance");
+        }
+        String callerEnv = Optional.ofNullable(job == null ? null : job.executionContext().get("envId"))
+                .map(String::valueOf).map(String::trim).filter(v -> !v.isEmpty())
+                .orElse(daemonEnvId.isEmpty() ? null : daemonEnvId);
+        String ownerEnv = endpoint.envId() == null ? null : endpoint.envId().trim();
+        if (callerEnv == null || callerEnv.isBlank()
+                || ownerEnv == null || ownerEnv.isBlank()
+                || !callerEnv.equals(ownerEnv)) {
             throw new ConnectException(Failure.FORBIDDEN,
                     "'" + endpoint.containerName() + "' belongs to another environment");
         }
+    }
+
+    private String resolveEndpointImageRef(StatefulEndpointResolver.Endpoint endpoint) {
+        try {
+            var m = endpoint.getClass().getMethod("imageRef");
+            Object val = m.invoke(endpoint);
+            if (val instanceof String s && !s.isBlank()) {
+                return s;
+            }
+        } catch (ReflectiveOperationException ignored) {
+            // Endpoint record may not carry imageRef; fall back to live instance registry.
+        }
+        if (statefulInstances != null && endpoint.instanceId() != null && !endpoint.instanceId().isBlank()) {
+            return statefulInstances.byInstanceId(endpoint.instanceId())
+                    .map(StatefulInstance::imageRef)
+                    .orElse(null);
+        }
+        return null;
+    }
+
+    private static String stripStatefulPrefix(String containerName) {
+        if (containerName == null) {
+            return null;
+        }
+        String trimmed = containerName.trim();
+        return trimmed.startsWith("sq-stateful-") ? trimmed.substring("sq-stateful-".length()) : trimmed;
     }
 
     private Stream require(HelperJob job, String streamId) {

@@ -152,6 +152,20 @@ class DaemonRelauncherTest {
         int finallyAt = s.indexOf("} finally {");
         int unregister = s.indexOf("Unregister-ScheduledTask -TaskName $SelfTask -Confirm:$false");
         assertTrue(tryAt >= 0 && finallyAt > tryAt && unregister > finallyAt, s);
+        assertTrue(s.indexOf("Remove-Item -LiteralPath $PSCommandPath -Force") > finallyAt,
+                "helper script must self-delete $PSCommandPath in finally");
         assertTrue(s.contains("did not start (state="), "an ignored start is logged, not silent");
+    }
+
+    @Test
+    void createWindowsRelaunchScript_placesScriptInsideJarRelaunchSubdir(@org.junit.jupiter.api.io.TempDir Path tmp)
+            throws Exception {
+        Path jar = tmp.resolve("sqs-client-daemon-1.0.0.jar");
+        java.nio.file.Files.writeString(jar, "PK");
+
+        Path script = DaemonRelauncher.createWindowsRelaunchScript(jar);
+        assertEquals(tmp.resolve("relaunch"), script.getParent());
+        assertTrue(script.getFileName().toString().startsWith("sqs-relaunch-"));
+        assertTrue(script.getFileName().toString().endsWith(".ps1"));
     }
 }

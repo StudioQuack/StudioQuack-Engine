@@ -2,6 +2,7 @@ package com.studioquack.sqs.builtinlib;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.studioquack.sqs.engine.update.DaemonUpdateService;
 import com.studioquack.sqs.sandbox.oci.OciBuildContextStore;
 import com.studioquack.sqs.sandbox.oci.OciImageBuildService;
 import com.studioquack.sqs.release.ReleaseHttpClient;
@@ -12,17 +13,23 @@ import com.studioquack.sqs.sandbox.stateful.StatefulCaps;
 import com.studioquack.sqs.sandbox.stateful.StatefulInstance;
 import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager;
 import com.studioquack.sqs.sandbox.stateful.StatefulStatus;
+import com.studioquack.sqs.secrets.OwnerOnlyFiles;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.URI;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -32,6 +39,7 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
+import java.util.Properties;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -41,6 +49,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 /**
  * Platform-managed like the Docling side-car: the operator cannot stop it from the control plane.
@@ -74,6 +83,11 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
     private static final Duration FETCH_BACKOFF = Duration.ofSeconds(20);
     /** Untar is a process exec like every container op; bounded so a wedged tar dies. */
     private static final Duration UNTAR_TIMEOUT = Duration.ofMinutes(5);
+    static final long MAX_TARBALL_BYTES = 1L * 1024 * 1024 * 1024; // 1 GiB
+    private static final int UNTAR_DIAG_CAP_BYTES = 64 * 1024;
+    static final Pattern MANIFEST_FILE_PATTERN = Pattern.compile("^[A-Za-z0-9._-]+\\.tar\\.gz$");
+    private static final Pattern SHA256_HEX_PATTERN = Pattern.compile("^[0-9a-fA-F]{64}$");
+    private static final String VERSION_STATE_REL = "config/installed-node-library-version.state";
 
     /** {@code updateState} values in {@link NodeLibrarySnapshot} (wire contract with the BE/FE). */
     public static final String STATE_IDLE = "IDLE";
@@ -723,6 +737,7 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
             return false;
         }
         writeMarker(markerFile, manifest.sha256());
+        recordNodeLibraryVersionState(manifest);
         lastBuildAt = Instant.now();
         markUsable();
         // The verified tarball stays cached for rebuilds; the extracted tree is dead weight.
@@ -935,20 +950,99 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
         return null;
     }
 
-    /** Manifest fields after the signature check. Null when {@code file} or {@code sha256} is unusable. */
-    private Manifest manifestFields(byte[] body) throws IOException {
+    /** Manifest fields after the signature check. Null when {@code file}, {@code sha256}, or version policy fails. */
+    Manifest manifestFields(byte[] body) throws IOException {
         JsonNode node = json.readTree(body);
         String file = text(node, "file");
         String sha = text(node, "sha256");
-        if (file == null || sha == null || file.contains("/") || file.contains("\\")) {
+        if (file == null || sha == null || file.contains("..")
+                || !MANIFEST_FILE_PATTERN.matcher(file).matches()
+                || !SHA256_HEX_PATTERN.matcher(sha).matches()) {
             return null;
         }
-        return new Manifest(file, sha.toLowerCase(Locale.ROOT));
+        // Honor expiresAt ONLY when present in the signed manifest; never require it when absent.
+        String expiresAt = text(node, "expiresAt");
+        if (expiresAt != null) {
+            try {
+                Instant exp = Instant.parse(expiresAt);
+                if (Instant.now().isAfter(exp)) {
+                    log.warn("builtin-lib: refusing expired manifest (expiresAt={})", exp);
+                    return null;
+                }
+            } catch (Exception ex) {
+                log.warn("builtin-lib: refusing manifest with invalid expiresAt '{}'", expiresAt);
+                return null;
+            }
+        }
+        long size = node.path("size").asLong(-1L);
+        if (size > MAX_TARBALL_BYTES) {
+            log.warn("builtin-lib: refusing manifest exceeding 1 GiB limit (size={})", size);
+            return null;
+        }
+        String version = text(node, "version");
+        String builtAt = text(node, "builtAt");
+        boolean allowRollback = node.path("allowRollback").asBoolean(false);
+        if (!allowRollback && version != null && !isNodeLibraryVersionAllowed(version, builtAt)) {
+            return null;
+        }
+        return new Manifest(file, sha.toLowerCase(Locale.ROOT), version, builtAt, size);
+    }
+
+    private boolean isNodeLibraryVersionAllowed(String candidateVersion, String candidateBuiltAt) {
+        Path stateFile = dataDir.resolve(VERSION_STATE_REL);
+        if (!Files.isRegularFile(stateFile, LinkOption.NOFOLLOW_LINKS)) {
+            return true;
+        }
+        try {
+            Properties p = new Properties();
+            p.load(new ByteArrayInputStream(Files.readAllBytes(stateFile)));
+            String installedVersion = p.getProperty("version");
+            if (installedVersion == null || installedVersion.isBlank()) {
+                return true;
+            }
+            int cmp = DaemonUpdateService.compareSemver(candidateVersion, installedVersion.trim());
+            if (cmp < 0) {
+                log.warn("builtin-lib: refusing version downgrade from {} to {}", installedVersion.trim(), candidateVersion);
+                return false;
+            }
+            String installedBuiltAt = p.getProperty("builtAt");
+            if (cmp == 0 && installedBuiltAt != null && !installedBuiltAt.isBlank() && candidateBuiltAt != null) {
+                Instant candInst = Instant.parse(candidateBuiltAt);
+                Instant instInst = Instant.parse(installedBuiltAt.trim());
+                if (candInst.isBefore(instInst)) {
+                    log.warn("builtin-lib: refusing older build timestamp for {} ({} < {})",
+                            candidateVersion, candidateBuiltAt, installedBuiltAt.trim());
+                    return false;
+                }
+            }
+        } catch (Exception ex) {
+            log.debug("builtin-lib: version state check skipped ({}): {}", stateFile, ex.getMessage());
+        }
+        return true;
+    }
+
+    private void recordNodeLibraryVersionState(Manifest manifest) {
+        if (manifest == null || manifest.version() == null || manifest.version().isBlank()) {
+            return;
+        }
+        try {
+            Properties p = new Properties();
+            p.setProperty("version", manifest.version());
+            if (manifest.builtAt() != null && !manifest.builtAt().isBlank()) {
+                p.setProperty("builtAt", manifest.builtAt());
+            }
+            p.setProperty("updatedAt", Instant.now().toString());
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            p.store(baos, "sqs highest installed node-library version (anti-rollback)");
+            OwnerOnlyFiles.writeAtomic(dataDir.resolve(VERSION_STATE_REL), baos.toByteArray());
+        } catch (Exception ex) {
+            log.debug("builtin-lib: could not persist version state: {}", ex.getMessage());
+        }
     }
 
     /**
-     * Downloads the tarball to the cache dir, REUSING a previously fetched copy whose sha256
-     * already matches the manifest (a run that failed at the build stage must not re-download).
+     * Downloads the tarball to the cache dir with a bounded streaming ceiling ({@code <= 1 GiB}),
+     * reusing a previously fetched copy whose sha256 already matches the manifest.
      */
     private Path downloadWithRetry(Manifest manifest) throws Exception {
         Path dir = dataDir.resolve("node-library");
@@ -958,6 +1052,9 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
             log.info("builtin-lib: reusing cached {} (sha256 matches manifest)", target.getFileName());
             return target;
         }
+        long byteCap = manifest.sizeBytes() > 0
+                ? Math.min(manifest.sizeBytes() + 1024L, MAX_TARBALL_BYTES)
+                : MAX_TARBALL_BYTES;
         String url = backendBaseUrl + RELEASE_PATH + manifest.file();
         for (int attempt = 1; attempt <= FETCH_ATTEMPTS; attempt++) {
             Path tmp = target.resolveSibling(target.getFileName() + ".part");
@@ -966,13 +1063,14 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
                         releaseHttp.get(URI.create(url), DOWNLOAD_READ).build(),
                         HttpResponse.BodyHandlers.ofInputStream());
                 if (resp.statusCode() != 200) {
+                    try (InputStream ignored = resp.body()) {
+                        // close stream
+                    }
                     fail("tarball GET " + url + " → HTTP " + resp.statusCode());
                     log.warn("builtin-lib: tarball GET {} → HTTP {} (attempt {}/{})", url,
                             resp.statusCode(), attempt, FETCH_ATTEMPTS);
                 } else {
-                    try (InputStream in = resp.body()) {
-                        Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
-                    }
+                    copyBounded(resp.body(), tmp, byteCap);
                     Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
                     return target;
                 }
@@ -988,6 +1086,24 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
             }
         }
         return null;
+    }
+
+    static void copyBounded(InputStream in, Path dest, long maxBytes) throws IOException {
+        long total = 0L;
+        byte[] buf = new byte[64 * 1024];
+        try (InputStream src = in;
+             OutputStream out = Files.newOutputStream(
+                     dest, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+            int n;
+            while ((n = src.read(buf)) != -1) {
+                total += n;
+                if (total > maxBytes) {
+                    throw new IOException("tarball download exceeded maximum allowed size (" + maxBytes + " bytes)");
+                }
+                out.write(buf, 0, n);
+            }
+            out.flush();
+        }
     }
 
     /* ------------------------------------------------------------------ */
@@ -1006,22 +1122,46 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
     }
 
     /**
-     * No {@code -P}: absolute paths and {@code.} members stay refused by the default secure mode. The
-     * input is sha256-verified against our own release manifest, so this is defence-in-depth, not the
-     * integrity boundary.
+     * No {@code -P}: absolute paths and {@code ..} members stay refused by the default secure mode.
+     * Drains stdout/stderr concurrently on a bounded virtual reader thread BEFORE {@code waitFor} so
+     * verbose archive output can never fill the OS pipe buffer and deadlock {@code tar}.
      */
-    private void untar(Path tarball, Path into) throws IOException, InterruptedException {
+    void untar(Path tarball, Path into) throws IOException, InterruptedException {
         Process p = new ProcessBuilder("tar", "-xzf",
                 tarball.toAbsolutePath().toString(), "-C", into.toAbsolutePath().toString())
                 .redirectErrorStream(true)
                 .start();
-        boolean done = p.waitFor(UNTAR_TIMEOUT.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
+        try {
+            p.getOutputStream().close();
+        } catch (IOException ignored) {
+        }
+        ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+        Thread reader = Thread.ofVirtual().name("builtin-lib-untar-drain").start(() -> {
+            byte[] chunk = new byte[8192];
+            int n;
+            try (InputStream in = p.getInputStream()) {
+                while ((n = in.read(chunk)) != -1) {
+                    synchronized (outBuf) {
+                        if (outBuf.size() < UNTAR_DIAG_CAP_BYTES) {
+                            outBuf.write(chunk, 0, Math.min(n, UNTAR_DIAG_CAP_BYTES - outBuf.size()));
+                        }
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        });
+        boolean done = p.waitFor(UNTAR_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         if (!done) {
             p.destroyForcibly();
+            reader.join(2_000L);
             throw new IOException("tar extract timed out for " + tarball.getFileName());
         }
+        reader.join(2_000L);
         if (p.exitValue() != 0) {
-            String out = new String(p.getInputStream().readAllBytes()).trim();
+            String out;
+            synchronized (outBuf) {
+                out = outBuf.toString(StandardCharsets.UTF_8).trim();
+            }
             throw new IOException("tar extract failed (exit " + p.exitValue() + "): "
                     + (out.length() > 200 ? out.substring(0, 200) : out));
         }
@@ -1212,8 +1352,11 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
         return sha == null ? "none" : sha.substring(0, Math.min(12, sha.length()));
     }
 
-    /** The manifest fields the pipeline consumes (version is informational today). */
-    record Manifest(String file, String sha256) {
+    /** The manifest fields the pipeline consumes. */
+    record Manifest(String file, String sha256, String version, String builtAt, long sizeBytes) {
+        Manifest(String file, String sha256) {
+            this(file, sha256, null, null, -1L);
+        }
     }
 
     /**

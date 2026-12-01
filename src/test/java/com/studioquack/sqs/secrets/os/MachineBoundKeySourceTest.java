@@ -11,6 +11,8 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -74,5 +76,37 @@ class MachineBoundKeySourceTest {
                     "non-Linux hosts use their native persistent stores instead");
         }
         // On Linux the result depends on this host's machine-id readability; both outcomes valid.
+    }
+
+    @Test
+    void deriveV2_persistsLocalRandomKeyAndDiffersAcrossInstallationsWithSameMachineId() throws Exception {
+        Path machineId = dir.resolve("machine-id");
+        Files.writeString(machineId, "0123456789abcdef0123456789abcdef\n");
+        Path dataA = dir.resolve("dataA");
+        Path dataB = dir.resolve("dataB");
+
+        var keyA1 = MachineBoundKeySource.deriveV2(List.of(machineId), dataA, "com.studioquack.sqs", null);
+        var keyA2 = MachineBoundKeySource.deriveV2(List.of(machineId), dataA, "com.studioquack.sqs", null);
+        var keyB = MachineBoundKeySource.deriveV2(List.of(machineId), dataB, "com.studioquack.sqs", null);
+
+        assertTrue(keyA1.isPresent());
+        assertTrue(keyA2.isPresent());
+        assertTrue(keyB.isPresent());
+        assertArrayEquals(keyA1.get().getEncoded(), keyA2.get().getEncoded(),
+                "same installation re-derives identical v2 key across restarts");
+        assertFalse(java.util.Arrays.equals(keyA1.get().getEncoded(), keyB.get().getEncoded()),
+                "world-readable machine-id alone cannot reconstruct v2 key without local 0600 key");
+
+        Path localKeyFile = dataA.resolve(MachineBoundKeySource.LOCAL_KEY_RELATIVE_PATH);
+        assertEquals(32, Files.readAllBytes(localKeyFile).length);
+
+        Path credsDir = Files.createDirectories(dir.resolve("creds"));
+        Files.writeString(credsDir.resolve(MachineBoundKeySource.SYSTEMD_CREDENTIAL_NAME), "systemd-secret");
+        var keyWithCred = MachineBoundKeySource.deriveV2(List.of(machineId), dataA, "com.studioquack.sqs", credsDir);
+        assertTrue(keyWithCred.isPresent());
+        assertNotEquals(
+                HexFormat.of().formatHex(keyA1.get().getEncoded()),
+                HexFormat.of().formatHex(keyWithCred.get().getEncoded()),
+                "CREDENTIALS_DIRECTORY credential contributes entropy when present");
     }
 }

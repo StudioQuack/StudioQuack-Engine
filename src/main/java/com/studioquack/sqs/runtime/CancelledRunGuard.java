@@ -1,12 +1,14 @@
 package com.studioquack.sqs.runtime;
 
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Comparator;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -29,11 +31,21 @@ import java.util.concurrent.ConcurrentHashMap;
 @Component
 public class CancelledRunGuard {
 
+    /** Hard cap on tracked cancelled execution IDs after TTL sweep. */
+    public static final int MAX_ENTRIES = 16_384;
+
     private final Map<String, Instant> cancelledAt = new ConcurrentHashMap<>();
     private final Duration ttl;
+    private final int maxEntries;
 
+    @Autowired
     public CancelledRunGuard(@Value("${sqs.cancel.suppress-ttl-ms:600000}") long ttlMs) {
+        this(ttlMs, MAX_ENTRIES);
+    }
+
+    CancelledRunGuard(long ttlMs, int maxEntries) {
         this.ttl = Duration.ofMillis(Math.max(1_000L, ttlMs));
+        this.maxEntries = Math.max(1, maxEntries);
     }
 
     /** Marks {@code workflowExecutionId} as cancelled, starting the suppression TTL now. */
@@ -42,6 +54,9 @@ public class CancelledRunGuard {
             return;
         }
         cancelledAt.put(workflowExecutionId, Instant.now());
+        if (cancelledAt.size() > maxEntries) {
+            enforceCap(workflowExecutionId);
+        }
     }
 
     /**
@@ -69,6 +84,28 @@ public class CancelledRunGuard {
     public void sweep() {
         Instant cutoff = Instant.now().minus(ttl);
         cancelledAt.entrySet().removeIf(e -> e.getValue().isBefore(cutoff));
+        if (cancelledAt.size() > maxEntries) {
+            enforceCap(null);
+        }
+    }
+
+    private synchronized void enforceCap(String protectedKey) {
+        if (cancelledAt.size() <= maxEntries) {
+            return;
+        }
+        Instant cutoff = Instant.now().minus(ttl);
+        cancelledAt.entrySet().removeIf(e -> e.getValue().isBefore(cutoff));
+        int excess = cancelledAt.size() - maxEntries;
+        if (excess <= 0) {
+            return;
+        }
+        cancelledAt.entrySet().stream()
+                .filter(e -> !e.getKey().equals(protectedKey))
+                .sorted(Comparator.comparing(Map.Entry::getValue))
+                .limit(excess)
+                .map(Map.Entry::getKey)
+                .toList()
+                .forEach(cancelledAt::remove);
     }
 
     /** @return how many cancelled ids are currently remembered (diagnostics / test assertion). */

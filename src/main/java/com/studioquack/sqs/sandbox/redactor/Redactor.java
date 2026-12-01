@@ -100,16 +100,21 @@ public class Redactor {
      * sandbox_execution_logs}.
      */
     public String redact(String s, java.util.Collection<String> secretLiterals) {
-        String out = redact(s);
-        if (out == null || out.isEmpty() || secretLiterals == null || secretLiterals.isEmpty()) {
-            return out;
+        if (s == null || s.isEmpty()) {
+            return s;
         }
-        for (String literal : secretLiterals) {
-            if (literal != null && !literal.isEmpty()) {
+        String out = s;
+        if (secretLiterals != null && !secretLiterals.isEmpty()) {
+            java.util.List<String> ordered = secretLiterals.stream()
+                    .filter(lit -> lit != null && !lit.isEmpty())
+                    .distinct()
+                    .sorted(java.util.Comparator.comparingInt(String::length).reversed())
+                    .toList();
+            for (String literal : ordered) {
                 out = out.replace(literal, SECRET_REPLACEMENT);
             }
         }
-        return out;
+        return redact(out);
     }
 
     /**

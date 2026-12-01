@@ -95,26 +95,34 @@ public class EphemeralDeploymentReaper {
             int keptPending = 0;
             int keptRunning = 0;
             for (Deployment deployment : candidates) {
+                String id = deployment.getId();
                 // A live run always wins, regardless of age.
-                if (sqsEngine.runningInstanceCount(deployment.getId()) > 0) {
+                if (sqsEngine.runningInstanceCount(id) > 0) {
                     keptRunning++;
                     continue;
                 }
-                // No live run. Has it ever had one? If yes the draft is spent — remove it now, before a
-                // published trigger can resolve it as the latest version of this process key.
-                boolean runFinished = sqsEngine.historicInstanceCount(deployment.getId()) > 0;
+                // No live run. Has a historic run actually FINISHED? If yes the draft is spent —
+                // remove it now, before a published trigger can resolve it as the latest version.
+                boolean runFinished = sqsEngine.finishedHistoricInstanceCount(id) > 0
+                        && sqsEngine.runningInstanceCount(id) == 0;
                 if (!runFinished) {
-                    boolean withinGrace = deployment.getDeploymentTime() != null
-                            && deployment.getDeploymentTime().toInstant().isAfter(cutoff);
+                    boolean withinGrace = deployment.getDeploymentTime() == null
+                            || deployment.getDeploymentTime().toInstant().isAfter(cutoff);
                     if (withinGrace) {
-                        // Deployed but not yet started: this is the deploy -> start-run window.
+                        // Deployed but not yet started (or null deploymentTime): keep inside grace window.
                         keptPending++;
                         continue;
                     }
                     // Past the grace window with no run ever started — the run was abandoned, cancelled
                     // before start, or the daemon restarted between the two commands. Safe to drop.
                 }
-                if (sqsEngine.deleteDeployment(deployment.getId())) {
+                // Re-check runningInstanceCount immediately before cascade deletion to prevent
+                // deleting a deployment whose start-run raced in after the initial check.
+                if (sqsEngine.runningInstanceCount(id) > 0) {
+                    keptRunning++;
+                    continue;
+                }
+                if (sqsEngine.deleteDeployment(id)) {
                     deleted++;
                 }
             }

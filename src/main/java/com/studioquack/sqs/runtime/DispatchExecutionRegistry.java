@@ -8,6 +8,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.OffsetDateTime;
 import java.util.LinkedHashSet;
@@ -120,6 +122,16 @@ public class DispatchExecutionRegistry {
         WaitState state = new WaitState(dispatchId, executionId, processInstanceId, businessKey,
                 nodeId, waitActivityId, environmentId, currentEpoch(), OffsetDateTime.now());
         byDispatchId.put(dispatchId, state);
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    if (status == STATUS_ROLLED_BACK) {
+                        byDispatchId.remove(dispatchId, state);
+                    }
+                }
+            });
+        }
         if (durablyEnabled()) {
             try {
                 txService.insertPending(toEntity(state));
@@ -147,19 +159,34 @@ public class DispatchExecutionRegistry {
     }
 
     /**
-     * Marks the dispatch RESOLVED (durable, REQUIRES_NEW) and removes the in-memory entry once its
-     * ReceiveTask has been resumed. Idempotent: a second call returns empty and is a no-op.
+     * Atomically claims the in-memory wait-state so at most one thread can resume a ReceiveTask.
      */
-    public Optional<WaitState> complete(String dispatchId) {
-        WaitState removed = byDispatchId.remove(dispatchId);
-        if (durablyEnabled()) {
+    public Optional<WaitState> claim(String dispatchId) {
+        if (dispatchId == null || dispatchId.isBlank()) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(byDispatchId.remove(dispatchId));
+    }
+
+    /** Marks the durable row RESOLVED (REQUIRES_NEW) after {@link #claim} + engine trigger succeed. */
+    public void markResolvedDurable(String dispatchId) {
+        if (dispatchId != null && durablyEnabled()) {
             try {
                 txService.markResolved(dispatchId);
             } catch (RuntimeException e) {
                 log.warn("dispatch_wait_state.resolve failed dispatchId={}: {}", dispatchId, e.toString());
             }
         }
-        return Optional.ofNullable(removed);
+    }
+
+    /**
+     * Marks the dispatch RESOLVED (durable, REQUIRES_NEW) and removes the in-memory entry once its
+     * ReceiveTask has been resumed. Idempotent: a second call returns empty and is a no-op.
+     */
+    public Optional<WaitState> complete(String dispatchId) {
+        Optional<WaitState> removed = claim(dispatchId);
+        markResolvedDurable(dispatchId);
+        return removed;
     }
 
     /** Marks the dispatch DISCARDED (durable, audited orphan) and removes the in-memory entry. */
@@ -206,14 +233,36 @@ public class DispatchExecutionRegistry {
         if (processInstanceId == null || processInstanceId.isBlank()) {
             return 0;
         }
-        int discarded = 0;
+        Set<String> discardedIds = new LinkedHashSet<>();
         for (WaitState state : List.copyOf(byDispatchId.values())) {
-            if (processInstanceId.equals(state.processInstanceId())) {
+            if (processInstanceId.equals(state.processInstanceId())
+                    || processInstanceId.equals(state.businessKey())) {
                 discard(state.dispatchId(), reason);
-                discarded++;
+                discardedIds.add(state.dispatchId());
             }
         }
-        return discarded;
+        if (durablyEnabled()) {
+            try {
+                for (DispatchWaitStateEntity row
+                        : repository.findByStatusAndProcessInstanceId(DispatchStatus.PENDING.name(), processInstanceId)) {
+                    if (row != null && discardedIds.add(row.getDispatchId())) {
+                        byDispatchId.remove(row.getDispatchId());
+                        txService.markDiscarded(row.getDispatchId(), reason);
+                    }
+                }
+                for (DispatchWaitStateEntity row
+                        : repository.findByStatusAndBusinessKey(DispatchStatus.PENDING.name(), processInstanceId)) {
+                    if (row != null && discardedIds.add(row.getDispatchId())) {
+                        byDispatchId.remove(row.getDispatchId());
+                        txService.markDiscarded(row.getDispatchId(), reason);
+                    }
+                }
+            } catch (RuntimeException e) {
+                log.warn("dispatch_wait_state.discardRun query failed target={}: {}",
+                        processInstanceId, e.toString());
+            }
+        }
+        return discardedIds.size();
     }
 
     // ---------------------------------------------------------------------

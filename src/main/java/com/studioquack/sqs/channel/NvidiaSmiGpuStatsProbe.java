@@ -1,6 +1,8 @@
 package com.studioquack.sqs.channel;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -9,8 +11,8 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Per-GPU utilisation and memory from {@code nvidia-smi}, in the wire shape the backend parses (
- * {@code index, name, driver, utilisation_pct, mem_used_mib, mem_total_mib}). Runs at most once per
+ * Per-GPU utilisation and memory from {@code nvidia-smi}, in the wire shape the control plane parses
+ * ({@code index, name, driver, utilisation_pct, mem_used_mib, mem_total_mib}). Runs at most once per
  * {@link #CACHE_MS}, so a beat or status poll never pays for a subprocess each time.
  */
 final class NvidiaSmiGpuStatsProbe implements DefaultHeartbeatResourceProvider.GpuStatsProbe {
@@ -24,6 +26,7 @@ final class NvidiaSmiGpuStatsProbe implements DefaultHeartbeatResourceProvider.G
     private static final long FAILED_RETRY_MS = 60_000L;
     private static final long ABSENT_RETRY_MS = 600_000L;
     private static final long TIMEOUT_MS = 3_000L;
+    private static final int STDOUT_CAP_BYTES = 256 * 1024;
 
     private List<Map<String, Object>> last = List.of();
     private long nextRunAtMs = 0L;
@@ -34,26 +37,75 @@ final class NvidiaSmiGpuStatsProbe implements DefaultHeartbeatResourceProvider.G
         if (now < nextRunAtMs) {
             return last;
         }
-        Process process;
-        try {
-            process = new ProcessBuilder(COMMAND).redirectErrorStream(true).start();
-        } catch (IOException notInstalled) {
+        RunOutcome outcome = runAndCapture(COMMAND, TIMEOUT_MS, STDOUT_CAP_BYTES);
+        if (outcome.notInstalled()) {
             return remember(List.of(), now + ABSENT_RETRY_MS);
         }
+        if (outcome.interrupted()) {
+            return last;
+        }
+        if (!outcome.ok()) {
+            return remember(List.of(), now + FAILED_RETRY_MS);
+        }
+        List<Map<String, Object>> gpus = parse(outcome.stdout());
+        return remember(gpus, now + (gpus.isEmpty() ? FAILED_RETRY_MS : CACHE_MS));
+    }
+
+    record RunOutcome(boolean ok, boolean notInstalled, boolean interrupted, String stdout) {
+    }
+
+    /**
+     * Drains subprocess stdout concurrently on a bounded virtual reader thread before
+     * {@code waitFor(timeoutMs)} so >64 KiB output can never deadlock on a full OS pipe buffer.
+     */
+    static RunOutcome runAndCapture(String[] command, long timeoutMs, int maxBytes) {
+        Process process;
         try {
-            if (!process.waitFor(TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-                process.destroyForcibly();
-                return remember(List.of(), now + FAILED_RETRY_MS);
+            process = new ProcessBuilder(command).redirectErrorStream(true).start();
+        } catch (IOException notInstalled) {
+            return new RunOutcome(false, true, false, "");
+        }
+        try {
+            process.getOutputStream().close();
+        } catch (IOException ignored) {
+        }
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        Thread reader = Thread.ofVirtual().name("nvidia-smi-drain").start(() -> {
+            byte[] chunk = new byte[8192];
+            int n;
+            try (InputStream in = process.getInputStream()) {
+                while ((n = in.read(chunk)) != -1) {
+                    synchronized (buf) {
+                        if (buf.size() < maxBytes) {
+                            buf.write(chunk, 0, Math.min(n, maxBytes - buf.size()));
+                        }
+                    }
+                }
+            } catch (IOException ignored) {
             }
-            String out = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            List<Map<String, Object>> gpus = process.exitValue() == 0 ? parse(out) : List.of();
-            return remember(gpus, now + (gpus.isEmpty() ? FAILED_RETRY_MS : CACHE_MS));
+        });
+        try {
+            if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
+                process.destroyForcibly();
+                reader.join(1_000L);
+                return new RunOutcome(false, false, false, "");
+            }
+            reader.join(1_000L);
+            if (process.exitValue() != 0) {
+                return new RunOutcome(false, false, false, "");
+            }
+            String out;
+            synchronized (buf) {
+                out = buf.toString(StandardCharsets.UTF_8);
+            }
+            return new RunOutcome(true, false, false, out);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             process.destroyForcibly();
-            return last;
-        } catch (IOException | RuntimeException failed) {
-            return remember(List.of(), now + FAILED_RETRY_MS);
+            return new RunOutcome(false, false, true, "");
+        } catch (RuntimeException failed) {
+            process.destroyForcibly();
+            return new RunOutcome(false, false, false, "");
         }
     }
 

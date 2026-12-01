@@ -115,7 +115,7 @@ class EngineApiKeyCommandHandlersTest {
         assertTrue(store.verifySecret(refId, keyId1, parsed1.secret(), EngineApiKeyScope.NODE_SCOPED).valid());
         var wrongScope1 = store.verifySecret(refId, keyId1, parsed1.secret(), EngineApiKeyScope.ENGINE_WIDE);
         assertFalse(wrongScope1.valid());
-        assertEquals("key_scope_mismatch", wrongScope1.failureReason());
+        assertEquals("invalid_api_secret", wrongScope1.failureReason());
 
         // 2. Rotate NODE_SCOPED key — preserves scope
         DaemonCommand rotateCmd = sealedCommand("cmd-node-2", EngineApiKeyCommandHandlers.COMMAND_ROTATE,
@@ -149,7 +149,7 @@ class EngineApiKeyCommandHandlersTest {
 
         var afterRevoke = store.verifySecret(refId, keyId2, parsed2.secret(), EngineApiKeyScope.NODE_SCOPED);
         assertFalse(afterRevoke.valid());
-        assertEquals("revoked_api_key", afterRevoke.failureReason());
+        assertEquals("invalid_api_secret", afterRevoke.failureReason());
     }
 
     @Test
@@ -178,7 +178,7 @@ class EngineApiKeyCommandHandlersTest {
         assertTrue(store.verifySecret(refId, keyId1, parsed1.secret(), EngineApiKeyScope.ENGINE_WIDE).valid());
         var wrongScope = store.verifySecret(refId, keyId1, parsed1.secret(), EngineApiKeyScope.NODE_SCOPED);
         assertFalse(wrongScope.valid());
-        assertEquals("key_scope_mismatch", wrongScope.failureReason());
+        assertEquals("invalid_api_secret", wrongScope.failureReason());
 
         // 2. Rotate ENGINE_WIDE key — preserves ENGINE_WIDE scope
         DaemonCommand rotateCmd = sealedCommand("cmd-eng-2", EngineApiKeyCommandHandlers.COMMAND_ROTATE,
@@ -210,7 +210,7 @@ class EngineApiKeyCommandHandlersTest {
 
         var afterRevoke = store.verifySecret(refId, keyId2, parsed2.secret(), EngineApiKeyScope.ENGINE_WIDE);
         assertFalse(afterRevoke.valid());
-        assertEquals("revoked_api_key", afterRevoke.failureReason());
+        assertEquals("invalid_api_secret", afterRevoke.failureReason());
     }
 
     @Test

@@ -69,8 +69,10 @@ public final class OciBuildPathValidator {
             throw new IllegalArgumentException("buildId is required.");
         }
         String id = buildId.trim();
-        if (id.indexOf('/') >= 0 || id.indexOf('\\') >= 0 || id.contains("..")) {
-            throw new IllegalArgumentException("buildId must not contain path separators or '..'.");
+        // Reject "." alongside ".." so buildId can never resolve to the oci-build root itself.
+        if (".".equals(id) || "..".equals(id)
+                || id.indexOf('/') >= 0 || id.indexOf('\\') >= 0 || id.contains("..")) {
+            throw new IllegalArgumentException("buildId must not be '.' or contain path separators or '..'.");
         }
         if (!BUILD_ID_SAFE.matcher(id).matches()) {
             throw new IllegalArgumentException(

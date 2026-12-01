@@ -40,9 +40,17 @@ public class DeployCommandHandler implements DaemonCommandHandler {
     /** Null in slice tests that construct this handler by hand. */
     private com.studioquack.sqs.webhook.DeployedWebhookBindingStore webhookBindingStore;
 
+    /** Null in slice tests that construct this handler by hand. */
+    private com.studioquack.sqs.sandbox.helperchan.StreamEdgeRouter streamEdgeRouter;
+
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setWebhookBindingStore(com.studioquack.sqs.webhook.DeployedWebhookBindingStore webhookBindingStore) {
         this.webhookBindingStore = webhookBindingStore;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setStreamEdgeRouter(com.studioquack.sqs.sandbox.helperchan.StreamEdgeRouter streamEdgeRouter) {
+        this.streamEdgeRouter = streamEdgeRouter;
     }
 
     @Override
@@ -82,7 +90,8 @@ public class DeployCommandHandler implements DaemonCommandHandler {
                         payload.workflowId(), graphForDeploy.namespaceSuffix(), payload.nodes());
             }
 
-            DeploymentInfo prior = artifactStore.findPriorDefinition(payload.workflowId());
+            String priorKey = payload.workflowId() + graphForDeploy.namespaceSuffix();
+            DeploymentInfo prior = artifactStore.findPriorDefinition(priorKey);
             DeploymentInfo info = workflowDeploymentService.deploy(
                     graphForDeploy, prior, payload.redeploy(), payload.ephemeral());
             if (payload.redeploy()) {
@@ -106,6 +115,12 @@ public class DeployCommandHandler implements DaemonCommandHandler {
 
 
             artifactStore.saveDeployedGraph(artifactKey, payload.nodes(), payload.edges());
+            if (streamEdgeRouter != null) {
+                streamEdgeRouter.invalidateWorkflow(artifactKey);
+                if (!artifactKey.equals(payload.workflowId())) {
+                    streamEdgeRouter.invalidateWorkflow(payload.workflowId());
+                }
+            }
 
 
             artifactStore.saveDeployVariables(artifactKey, payload.globalParams(), payload.projectVariables());

@@ -52,6 +52,40 @@ class SeccompProfileTest {
         assertThrows(IllegalStateException.class, () -> SeccompProfile.profilePath(true));
     }
 
+    @Test
+    void baseline_includes_namespace_and_mount_api_denies_and_concurrent_materialise_is_safe() throws Exception {
+        SeccompProfile.configure(dir);
+        String path = SeccompProfile.profilePath(true);
+        String json = Files.readString(Path.of(path));
+        assertTrue(json.contains("\"SCMP_ACT_ALLOW\""));
+        for (String syscall : java.util.List.of(
+                "chroot", "setns", "fsopen", "fsmount", "fsconfig",
+                "mount_setattr", "fspick", "quotactl_fd")) {
+            assertTrue(json.contains("\"" + syscall + "\""), "missing syscall deny: " + syscall);
+        }
+        // Concurrent calls skip redundant writes and leave no temp files behind.
+        java.util.List<Thread> threads = new java.util.ArrayList<>();
+        java.util.concurrent.atomic.AtomicReference<Throwable> err = new java.util.concurrent.atomic.AtomicReference<>();
+        for (int i = 0; i < 8; i++) {
+            Thread t = new Thread(() -> {
+                try {
+                    assertEquals(path, SeccompProfile.profilePath(true));
+                } catch (Throwable ex) {
+                    err.compareAndSet(null, ex);
+                }
+            });
+            threads.add(t);
+            t.start();
+        }
+        for (Thread t : threads) {
+            t.join();
+        }
+        assertNull(err.get());
+        try (var files = Files.list(Path.of(path).getParent())) {
+            assertEquals(1L, files.count(), "only seccomp-baseline.json remains");
+        }
+    }
+
     private static boolean supportsPosix() {
         return !System.getProperty("os.name", "").toLowerCase().contains("win");
     }

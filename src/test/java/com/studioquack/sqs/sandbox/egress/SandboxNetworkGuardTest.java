@@ -227,6 +227,52 @@ class SandboxNetworkGuardTest {
         assertThrows(IllegalArgumentException.class,
                 () -> SandboxNetworkGuard.validateBuildNetwork(List.of(
                         "podman", "build", "-t", "r", "."), false));
+        // SH-037: degraded=true still refuses --pod, --share, and non-loopback / publish-all flags.
+        assertThrows(IllegalArgumentException.class,
+                () -> SandboxNetworkGuard.validateBuildNetwork(List.of(
+                        "podman", "build", "--pod", "hostpod", "-t", "r", "."), true));
+        assertThrows(IllegalArgumentException.class,
+                () -> SandboxNetworkGuard.validateBuildNetwork(List.of(
+                        "podman", "build", "--share", "net", "-t", "r", "."), true));
+        assertThrows(IllegalArgumentException.class,
+                () -> SandboxNetworkGuard.validateBuildNetwork(List.of(
+                        "podman", "build", "-dP", "-t", "r", "."), true));
+    }
+
+    @Test
+    void sh036_and_sh037_short_clusters_publish_specs_tail_hosts_and_dns_literals() {
+        // Attached and clustered short flags (-p0.0.0.0:8080:80, -dP, -dp 0.0.0.0:80:80).
+        assertThrows(IllegalArgumentException.class,
+                () -> SandboxNetworkGuard.validate(runArgv("--network", SandboxNetworks.JOBS, "-p0.0.0.0:8080:80")));
+        assertThrows(IllegalArgumentException.class,
+                () -> SandboxNetworkGuard.validate(runArgv("--network", SandboxNetworks.JOBS, "-dP")));
+        assertThrows(IllegalArgumentException.class,
+                () -> SandboxNetworkGuard.validate(runArgv("--network", SandboxNetworks.JOBS, "-dp", "8080:80")));
+        assertThrows(IllegalArgumentException.class,
+                () -> SandboxNetworkGuard.validate(runArgv("--network", SandboxNetworks.STATEFUL, "-p", "127.0.0.1:notaport")));
+        assertDoesNotThrow(() -> SandboxNetworkGuard.validate(
+                runArgv("--network", SandboxNetworks.STATEFUL, "-p", "[::1]:5001:5001/tcp")));
+
+        // Tail --dns-option, --add-host, --hosts-file are refused; daemon --add-host before image passes.
+        List<String> daemonAddHost = new ArrayList<>(List.of(
+                "podman", "run", "--network", SandboxNetworks.JOBS, "--add-host=metadata:0.0.0.0"));
+        int imgIdx = daemonAddHost.size();
+        daemonAddHost.add("img");
+        assertDoesNotThrow(() -> SandboxNetworkGuard.validate(daemonAddHost, imgIdx));
+
+        for (String badTail : List.of("--dns-option=ndots:1", "--dns-option", "--add-host=x:1.2.3.4",
+                "--add-host", "--hosts-file=/etc/hosts", "--hosts-file")) {
+            List<String> tail = new ArrayList<>(daemonAddHost);
+            tail.add(badTail);
+            assertThrows(IllegalArgumentException.class, () -> SandboxNetworkGuard.validate(tail, imgIdx),
+                    "expected refusal for tail " + badTail);
+        }
+
+        // SH-036: SandboxDns rejects hostnames:port, zone IDs, and leading dashes while accepting IPv6.
+        assertDoesNotThrow(() -> SandboxDns.parse("9.9.9.9,2620:fe::fe"));
+        assertThrows(IllegalArgumentException.class, () -> SandboxDns.parse("evil.example:53"));
+        assertThrows(IllegalArgumentException.class, () -> SandboxDns.parse("fe80::1%eth0"));
+        assertThrows(IllegalArgumentException.class, () -> SandboxDns.parse("-9.9.9.9"));
     }
 
     /** Minimal run-shaped argv with the given tokens inserted before the image. */

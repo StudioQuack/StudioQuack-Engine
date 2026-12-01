@@ -20,13 +20,18 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -55,12 +60,11 @@ public class OciImageBuildService {
     public static final int MAX_ERROR_CHARS = 2048;
     /** Cap on {@link SyncBuildResult#log} — further streamer chunks are dropped. */
     public static final int MAX_SYNC_LOG_CHARS = 65_536;
-    /** Trailing build output kept to classify a failure. */
-    private static final int BUILD_FAILURE_TAIL_CHARS = 8_192;
 
     private static final Duration INSPECT_TIMEOUT = Duration.ofSeconds(60);
     private static final Duration RMI_TIMEOUT = Duration.ofSeconds(30);
     private static final AtomicInteger THREAD_SEQ = new AtomicInteger();
+    private static final AtomicInteger SYNC_THREAD_SEQ = new AtomicInteger();
     /** Same Jackson seam {@link ImageInspection} uses for podman {@code {{json …}}} arrays. */
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final TypeReference<List<String>> STRING_LIST = new TypeReference<>() { };
@@ -70,6 +74,8 @@ public class OciImageBuildService {
     private final OciImageBuildProgressReporter progress;
     private final OciImageDigestReporter digestReporter;
     private final ExecutorService executor;
+    /** Dedicated internal executor for {@link #buildSync} so user builds never starve platform image builds. */
+    private final ExecutorService syncExecutor;
     private final BuildStreamer streamer;
     private final SandboxEgressManager egressManager;
     /** Daemon-owned DNS pins for the build argv (validated once at wiring time). */
@@ -79,11 +85,11 @@ public class OciImageBuildService {
     /** Cool idle warm-pool slots for a rebuilt image. Null in unit tests. */
     private final WarmPool warmPool;
     /**
-     * Set once a build failed only because the host cannot apply cgroup caps (see
-     * {@link #streamBuild}). Builds only: build output includes RUN-step text the Containerfile
-     * controls, so it must never mark {@link CgroupCaps} for every other container.
+     * Trusted probe cache for whether the container runtime delegates both {@code memory} and
+     * {@code cpu} cgroup controllers to build containers. Never populated from untrusted build logs.
      */
-    private volatile boolean buildCapsUnsupported;
+    private volatile Boolean trustedBuildCapsCache;
+    private final AtomicBoolean degradedBuildCapsLogged = new AtomicBoolean(false);
 
     @Autowired
     public OciImageBuildService(OciCli cli,
@@ -94,7 +100,7 @@ public class OciImageBuildService {
                                  org.springframework.core.env.Environment environment,
                                  @Autowired(required = false) @Lazy StatefulInstanceManager statefulInstances,
                                  @Autowired(required = false) WarmPool warmPool) {
-        this(cli, contextStore, progress, digestReporter, defaultExecutor(),
+        this(cli, contextStore, progress, digestReporter, defaultExecutor(), defaultSyncExecutor(),
                 OciBuildLogStreamer::runStreaming, egressManager,
                 // Builds legitimately resolve PUBLIC hosts (dependency fetch); pinning --dns keeps that working
                 // while cutting the bridge-gateway path into the host's internal DNS (blank → the public default
@@ -151,11 +157,28 @@ public class OciImageBuildService {
                                  List<String> dnsServers,
                                  StatefulInstanceManager statefulInstances,
                                  WarmPool warmPool) {
+        this(cli, contextStore, progress, digestReporter, executor, executor, streamer, egressManager,
+                dnsServers, statefulInstances, warmPool);
+    }
+
+    /** Package-visible constructor wiring separate async user-build and sync internal-build executors. */
+    OciImageBuildService(OciCli cli,
+                         OciBuildContextStore contextStore,
+                         OciImageBuildProgressReporter progress,
+                         OciImageDigestReporter digestReporter,
+                         ExecutorService executor,
+                         ExecutorService syncExecutor,
+                         BuildStreamer streamer,
+                         SandboxEgressManager egressManager,
+                         List<String> dnsServers,
+                         StatefulInstanceManager statefulInstances,
+                         WarmPool warmPool) {
         this.cli = cli;
         this.contextStore = contextStore;
         this.progress = progress;
         this.digestReporter = digestReporter;
         this.executor = executor;
+        this.syncExecutor = syncExecutor == null ? executor : syncExecutor;
         this.streamer = streamer;
         this.egressManager = egressManager;
         this.dnsServers = com.studioquack.sqs.sandbox.egress.SandboxDns.validate(dnsServers);
@@ -190,11 +213,13 @@ public class OciImageBuildService {
     }
 
     /**
-     * Synchronous test-image build. Reuses {@link #buildArgv}, the egress gate and {@code
-     * SandboxNetworkEnsure} for {@code sqs-build}, and the bounded daemon executor.
+     * Synchronous test/platform image build. Reuses {@link #buildArgv}, the egress gate and {@code
+     * SandboxNetworkEnsure} for {@code sqs-build}, and runs on {@link #syncExecutor} so user builds
+     * cannot starve {@code BuiltinNodeLibraryManager}.
      */
     public SyncBuildResult buildSync(String envId, String buildId, String ref, int wallClockSeconds) {
-        log.debug("[T-31] oci-build-sync envId={} buildId={} ref={}", envId, buildId, ref);
+        String safeRef = HardeningArgs.requireSafeImageRef(ref);
+        log.debug("[T-31] oci-build-sync envId={} buildId={} ref={}", envId, buildId, safeRef);
         if (!contextStore.contextExists(buildId)) {
             return new SyncBuildResult(false, "", "build context missing");
         }
@@ -214,31 +239,35 @@ public class OciImageBuildService {
         AtomicReference<OciBuildLogStreamer.Outcome> outcomeRef = new AtomicReference<>();
         AtomicReference<String> errorRef = new AtomicReference<>();
         CountDownLatch latch = new CountDownLatch(1);
+        Future<?> future;
         try {
-            executor.execute(() -> {
+            future = syncExecutor.submit(() -> {
                 try {
-                    outcomeRef.set(streamBuild(buildId, ref, wallSecs, chunk -> appendSyncLog(logBuf, chunk)));
+                    outcomeRef.set(streamBuild(buildId, safeRef, wallSecs, chunk -> appendSyncLog(logBuf, chunk)));
                 } catch (Exception ex) {
                     errorRef.set(message(ex));
                     log.warn("[T-31] oci-build-sync exception envId={} buildId={} ref={}: {}",
-                            envId, buildId, ref, ex.toString());
+                            envId, buildId, safeRef, ex.toString());
                 } finally {
                     latch.countDown();
                 }
             });
         } catch (RejectedExecutionException reject) {
             log.warn("[T-31] oci-build-sync rejected (executor full) buildId={} ref={}",
-                    buildId, ref);
+                    buildId, safeRef);
             return new SyncBuildResult(false, "", "build executor saturated");
         }
         boolean finished;
         try {
             finished = latch.await(wallSecs, TimeUnit.SECONDS);
         } catch (InterruptedException ie) {
+            future.cancel(true);
             Thread.currentThread().interrupt();
             return new SyncBuildResult(false, snapshotSyncLog(logBuf), "build timed out");
         }
         if (!finished) {
+            // Cancel the worker thread so OciBuildLogStreamer destroys the underlying podman build process.
+            future.cancel(true);
             return new SyncBuildResult(false, snapshotSyncLog(logBuf), "build timed out");
         }
         if (errorRef.get() != null) {
@@ -246,13 +275,13 @@ public class OciImageBuildService {
         }
         OciBuildLogStreamer.Outcome outcome = outcomeRef.get();
         if (outcome != null && outcome.exitCode() == 0 && !outcome.timedOut()) {
-            log.info("[T-31] oci-build-sync ok envId={} buildId={} ref={}", envId, buildId, ref);
-            recycleAfterSuccessfulBuild(envId, ref);
+            log.info("[T-31] oci-build-sync ok envId={} buildId={} ref={}", envId, buildId, safeRef);
+            recycleAfterSuccessfulBuild(envId, safeRef);
             return new SyncBuildResult(true, snapshotSyncLog(logBuf), "");
         }
         String err = failureMessage(outcome);
         log.warn("[T-31] oci-build-sync failed envId={} buildId={} ref={} err={}",
-                envId, buildId, ref, err);
+                envId, buildId, safeRef, err);
         return new SyncBuildResult(false, snapshotSyncLog(logBuf), err);
     }
 
@@ -310,12 +339,13 @@ public class OciImageBuildService {
         // working while the bridge gateway's forwarder (→ the host's internal DNS) is never consulted.
         // This argv is fully daemon-built (no attacker tail), and SandboxNetworkGuard.validateBuildNetwork
         // accepts daemon-owned --dns before the context.
+        String safeRef = HardeningArgs.requireSafeImageRef(ref);
         for (String dns : com.studioquack.sqs.sandbox.egress.SandboxDns.validate(dnsServers)) {
             argv.add("--dns");
             argv.add(dns);
         }
         argv.add("-t");
-        argv.add(ref);
+        argv.add(safeRef);
         argv.add(contextDir.toAbsolutePath().normalize().toString());
         // Build-time --network is a different surface than run; only sqs-build|none, or no network token
         // at all on a DEGRADED host.
@@ -380,42 +410,87 @@ public class OciImageBuildService {
     }
 
     /**
-     * Runs the build, and when it fails only because the host cannot apply cgroup resource limits to
-     * the build container, retries once without them and remembers that for later builds. Rootless
-     * Podman on a WSL podman machine (Windows) has no delegated memory/cpu controllers, and crun dies
-     * opening {@code memory.max}.
+     * Determines cgroup {@code memory} + {@code cpu} controller availability strictly from trusted
+     * runtime/kernel metadata ({@code podman info} and Linux {@code /sys/fs/cgroup}), never from
+     * untrusted {@code podman build} {@code RUN} output.
+     */
+    private boolean buildResourceCapsSupported() {
+        if (!CgroupCaps.applies(CgroupCaps.Controller.MEMORY)
+                || !CgroupCaps.applies(CgroupCaps.Controller.CPU)) {
+            return false;
+        }
+        Boolean known = trustedBuildCapsCache;
+        if (known != null) {
+            return known;
+        }
+        OciCli.Result r = cli.run(List.of(
+                        cli.cliPath(), "info", "--format",
+                        "{{.Host.CgroupsVersion}}|{{json .Host.CgroupControllers}}"),
+                Duration.ofSeconds(15));
+        if (!r.ok() || r.stdout() == null) {
+            return true;
+        }
+        String out = r.stdout().trim();
+        int sep = out.indexOf('|');
+        if (sep < 0) {
+            // Unstructured stub responder in unit tests — keep full resource caps enabled.
+            return true;
+        }
+        String cgroupsVersion = out.substring(0, sep).trim().toLowerCase(Locale.ROOT);
+        String controllersJson = out.substring(sep + 1).trim();
+        Boolean supported = null;
+        if ("v1".equals(cgroupsVersion)) {
+            if (rootlessBuilder()) {
+                supported = false;
+            } else if (controllersJson.startsWith("[")) {
+                List<String> list = parseRepoTags(controllersJson);
+                if (list != null && !list.isEmpty()) {
+                    Set<CgroupCaps.Controller> parsed = CgroupCaps.parseControllers(String.join(" ", list));
+                    supported = parsed.contains(CgroupCaps.Controller.MEMORY)
+                            && parsed.contains(CgroupCaps.Controller.CPU);
+                } else {
+                    supported = true;
+                }
+            } else {
+                supported = true;
+            }
+        } else if (controllersJson.startsWith("[")) {
+            List<String> list = parseRepoTags(controllersJson);
+            if (list != null) {
+                Set<CgroupCaps.Controller> parsed = CgroupCaps.parseControllers(String.join(" ", list));
+                supported = parsed.contains(CgroupCaps.Controller.MEMORY)
+                        && parsed.contains(CgroupCaps.Controller.CPU);
+            }
+        } else if ("null".equals(controllersJson)) {
+            Set<CgroupCaps.Controller> hostControllers = CgroupCaps.probeLinuxCgroupV2Controllers(
+                    Path.of("/proc/self/cgroup"), Path.of("/sys/fs/cgroup"));
+            if (hostControllers != null) {
+                supported = hostControllers.contains(CgroupCaps.Controller.MEMORY)
+                        && hostControllers.contains(CgroupCaps.Controller.CPU);
+            }
+        }
+        if (supported == null) {
+            return true;
+        }
+        trustedBuildCapsCache = supported;
+        if (!supported && degradedBuildCapsLogged.compareAndSet(false, true)) {
+            log.warn("[T-31] oci-build: trusted runtime probe indicates memory/cpu cgroup controllers "
+                    + "are unavailable on this host; building without --memory/--cpu caps (degraded posture)");
+        }
+        return supported;
+    }
+
+    /**
+     * Runs the build with {@code --memory}/{@code --cpu-*} caps whenever the trusted host probe
+     * supports them. Untrusted {@code podman build} output is never scraped to disable caps.
      */
     private OciBuildLogStreamer.Outcome streamBuild(String buildId, String ref, int wallSecs,
                                                     OciBuildLogStreamer.ChunkSink sink) {
         // One choke point, before podman build, on the file Buildah will compile. ONBUILD triggers inside
         // a third-party base image are not visible here.
         validateContainerfile(buildId);
-        boolean caps = !buildCapsUnsupported
-                && CgroupCaps.applies(CgroupCaps.Controller.MEMORY)
-                && CgroupCaps.applies(CgroupCaps.Controller.CPU);
-        // Tail only: crun's refusal is the last thing the build prints.
-        StringBuilder tail = new StringBuilder();
-        OciBuildLogStreamer.Outcome outcome = streamer.run(prepareBuildArgv(buildId, ref, caps),
-                Duration.ofSeconds(wallSecs), chunk -> {
-                    if (chunk != null) {
-                        tail.append(chunk);
-                        if (tail.length() > BUILD_FAILURE_TAIL_CHARS) {
-                            tail.delete(0, tail.length() - BUILD_FAILURE_TAIL_CHARS);
-                        }
-                    }
-                    sink.onChunk(chunk);
-                });
-        boolean failed = outcome == null || outcome.exitCode() != 0 || outcome.timedOut();
-        if (outcome != null && outcome.lastErrorLine() != null) {
-            tail.append('\n').append(outcome.lastErrorLine());
-        }
-        if (caps && failed && CgroupCaps.missingController(tail) != null) {
-            buildCapsUnsupported = true;
-            log.warn("[T-31] oci-build buildId={} ref={} — host cannot apply cgroup resource limits to "
-                    + "build containers; retrying without --memory/--cpu caps (degraded posture)", buildId, ref);
-            outcome = streamer.run(prepareBuildArgv(buildId, ref, false), Duration.ofSeconds(wallSecs), sink);
-        }
-        return outcome;
+        boolean caps = buildResourceCapsSupported();
+        return streamer.run(prepareBuildArgv(buildId, ref, caps), Duration.ofSeconds(wallSecs), sink);
     }
 
     /**
@@ -440,21 +515,23 @@ public class OciImageBuildService {
         String buildId = req.buildId();
         String ref = req.ref();
         try {
+            ref = HardeningArgs.requireSafeImageRef(ref);
+            final String safeRef = ref;
             if (!contextStore.contextExists(buildId)) {
-                progress.report(envId, buildId, ref, "building", null, "build context missing");
-                reportFailed(envId, buildId, ref, "build context missing");
+                progress.report(envId, buildId, safeRef, "building", null, "build context missing");
+                reportFailed(envId, buildId, safeRef, "build context missing");
                 return;
             }
-            progress.report(envId, buildId, ref, "building", null, null);
+            progress.report(envId, buildId, safeRef, "building", null, null);
             if (!cli.available() || cli.cliPath() == null || cli.cliPath().isBlank()) {
-                reportFailed(envId, buildId, ref, "OCI runtime unavailable");
+                reportFailed(envId, buildId, safeRef, "OCI runtime unavailable");
                 return;
             }
             // Builds attach sqs-build; refuse while overlay egress is UNAVAILABLE.
             if (egressManager != null) {
                 EgressReadiness readiness = egressManager.readiness();
                 if (!readiness.internetAllowed()) {
-                    reportFailed(envId, buildId, ref,
+                    reportFailed(envId, buildId, safeRef,
                             readiness.refusalMessage());
                     return;
                 }
@@ -463,32 +540,32 @@ public class OciImageBuildService {
                     ? req.wallClockSeconds() : DEFAULT_WALL_CLOCK_SECONDS;
             // Snapshot the current image id before build; tag reuse leaves it dangling only when the rebuild
             // succeeds with a different id.
-            String previousImageId = resolveImageId(ref);
-            OciBuildLogStreamer.Outcome outcome = streamBuild(buildId, ref, wallSecs,
-                    chunk -> progress.report(envId, buildId, ref, "streaming", chunk, null));
+            String previousImageId = resolveImageId(safeRef);
+            OciBuildLogStreamer.Outcome outcome = streamBuild(buildId, safeRef, wallSecs,
+                    chunk -> progress.report(envId, buildId, safeRef, "streaming", chunk, null));
 
             if (outcome != null && outcome.exitCode() == 0 && !outcome.timedOut()) {
-                String newImageId = resolveImageId(ref);
+                String newImageId = resolveImageId(safeRef);
                 // Recycle before rmi so live containers release the superseded id.
                 // Identical old/new ids means the image did not change — no bounce.
                 boolean imageUnchanged = previousImageId != null && !previousImageId.isBlank()
                         && newImageId != null && !newImageId.isBlank()
                         && previousImageId.equals(newImageId);
                 if (!imageUnchanged) {
-                    recycleAfterSuccessfulBuild(envId, ref);
+                    recycleAfterSuccessfulBuild(envId, safeRef);
                 }
-                deleteSupersededImage(ref, previousImageId, newImageId);
-                String digest = newImageId != null ? newImageId : inspectDigest(ref);
-                digestReporter.report(envId, ref, digest, "ACTIVE", null, buildId);
-                progress.report(envId, buildId, ref, "building", null, "build complete");
-                log.info("[T-31] oci-build ok buildId={} ref={} digest={}", buildId, ref, digest);
+                deleteSupersededImage(safeRef, previousImageId, newImageId);
+                String digest = newImageId != null ? newImageId : inspectDigest(safeRef);
+                digestReporter.report(envId, safeRef, digest, "ACTIVE", null, buildId);
+                progress.report(envId, buildId, safeRef, "building", null, "build complete");
+                log.info("[T-31] oci-build ok buildId={} ref={} digest={}", buildId, safeRef, digest);
                 return;
             }
 
             // Failure must not delete: the tag never moved off the last working image.
             String err = failureMessage(outcome);
-            reportFailed(envId, buildId, ref, err);
-            log.warn("[T-31] oci-build failed buildId={} ref={} err={}", buildId, ref, err);
+            reportFailed(envId, buildId, safeRef, err);
+            log.warn("[T-31] oci-build failed buildId={} ref={} err={}", buildId, safeRef, err);
         } catch (Exception ex) {
             // Same as failure path: leave any previously tagged working image alone.
             reportFailed(envId, buildId, ref, message(ex));
@@ -503,35 +580,37 @@ public class OciImageBuildService {
      * Current image id for {@code ref}, or {@code null} when absent / unparseable. Used for
      * previous/new comparison — shapes and ids only, never build context.
      */
-    private String resolveImageId(String ref) {
-        if (ref == null || ref.isBlank() || !cli.available() || cli.cliPath() == null) {
+    String resolveImageId(String ref) {
+        String safeRef = HardeningArgs.requireSafeImageRef(ref);
+        if (!cli.available() || cli.cliPath() == null) {
             return null;
         }
         try {
             OciCli.Result r = cli.run(List.of(cli.cliPath(), "image", "inspect",
-                    "--format", "{{.Id}}", ref), INSPECT_TIMEOUT);
+                    "--format", "{{.Id}}", "--", safeRef), INSPECT_TIMEOUT);
             if (r.ok() && !r.out().isEmpty()) {
                 return r.out();
             }
             return null;
         } catch (Exception e) {
-            log.debug("[T-31] oci-build resolveImageId failed ref={}: {}", ref, e.toString());
+            log.debug("[T-31] oci-build resolveImageId failed ref={}: {}", safeRef, e.toString());
             return null;
         }
     }
 
-    private String inspectDigest(String ref) {
+    String inspectDigest(String ref) {
+        String safeRef = HardeningArgs.requireSafeImageRef(ref);
         try {
-            String id = resolveImageId(ref);
+            String id = resolveImageId(safeRef);
             if (id != null) {
                 return id;
             }
             // Fallback: first RepoDigests entry when Id format is empty.
             OciCli.Result digests = cli.run(List.of(cli.cliPath(), "image", "inspect",
-                    "--format", "{{range .RepoDigests}}{{.}}{{end}}", ref), INSPECT_TIMEOUT);
+                    "--format", "{{range .RepoDigests}}{{.}}{{end}}", "--", safeRef), INSPECT_TIMEOUT);
             return digests.ok() && !digests.out().isEmpty() ? digests.out() : null;
         } catch (Exception e) {
-            log.warn("[T-31] oci-build inspect failed ref={}: {}", ref, e.toString());
+            log.warn("[T-31] oci-build inspect failed ref={}: {}", safeRef, e.toString());
             return null;
         }
     }
@@ -717,9 +796,27 @@ public class OciImageBuildService {
                 new ThreadPoolExecutor.AbortPolicy());
     }
 
+    private static ExecutorService defaultSyncExecutor() {
+        ThreadFactory factory = r -> {
+            Thread t = new Thread(r, "oci-build-sync-" + SYNC_THREAD_SEQ.incrementAndGet());
+            t.setDaemon(true);
+            return t;
+        };
+        // Dedicated lane so synchronous platform/trial builds never queue behind user builds.
+        return new ThreadPoolExecutor(
+                1, 1,
+                60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(4),
+                factory,
+                new ThreadPoolExecutor.AbortPolicy());
+    }
+
     @PreDestroy
     void shutdown() {
         executor.shutdownNow();
+        if (syncExecutor != executor) {
+            syncExecutor.shutdownNow();
+        }
     }
 
     /** Process-exec seam so tests drive success/failure without a real podman build. */

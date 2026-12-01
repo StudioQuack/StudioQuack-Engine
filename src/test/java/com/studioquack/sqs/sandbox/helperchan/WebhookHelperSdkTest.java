@@ -118,7 +118,7 @@ class WebhookHelperSdkTest {
                         "idempotencyKey", "m1",
                         "correlationKey", "chat-42",
                         "payload", Map.of("text", "hi")))));
-        when(launcher.invoke(any(), any(), any(), any(), any(), anyBoolean(), any()))
+        when(launcher.invoke(any(), any(), any(), any(), any(), any(), anyBoolean(), any()))
                 .thenReturn(new StatefulLauncher.LauncherOutcome(0, directJsonReply, "", false));
 
         StatefulSandboxExecution exec = new StatefulSandboxExecution(
@@ -148,7 +148,7 @@ class WebhookHelperSdkTest {
         assertTrue(resp.outputVariables().containsKey("output"));
 
         ArgumentCaptor<String> reqJsonCap = ArgumentCaptor.forClass(String.class);
-        verify(launcher).invoke(any(), reqJsonCap.capture(), any(), any(), any(), anyBoolean(), any());
+        verify(launcher).invoke(any(), any(), reqJsonCap.capture(), any(), any(), any(), anyBoolean(), any());
         JsonNode sent = mapper.readTree(reqJsonCap.getValue());
         assertEquals("ingress", sent.get("invocationMode").asText());
         assertEquals("listen", sent.get("activeSelectRole").asText());

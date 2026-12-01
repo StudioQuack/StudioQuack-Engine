@@ -161,6 +161,38 @@ class PodmanNetnsTargetTest {
         assertEquals("anchor pod create failed: Error: network sqs-jobs not found", t.ensureAnchor());
     }
 
+    @Test
+    void sh060_insert_never_tolerates_does_not_exist_while_delete_tolerates_absent_rule() {
+        PodmanNetnsTarget t = PodmanNetnsTarget.machine("podman", "m", false, "sqs-jobs", (argv, stdin, timeout) -> {
+            Path bin = tmp.resolve("bin-sh060");
+            try {
+                Files.createDirectories(bin);
+                fakeTool(bin.resolve("iptables"), """
+                        #!/bin/sh
+                        case "$*" in
+                          *"-D SQS_SBX_PERBOX"*) echo "iptables: Bad rule (does a matching rule exist?)." >&2; exit 1 ;;
+                          *"-A MISSING_CHAIN"*) echo "iptables v1.8.9: Chain 'MISSING_CHAIN' does not exist" >&2; exit 1 ;;
+                        esac
+                        exit 0
+                        """);
+                ProcessBuilder pb = new ProcessBuilder("sh", "-s");
+                pb.environment().put("PATH", bin + ":" + System.getenv("PATH"));
+                Process p = pb.start();
+                p.getOutputStream().write(stdin);
+                p.getOutputStream().close();
+                String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                String err = new String(p.getErrorStream().readAllBytes(), StandardCharsets.UTF_8);
+                return new CliRunner.Result(p.waitFor(), out, err, false, 1);
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        assertNull(t.applyAll(List.of(List.of("iptables", "-D", "SQS_SBX_PERBOX", "-j", "ACCEPT"))));
+        String failure = t.applyAll(List.of(List.of("iptables", "-A", "MISSING_CHAIN", "-j", "DROP")));
+        assertNotNull(failure);
+        assertTrue(failure.contains("does not exist"), failure);
+    }
+
     private static PodmanNetnsTarget detectWith(String inspectLine, int iptablesRc) {
         return PodmanNetnsTarget.detectMachine("podman", "sqs-jobs", (argv, stdin, timeout) -> {
             if (argv.contains("inspect")) {

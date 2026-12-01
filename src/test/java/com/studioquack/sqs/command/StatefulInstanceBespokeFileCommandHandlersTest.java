@@ -223,6 +223,31 @@ class StatefulInstanceBespokeFileCommandHandlersTest {
         assertEquals("{\"files\":[]}", out.output().replace(" ", ""));
     }
 
+    @Test
+    void delete_and_list_deny_builtin_library_and_env_mismatch() throws Exception {
+        com.studioquack.sqs.channel.config.SqsChannelProperties ch =
+                new com.studioquack.sqs.channel.config.SqsChannelProperties();
+        ch.setEnvId(ENV);
+        deleteHandler.setChannelProperties(ch);
+        listHandler.setChannelProperties(ch);
+
+        ObjectNode badEnvDel = deletePayload(FILE_NAME, TEMPLATE_ID);
+        badEnvDel.put("envId", "env-other");
+        assertFailed(deleteHandler.handle(cmd(StatefulInstanceDeleteFileCommandHandler.TYPE, badEnvDel)));
+
+        ObjectNode badEnvList = listPayload(TEMPLATE_ID);
+        badEnvList.put("envId", "env-other");
+        assertFailed(listHandler.handle(cmd(StatefulInstanceListFilesCommandHandler.TYPE, badEnvList)));
+
+        ObjectNode libDel = deletePayload(FILE_NAME, TEMPLATE_ID);
+        libDel.put("instanceId", "sq-builtin-node-library");
+        assertFailed(deleteHandler.handle(cmd(StatefulInstanceDeleteFileCommandHandler.TYPE, libDel)));
+
+        ObjectNode libList = listPayload(TEMPLATE_ID);
+        libList.put("instanceId", "sq-builtin-node-library");
+        assertFailed(listHandler.handle(cmd(StatefulInstanceListFilesCommandHandler.TYPE, libList)));
+    }
+
     // --- helpers -----------------------------------------------------------
 
     private StatefulInstance runningUserInstance() {

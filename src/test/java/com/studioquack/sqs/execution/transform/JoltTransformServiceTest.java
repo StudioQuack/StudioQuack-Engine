@@ -486,6 +486,40 @@ class JoltTransformServiceTest {
                 TransformFixtures.map("status", "ok", "http_status", 200)), out);
     }
 
+    @Test
+    void rejects_arbitrary_class_loading_operations_with_safe_passthrough() {
+        Map<String, Object> input = TransformFixtures.map("x", "keep");
+        for (String badOp : List.of("java.lang.Object", "com.example.EvilTransform", "foo$Bar", "unknown-op")) {
+            Object out = jolt.transform(input, List.of(op(badOp, Map.of("x", "y"))));
+            assertEquals(Map.of("x", "keep"), out, "operation '" + badOp + "' must be rejected safely");
+        }
+        // ToStringTransform suffix branch stays intact.
+        Object strOut = jolt.transform(TransformFixtures.map("payload", TransformFixtures.map("a", 1)),
+                List.of(op("com.example.CustomToStringTransform", TransformFixtures.map("payload", "toString"))));
+        assertEquals("{\"a\":1}", ((Map<?, ?>) strOut).get("payload"));
+    }
+
+    @Test
+    void escapes_backslash_quote_crlf_and_strips_nul_in_catalog_literals() {
+        EdgeTransformDto pad = catalog("code", "padded", "concat", List.of("\"a\\b'c\r\n\0d\""));
+        List<Object> spec = jolt.convertJoltSpec(List.of(pad));
+        Map<String, Object> modify = findOp(spec, "modify-overwrite-beta");
+        assertTrue(modify != null);
+        String expr = String.valueOf(asSpec(modify).get("padded"));
+        assertTrue(expr.contains("'a\\\\b\\'c\\r\\nd'"), "got expr=" + expr);
+        assertFalse(expr.contains("\0"));
+    }
+
+    @Test
+    void rejects_unsafe_metacharacters_in_targetPath_for_modify_expression() {
+        for (String unsafeTarget : List.of("a,b", "a(b)", "a@b", "a[0]", "a b")) {
+            EdgeTransformDto row = catalog("src", unsafeTarget, "concat", List.of("\"suffix\""));
+            List<Object> spec = jolt.convertJoltSpec(List.of(row));
+            assertNull(findOp(spec, "modify-overwrite-beta"),
+                    "unsafe targetPath '" + unsafeTarget + "' must not emit a modify @(...) expression");
+        }
+    }
+
     private static EdgeTransformDto catalog(String sourcePath, String targetPath,
                                             String operator, List<String> args) {
         EdgeTransformDto t = TransformFixtures.transform(

@@ -258,4 +258,95 @@ class StatefulInstanceCommandHandlersTest {
         assertFalse(delete.handle(cmd("delete-oci-image", "{\"envId\":\"env-1\"}")).succeeded(),
                 "delete needs ref");
     }
+
+    @Test
+    void enforces_env_mismatch_platform_guards_redaction_and_safe_refs() throws Exception {
+        com.studioquack.sqs.channel.config.SqsChannelProperties ch =
+                new com.studioquack.sqs.channel.config.SqsChannelProperties();
+        ch.setEnvId("env-1");
+        load.setChannelProperties(ch);
+        pull.setChannelProperties(ch);
+        delete.setChannelProperties(ch);
+        start.setChannelProperties(ch);
+        stop.setChannelProperties(ch);
+        status.setChannelProperties(ch);
+
+        // Env mismatch rejected on all handlers (SH-081).
+        assertFalse(pull.handle(cmd("pull-oci-image",
+                "{\"envId\":\"env-other\",\"ref\":\"library/postgres:16\"}")).succeeded());
+        assertFalse(delete.handle(cmd("delete-oci-image",
+                "{\"envId\":\"env-other\",\"ref\":\"library/postgres:16\"}")).succeeded());
+        assertFalse(load.handle(cmd("load-oci-image",
+                "{\"envId\":\"env-other\",\"ref\":\"library/postgres:16\"}")).succeeded());
+        assertFalse(start.handle(cmd("start-stateful-instance",
+                "{\"envId\":\"env-other\",\"imageRef\":\"myenv/pg:1\"}")).succeeded());
+        assertFalse(stop.handle(cmd("stop-stateful-instance",
+                "{\"envId\":\"env-other\",\"instanceId\":\"inst_1\"}")).succeeded());
+        assertFalse(status.handle(cmd("status-stateful-instance",
+                "{\"envId\":\"env-other\",\"instanceId\":\"inst_1\"}")).succeeded());
+
+        // CLI flag injection rejected on OCI commands (SH-087).
+        assertFalse(pull.handle(cmd("pull-oci-image",
+                "{\"envId\":\"env-1\",\"ref\":\"--tls-verify=false\"}")).succeeded());
+        assertFalse(delete.handle(cmd("delete-oci-image",
+                "{\"envId\":\"env-1\",\"ref\":\"--all\"}")).succeeded());
+        assertFalse(load.handle(cmd("load-oci-image",
+                "{\"envId\":\"env-1\",\"ref\":\"--quiet\"}")).succeeded());
+
+        // Platform-managed images and instances refused (SH-004 / SH-061).
+        assertFalse(pull.handle(cmd("pull-oci-image",
+                "{\"envId\":\"env-1\",\"ref\":\"sq-local/sq-builtin-node-library:1.0.0\"}")).succeeded());
+        assertFalse(delete.handle(cmd("delete-oci-image",
+                "{\"envId\":\"env-1\",\"ref\":\"quay.io/docling-project/docling-serve:latest\"}")).succeeded());
+        assertFalse(load.handle(cmd("load-oci-image",
+                "{\"envId\":\"env-1\",\"ref\":\"sq-local/sq-builtin-node-library:1.0.0\"}")).succeeded());
+        assertFalse(stop.handle(cmd("stop-stateful-instance",
+                "{\"envId\":\"env-1\",\"instanceId\":\"sq-builtin-node-library\"}")).succeeded());
+        assertFalse(stop.handle(cmd("stop-stateful-instance",
+                "{\"envId\":\"env-1\",\"instanceId\":\"docling\"}")).succeeded());
+
+        // Exec + Logs redaction and platform guards (SH-004 / SH-032).
+        StatefulInstanceExecCommandHandler execHandler = new StatefulInstanceExecCommandHandler(mapper, manager, cli);
+        execHandler.setChannelProperties(ch);
+        StatefulInstanceLogsCommandHandler logsHandler = new StatefulInstanceLogsCommandHandler(mapper, manager, cli);
+        logsHandler.setChannelProperties(ch);
+
+        // Start a user instance, a docling instance, and a builtin-library instance.
+        String userInstId = mapper.readTree(start.handle(cmd("start-stateful-instance",
+                "{\"envId\":\"env-1\",\"imageRef\":\"myenv/pg:1\",\"stateful\":true}")).output())
+                .get("instanceId").asText();
+        manager.start("env-1", "quay.io/docling-project/docling-serve:1", true,
+                com.studioquack.sqs.sandbox.stateful.StatefulCaps.defaults(), "docling", null, null);
+        manager.start("env-1", "sq-local/sq-builtin-node-library:1.0.0", true,
+                com.studioquack.sqs.sandbox.stateful.StatefulCaps.uncapped(), "sq-builtin-node-library", null, null);
+
+        assertFalse(execHandler.handle(cmd("stateful-instance-exec",
+                "{\"envId\":\"env-1\",\"instanceId\":\"docling\",\"cmd\":\"id\"}")).succeeded());
+        assertFalse(execHandler.handle(cmd("stateful-instance-exec",
+                "{\"envId\":\"env-1\",\"instanceId\":\"sq-builtin-node-library\",\"cmd\":\"id\"}")).succeeded());
+        assertFalse(logsHandler.handle(cmd("stateful-instance-logs",
+                "{\"envId\":\"env-1\",\"instanceId\":\"sq-builtin-node-library\"}")).succeeded());
+
+        String secretJwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        cli.responder = argv -> {
+            String sub = argv.size() > 1 ? argv.get(1) : "";
+            if ("exec".equals(sub)) {
+                return new OciCli.Result(0, "Authorization: Bearer " + secretJwt + "\n", "", false);
+            }
+            if ("logs".equals(sub)) {
+                return new OciCli.Result(0, "Authorization: Bearer " + secretJwt + "\n", "", false);
+            }
+            return respond(argv);
+        };
+
+        DaemonCommandOutcome execOut = execHandler.handle(cmd("stateful-instance-exec",
+                "{\"envId\":\"env-1\",\"instanceId\":\"" + userInstId + "\",\"cmd\":\"env\"}"));
+        assertTrue(execOut.succeeded());
+        assertFalse(execOut.output().contains(secretJwt), "exec stdout must be redacted: " + execOut.output());
+
+        DaemonCommandOutcome doclingLogs = logsHandler.handle(cmd("stateful-instance-logs",
+                "{\"envId\":\"env-1\",\"instanceId\":\"docling\"}"));
+        assertTrue(doclingLogs.succeeded(), "docling logs stay readable for operator diagnostics");
+        assertFalse(doclingLogs.output().contains(secretJwt), "docling logs must be redacted: " + doclingLogs.output());
+    }
 }

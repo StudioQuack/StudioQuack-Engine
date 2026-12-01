@@ -174,4 +174,20 @@ class SandboxEgressProxyGateTest {
         assertEquals(1.0, registry.get(EgressProxyProbe.UNREACHABLE_METRIC).counter().count(),
                 "healthy dispatches must not keep the outage counter moving");
     }
+
+    @Test
+    @DisplayName("fail-closed=true: proxy DOWN refuses networked dispatch instead of going direct")
+    void proxyDown_failClosedTrue_refusesNetworkedDispatch() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        EgressProxyProbe probe = EgressProxyProbe.forTest(PROXY,
+                (host, port, timeout) -> "Connection refused", registry);
+        probe.refreshNow();
+        MockEnvironment env = envWithProxy(PROXY);
+        env.setProperty("sqs.sandbox.egress-proxy.fail-closed", "true");
+        PodmanSandboxExecution exec = execution(env, probe);
+
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> containerEnv(exec, job(Map.of())));
+        assertEquals(1.0, registry.get(EgressProxyProbe.UNREACHABLE_METRIC).counter().count());
+    }
 }

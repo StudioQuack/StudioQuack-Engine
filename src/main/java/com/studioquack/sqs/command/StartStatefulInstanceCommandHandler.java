@@ -5,11 +5,14 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studioquack.sqs.channel.command.DaemonCommand;
 import com.studioquack.sqs.channel.command.DaemonCommandHandler;
 import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
+import com.studioquack.sqs.channel.config.SqsChannelProperties;
+import com.studioquack.sqs.sandbox.oci.HardeningArgs;
 import com.studioquack.sqs.sandbox.stateful.StatefulCaps;
 import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager;
 import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager.StartResult;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
@@ -33,6 +36,13 @@ public class StartStatefulInstanceCommandHandler implements DaemonCommandHandler
     private final ObjectMapper objectMapper;
     private final StatefulInstanceManager manager;
 
+    private SqsChannelProperties channel;
+
+    @Autowired(required = false)
+    public void setChannelProperties(SqsChannelProperties channel) {
+        this.channel = channel;
+    }
+
     @Override
     public String type() {
         return TYPE;
@@ -46,10 +56,22 @@ public class StartStatefulInstanceCommandHandler implements DaemonCommandHandler
         } catch (Exception parse) {
             return DaemonCommandOutcome.failed("start-stateful-instance: malformed payload: " + message(parse));
         }
-        String envId = text(payload, "envId");
+        final String envId;
+        try {
+            envId = CommandEnvGuard.resolveAndVerifyEnvId(
+                    text(payload, "envId"), channel == null ? null : channel.getEnvId());
+        } catch (IllegalArgumentException mismatch) {
+            return DaemonCommandOutcome.failed("start-stateful-instance: " + mismatch.getMessage());
+        }
         String imageRef = text(payload, "imageRef");
         if (imageRef == null || imageRef.isBlank()) {
             return DaemonCommandOutcome.failed("start-stateful-instance: payload missing 'imageRef'");
+        }
+        final String safeImageRef;
+        try {
+            safeImageRef = HardeningArgs.requireSafeImageRef(imageRef);
+        } catch (IllegalArgumentException badRef) {
+            return DaemonCommandOutcome.failed("start-stateful-instance: " + badRef.getMessage());
         }
         boolean stateful = payload.path("stateful").asBoolean(true);
         StatefulCaps caps = StatefulCaps.uncapped();
@@ -58,10 +80,10 @@ public class StartStatefulInstanceCommandHandler implements DaemonCommandHandler
 
 
             // Live container is never bounced out from under in-flight work.
-            StartResult result = manager.start(envId, imageRef, stateful, caps);
+            StartResult result = manager.start(envId, safeImageRef, stateful, caps);
             return DaemonCommandOutcome.ok(objectMapper.writeValueAsString(result));
         } catch (Exception ex) {
-            log.warn("start-stateful-instance.failed env={} imageRef={}: {}", envId, imageRef, ex.toString());
+            log.warn("start-stateful-instance.failed env={} imageRef={}: {}", envId, safeImageRef, ex.toString());
             return DaemonCommandOutcome.failed("start-stateful-instance failed: " + message(ex));
         }
     }

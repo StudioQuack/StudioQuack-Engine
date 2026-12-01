@@ -52,8 +52,8 @@ class RunTerminationServiceTest {
         RunTerminationService.Outcome outcome = service.terminate("pi-gone", "killed by an engine update");
 
         assertThat(outcome.terminated()).isFalse();
+        verify(guard).markCancelled("pi-gone");
         verify(dispatches).cancelRun("pi-gone");
         verify(engine, never()).deleteProcessInstance(anyString(), anyString());
-        verify(guard, never()).markCancelled(anyString());
     }
 }

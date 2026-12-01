@@ -28,7 +28,7 @@ class SandboxNetworkEnsureIsolationTest {
         assertEquals(2, calls.size());
         assertEquals(
                 List.of("/usr/bin/podman", "network", "create", "--opt", "isolate=true",
-                        "--disable-dns", "sqs-iso-create"),
+                        "--disable-dns", "--ipv6=false", "sqs-iso-create"),
                 calls.get(1));
     }
 

@@ -43,15 +43,57 @@ public record StatefulCaps(int cpu, int ramMb, int diskMb, Integer gpu) {
         return gpu != null && gpu > 0;
     }
 
+    /** Container label carrying serialized {@code cpu:ramMb:diskMb(:gpu)} caps for reconcile recovery. */
+    public static final String CAPS_LABEL = "studioquack.sqs.caps";
+
     /**
      * User OCI cold start. Each dimension falls back to {@link #defaults()} when unset, so a declared
-     * RAM does not drop CPU or disk.
+     * RAM does not drop CPU or disk. Clamped to sane upper ceilings.
      */
     public static StatefulCaps forUserImage(double cpus, int ramMb, int diskMb) {
         StatefulCaps defaults = defaults();
-        int cpu = cpus > 0 ? (int) Math.ceil(cpus) : defaults.cpu();
-        int ram = ramMb > 0 ? ramMb : defaults.ramMb();
-        int disk = diskMb > 0 ? diskMb : defaults.diskMb();
+        int cpu = cpus > 0 ? Math.min(64, (int) Math.ceil(cpus)) : defaults.cpu();
+        int ram = ramMb > 0 ? Math.min(262_144, ramMb) : defaults.ramMb();
+        int disk = diskMb > 0 ? Math.min(524_288, diskMb) : defaults.diskMb();
         return new StatefulCaps(cpu, ram, disk, null);
+    }
+
+    /**
+     * Resolves user stateful container caps from {@link com.studioquack.sqs.sandbox.SandboxJobRequest},
+     * falling back per-field to {@link #defaults()} (1 CPU, 512 MiB RAM, 1024 MiB disk) when unset.
+     */
+    public static StatefulCaps fromJobOrDefaults(com.studioquack.sqs.sandbox.SandboxJobRequest job) {
+        if (job == null) {
+            return defaults();
+        }
+        int ramMb = job.limits() != null ? job.limits().ramMb() : 0;
+        return forUserImage(job.cpus(), ramMb, job.diskMb());
+    }
+
+    /** Encodes caps for the {@link #CAPS_LABEL} container label. */
+    public String toLabelValue() {
+        return cpu + ":" + ramMb + ":" + diskMb + (gpu != null && gpu > 0 ? ":" + gpu : "");
+    }
+
+    /** Restores caps from {@link #CAPS_LABEL}, falling back to {@link #defaults()} for unlabeled user containers. */
+    public static StatefulCaps fromLabelOrDefaults(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return defaults();
+        }
+        String[] parts = raw.trim().split(":");
+        if (parts.length < 3) {
+            return defaults();
+        }
+        try {
+            int cpu = Math.max(1, Math.min(64, Integer.parseInt(parts[0])));
+            int ram = Math.max(1, Math.min(262_144, Integer.parseInt(parts[1])));
+            int disk = Math.max(1, Math.min(524_288, Integer.parseInt(parts[2])));
+            Integer gpu = parts.length >= 4 && !parts[3].isBlank()
+                    ? Math.max(0, Math.min(8, Integer.parseInt(parts[3])))
+                    : null;
+            return new StatefulCaps(cpu, ram, disk, gpu != null && gpu > 0 ? gpu : null);
+        } catch (NumberFormatException ignored) {
+            return defaults();
+        }
     }
 }

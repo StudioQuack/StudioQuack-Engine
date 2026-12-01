@@ -40,6 +40,8 @@ public class GenerateScriptService {
     static final String NAMED_PLACEHOLDER_TRANSFORM_INPUT = "__SQ_TRANSFORM_INPUT__";
     /** Insertion point for the author transform script inside the transform helper. */
     static final String NAMED_PLACEHOLDER_TRANSFORM_USER_SCRIPT = "__SQ_TRANSFORM_USER_SCRIPT__";
+    /** Per-invocation stdout fallback nonce preventing marker spoofing. */
+    static final String NAMED_PLACEHOLDER_TRANSFORM_NONCE = "__SQ_TRANSFORM_NONCE__";
     /** Marker in node helpers replaced with same-language transform prelude(s), or removed. */
     static final String EDGE_TRANSFORM_HOOK = "__SQ_EDGE_TRANSFORM_HOOK__";
     /** Legacy positional placeholder (older helper templates use {@code %s}). */
@@ -160,10 +162,21 @@ public class GenerateScriptService {
     }
 
     /**
-     * Bake transform-helper + user script for a language-mismatch hop (or standalone transform job).
+     * Bake transform-helper + user script for an isolated transform job.
      * Inbound must already be sanitized (no inline file bytes). Never logs the payload.
      */
     public BuildSourceResult buildEdgeTransformSource(Object inboundValue, String language, String userScript) {
+        return buildEdgeTransformSource(inboundValue, language, userScript, null);
+    }
+
+    /**
+     * Bake transform-helper + user script for an isolated transform job, stamping {@code resultNonce}
+     * onto the stdout fallback marker so user scripts cannot spoof transform results on stdout.
+     */
+    public BuildSourceResult buildEdgeTransformSource(Object inboundValue,
+                                                      String language,
+                                                      String userScript,
+                                                      String resultNonce) {
         String inputBase64 = bakeJsonBase64(inboundValue);
         String helperBody = helperScriptProvider == null
                 ? ""
@@ -173,7 +186,7 @@ public class GenerateScriptService {
                     "No transform helper template registered for language: " + language);
         }
         String source = interpolateTransformPlaceholders(
-                helperBody, inputBase64, StringUtils.defaultString(userScript));
+                helperBody, inputBase64, StringUtils.defaultString(userScript), resultNonce);
         return new BuildSourceResult(source, inputBase64);
     }
 
@@ -247,13 +260,20 @@ public class GenerateScriptService {
 
     static String interpolateTransformPlaceholders(String helperScript, String encodedInput,
                                                    String userScript) {
+        return interpolateTransformPlaceholders(helperScript, encodedInput, userScript, null);
+    }
+
+    static String interpolateTransformPlaceholders(String helperScript, String encodedInput,
+                                                   String userScript, String resultNonce) {
         if (helperScript == null) {
             return "";
         }
         String safeInput = encodedInput == null ? "" : encodedInput;
         String safeUser = userScript == null ? "" : userScript;
+        String safeNonce = resultNonce == null ? "" : resultNonce;
         return helperScript
                 .replace(NAMED_PLACEHOLDER_TRANSFORM_INPUT, safeInput)
+                .replace(NAMED_PLACEHOLDER_TRANSFORM_NONCE, safeNonce)
                 .replace(NAMED_PLACEHOLDER_TRANSFORM_USER_SCRIPT, safeUser);
     }
 
@@ -279,12 +299,14 @@ public class GenerateScriptService {
         // rebinds source/target per edge and patches ctx instead of posting/exiting.
         int userMarker = tmpl.indexOf(NAMED_PLACEHOLDER_TRANSFORM_USER_SCRIPT);
         String definitions = userMarker >= 0 ? tmpl.substring(0, userMarker) : tmpl;
-        // Leave input placeholder empty in definitions; each edge rebakes its own inbound.
-        definitions = definitions.replace(NAMED_PLACEHOLDER_TRANSFORM_INPUT, "");
+        // Leave input/nonce placeholders empty in definitions; each edge rebakes its own inbound.
+        definitions = definitions
+                .replace(NAMED_PLACEHOLDER_TRANSFORM_INPUT, "")
+                .replace(NAMED_PLACEHOLDER_TRANSFORM_NONCE, "");
 
         StringBuilder sb = new StringBuilder();
-        sb.append(definitions);
         if (python) {
+            sb.append(definitions);
             sb.append('\n').append(PYTHON_CTX_PATCH_HELPER).append('\n');
             for (EdgeTransformBake t : transforms) {
                 String b64 = bakeJsonBase64(t.inboundValue());
@@ -300,20 +322,27 @@ public class GenerateScriptService {
                         .append(", _sq_edge_out)\n");
             }
         } else {
+            // Isolate JS transform definitions in an IIFE so const studioquack / source / target
+            // never collide with the node helper's own top-level bindings.
+            sb.append("(function(_sqTargetCtx) {\n");
+            sb.append(definitions);
             sb.append('\n').append(JS_CTX_PATCH_HELPER).append('\n');
             for (EdgeTransformBake t : transforms) {
                 String b64 = bakeJsonBase64(t.inboundValue());
                 String port = StringUtils.defaultString(t.targetPortKey());
-                sb.append("\n_sqInbound = JSON.parse(Buffer.from('")
+                sb.append("{\n");
+                sb.append("  _sqInbound = JSON.parse(Buffer.from('")
                         .append(b64).append("', 'base64').toString('utf-8'));\n");
-                sb.append("var source = _sqMakeSource(_sqInbound);\n");
-                sb.append("var target = _sqMakeTarget();\n");
+                sb.append("  const source = _sqMakeSource(_sqInbound);\n");
+                sb.append("  const target = _sqMakeTarget();\n");
                 sb.append(StringUtils.defaultString(t.userScript())).append('\n');
-                sb.append("var _sqEdgeOut = target._resultOrEmpty();\n");
-                sb.append("_sqPatchEdgeTransformIntoCtx(_sqCtx, ")
+                sb.append("  const _sqEdgeOut = target._resultOrEmpty();\n");
+                sb.append("  _sqPatchEdgeTransformIntoCtx(_sqTargetCtx, ")
                         .append(objectMapperValueLiteral(port))
                         .append(", _sqEdgeOut);\n");
+                sb.append("}\n");
             }
+            sb.append("})(_sqCtx);\n");
         }
         return sb.toString();
     }

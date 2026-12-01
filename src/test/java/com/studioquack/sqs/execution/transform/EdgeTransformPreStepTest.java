@@ -66,8 +66,10 @@ class EdgeTransformPreStepTest {
             sandboxCalls.incrementAndGet();
             SandboxJobRequest job = inv.getArgument(0);
             assertEquals(EgressPolicy.NONE, job.egress());
+            assertEquals("transform", job.jobMode());
             assertTrue(job.limits().wallMs() > 0 && job.limits().wallMs() <= 30_000L);
-            String stdout = "SQ_EDGE_TRANSFORM_RESULT:{\"fullName\":\"Ada\"}\n";
+            String nonce = extractTransformNonce(job.source());
+            String stdout = "SQ_EDGE_TRANSFORM_RESULT_" + nonce + ":{\"fullName\":\"Ada\"}\n";
             return SandboxJobResponse.success(0, stdout, "",
                     Map.of(EdgeTransformPreStep.RESULT_PORT, Map.of("fullName", "Ada")),
                     12L, "c1");
@@ -121,17 +123,27 @@ class EdgeTransformPreStepTest {
                 TransformFixtures.input("A", "out", "B", "in", inbound))));
         ctx.setCurrentNode(node);
 
+        when(sandbox.execute(any())).thenAnswer(inv -> {
+            SandboxJobRequest job = inv.getArgument(0);
+            assertEquals(EgressPolicy.NONE, job.egress());
+            assertEquals("transform", job.jobMode());
+            return SandboxJobResponse.success(0, "", "",
+                    Map.of(EdgeTransformPreStep.RESULT_PORT, "{\"y\":1}"),
+                    3L, "c-iso");
+        });
+
         EdgeTransformPreStep.Result result = preStep.run(ctx, prepared, SandboxLanguage.PYTHON, 0L, "d1");
 
         assertFalse(result.failed());
-        assertTrue(result.useCombinedBake());
+        assertFalse(result.useCombinedBake());
+        assertEquals(Map.of("y", 1), result.prepared().inputVariables().get("in"));
         assertTrue(result.prepared().daemonDirectives().stream().noneMatch(
                 s -> "jolt".equalsIgnoreCase(s.getKind())),
                 "jolt sibling must be stripped so it cannot run before or after the sandbox");
         assertTrue(result.prepared().daemonDirectives().stream().noneMatch(
                 s -> "script".equalsIgnoreCase(s.getKind())),
                 "consumed script directives must not re-pending on B");
-        verify(sandbox, never()).execute(any());
+        verify(sandbox).execute(any());
     }
 
     @Test
@@ -197,40 +209,52 @@ class EdgeTransformPreStepTest {
     @Test
     void empty_result_maps_to_EDGE_TRANSFORM_EMPTY() {
         Fixture fx = fixture("javascript", "python", "pass", Map.of("a", 1));
-        when(sandbox.execute(any())).thenReturn(SandboxJobResponse.success(
-                0, "SQ_EDGE_TRANSFORM_RESULT:null\n", "", Map.of(), 3L, "c1"));
+        when(sandbox.execute(any())).thenAnswer(inv -> {
+            SandboxJobRequest job = inv.getArgument(0);
+            String nonce = extractTransformNonce(job.source());
+            return SandboxJobResponse.success(
+                    0, "SQ_EDGE_TRANSFORM_RESULT_" + nonce + ":null\n", "", Map.of(), 3L, "c1");
+        });
 
         EdgeTransformPreStep.Result result = preStep.run(
                 fx.ctx, fx.prepared, SandboxLanguage.JAVASCRIPT, 0L, "d1");
 
         assertTrue(result.failed());
         assertEquals(EdgeTransformPreStep.ERROR_EMPTY, result.errorCode());
+        ArgumentCaptor<SandboxLogCallback.SandboxLogRecord> logCap =
+                ArgumentCaptor.forClass(SandboxLogCallback.SandboxLogRecord.class);
+        verify(logCallback).report(logCap.capture());
+        assertEquals("FAILED", logCap.getValue().status(),
+                "single-edge ERROR_EMPTY must emit a terminal FAILED synthetic log");
     }
 
     @Test
-    void language_match_uses_combined_bake_without_extra_acquire() {
+    void language_match_also_runs_in_isolated_transform_sandbox_without_node_secrets() {
         Fixture fx = fixture("python", "python", "target.fullName = source.name", Map.of("name", "Ada"));
+        fx.ctx.setWorkflowVariables(Map.of("secretToken", "s3cr3t-value"));
+
+        when(sandbox.execute(any())).thenAnswer(inv -> {
+            SandboxJobRequest job = inv.getArgument(0);
+            assertEquals(EgressPolicy.NONE, job.egress());
+            assertEquals("transform", job.jobMode());
+            assertFalse(String.valueOf(job.executionContext()).contains("s3cr3t-value"),
+                    "isolated transform hop must carry zero Node B secrets");
+            return SandboxJobResponse.success(0, "", "",
+                    Map.of(EdgeTransformPreStep.RESULT_PORT, "{\"fullName\":\"Ada\"}"),
+                    4L, "c-same-lang");
+        });
 
         EdgeTransformPreStep.Result result = preStep.run(
                 fx.ctx, fx.prepared, SandboxLanguage.PYTHON, 0L, "d1");
 
         assertFalse(result.failed());
-        assertTrue(result.useCombinedBake());
-        assertEquals(1, result.matchedBakes().size());
-        verify(sandbox, never()).execute(any());
+        assertFalse(result.useCombinedBake(), "same-language edge transforms must not splice into Node B");
+        assertTrue(result.matchedBakes().isEmpty());
+        verify(sandbox).execute(any());
+        assertEquals(Map.of("fullName", "Ada"), fx.ctx.getCurrentNode().getInputList().get(0).getValue());
+        assertEquals(Map.of("fullName", "Ada"), result.prepared().inputVariables().get("in"));
         assertTrue(result.prepared().daemonDirectives().stream().noneMatch(
                 s -> "script".equalsIgnoreCase(s.getKind())));
-
-        var built = generateScriptService.buildCombinedTransformAndNodeSource(
-                Map.of("currentNode", Map.of("inputList", List.of(
-                        Map.of("portValue", "in", "targetPortValue", "in", "value", Map.of("name", "Ada"))))),
-                "python",
-                "print('main')",
-                result.matchedBakes());
-        assertTrue(built.source().contains("target.fullName = source.name"));
-        assertTrue(built.source().contains("print('main')"));
-        assertTrue(built.source().contains("_sq_patch_edge_transform_into_ctx")
-                || built.source().contains("_TransformSource"));
     }
 
     @Test
@@ -253,8 +277,10 @@ class EdgeTransformPreStepTest {
             // Ref may only exist inside Base64 JSON — decode the transform-input placeholder.
             assertTrue(bakedTransformInputContainsRef(job.source(), ref),
                     "sanitized bake must carry sq-file ref, not inline bytes");
+            String nonce = extractTransformNonce(job.source());
             return SandboxJobResponse.success(0,
-                    "SQ_EDGE_TRANSFORM_RESULT:" + mapper.writeValueAsString(Map.of("doc", Map.of("fileId", ref, "source", "sq-file"))) + "\n",
+                    "SQ_EDGE_TRANSFORM_RESULT_" + nonce + ":"
+                            + mapper.writeValueAsString(Map.of("doc", Map.of("fileId", ref, "source", "sq-file"))) + "\n",
                     "", Map.of(), 4L, "c1");
         });
 
@@ -272,6 +298,62 @@ class EdgeTransformPreStepTest {
     }
 
     @Test
+    void stdout_fallback_ignores_spoofed_marker_without_nonce() {
+        Fixture fx = fixture("javascript", "python", "target.x = source.a", Map.of("a", 1));
+        when(sandbox.execute(any())).thenReturn(SandboxJobResponse.success(
+                0, "SQ_EDGE_TRANSFORM_RESULT:{\"forged\":true}\n", "", Map.of(), 2L, "c1"));
+
+        EdgeTransformPreStep.Result spoofed = preStep.run(
+                fx.ctx, fx.prepared, SandboxLanguage.JAVASCRIPT, 0L, "d1");
+        assertTrue(spoofed.failed());
+        assertEquals(EdgeTransformPreStep.ERROR_EMPTY, spoofed.errorCode());
+    }
+
+    @Test
+    void multi_edge_javascript_coalesces_every_inbound_edge() {
+        TransformationSpecDto spec1 = TransformationSpecDto.builder()
+                .kind("script").language("javascript").script("target.first = source.a;")
+                .sourceNodeId("A").targetNodeId("B")
+                .sourcePortShortCode("out1").targetPortShortCode("in1").direction("input")
+                .build();
+        TransformationSpecDto spec2 = TransformationSpecDto.builder()
+                .kind("script").language("javascript").script("target.second = source.b;")
+                .sourceNodeId("C").targetNodeId("B")
+                .sourcePortShortCode("out2").targetPortShortCode("in2").direction("input")
+                .build();
+        Map<String, Object> vars = new LinkedHashMap<>();
+        vars.put("in1", Map.of("a", "one"));
+        vars.put("in2", Map.of("b", "two"));
+        vars.put(TransformDirectiveApplier.DIRECTIVE_KEY, List.of(spec1, spec2));
+        PreparedInbound prepared = new PreparedInbound(vars, List.of(spec1, spec2), Map.of(), Set.of());
+
+        ExecutionContext ctx = new ExecutionContext();
+        NodeDto node = TransformFixtures.simpleNode("B", "in1", "out");
+        node.setInputList(new ArrayList<>(List.of(
+                TransformFixtures.input("A", "out1", "B", "in1", Map.of("a", "one")),
+                TransformFixtures.input("C", "out2", "B", "in2", Map.of("b", "two")))));
+        ctx.setCurrentNode(node);
+
+        when(sandbox.execute(any())).thenAnswer(inv -> {
+            SandboxJobRequest job = inv.getArgument(0);
+            assertTrue(job.source().contains("target.first = source.a;"));
+            assertTrue(job.source().contains("target.second = source.b;"),
+                    "2nd+ JS edge must be coalesced, not dropped");
+            return SandboxJobResponse.success(0, "", "",
+                    Map.of(EdgeTransformPreStep.RESULT_PORT,
+                            mapper.writeValueAsString(Map.of(
+                                    "in1", Map.of("first", "one"),
+                                    "in2", Map.of("second", "two")))),
+                    5L, "c-js");
+        });
+
+        EdgeTransformPreStep.Result result = preStep.run(ctx, prepared, SandboxLanguage.JAVASCRIPT, 0L, "d1");
+        assertFalse(result.failed());
+        assertEquals(Map.of("first", "one"), result.prepared().inputVariables().get("in1"));
+        assertEquals(Map.of("second", "two"), result.prepared().inputVariables().get("in2"));
+    }
+
+    @Test
     void mapCombinedFailureCode_timeout_and_empty() {
         SandboxJobResponse timeout = SandboxJobResponse.failure(
                 -1, "", "", Map.of(), SandboxJobResponse.ERROR_DEADLINE, "deadline", 1L, "c",
@@ -283,6 +365,13 @@ class EdgeTransformPreStepTest {
                 SandboxJobResponse.ERROR_SANDBOX_FAILED, "failed", 1L, "c",
                 SandboxJobResponse.FailureKind.SCRIPT);
         assertEquals(EdgeTransformPreStep.ERROR_EMPTY, preStep.mapCombinedFailureCode(empty));
+
+        SandboxJobResponse unrelatedNodeFailure = SandboxJobResponse.failure(
+                1, "", "ValueError: ordinary node script failure", Map.of(),
+                SandboxJobResponse.ERROR_SANDBOX_FAILED, "failed", 1L, "c",
+                SandboxJobResponse.FailureKind.SCRIPT);
+        assertNull(preStep.mapCombinedFailureCode(unrelatedNodeFailure),
+                "ordinary Node B failure without transform markers must not map to EDGE_TRANSFORM_FAILED");
     }
 
     /* ---- fixtures ---- */
@@ -347,5 +436,20 @@ class EdgeTransformPreStepTest {
                 java.nio.charset.StandardCharsets.UTF_8);
         return json.contains(ref) && json.contains("sq-file")
                 && !json.contains("JVBERi0") && !json.contains("should-not-bake");
+    }
+
+    private static String extractTransformNonce(String source) {
+        String marker = "_SQ_TRANSFORM_NONCE = \"";
+        int i = source.indexOf(marker);
+        if (i < 0) {
+            marker = "_SQ_TRANSFORM_NONCE = '";
+            i = source.indexOf(marker);
+        }
+        assertTrue(i >= 0, "baked transform script must embed _SQ_TRANSFORM_NONCE");
+        int start = i + marker.length();
+        char quote = source.charAt(start - 1);
+        int end = source.indexOf(quote, start);
+        assertTrue(end > start, "baked _SQ_TRANSFORM_NONCE must be non-empty");
+        return source.substring(start, end);
     }
 }

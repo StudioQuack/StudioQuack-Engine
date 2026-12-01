@@ -6,11 +6,16 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.studioquack.sqs.channel.command.DaemonCommand;
 import com.studioquack.sqs.channel.command.DaemonCommandHandler;
 import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
+import com.studioquack.sqs.channel.config.SqsChannelProperties;
+import com.studioquack.sqs.sandbox.oci.HardeningArgs;
 import com.studioquack.sqs.sandbox.oci.OciBuildContextStore;
+import com.studioquack.sqs.sandbox.oci.OciBuildPathValidator;
 import com.studioquack.sqs.sandbox.oci.OciImageBuildService;
 import com.studioquack.sqs.sandbox.oci.OciImageBuildService.BuildRequest;
+import com.studioquack.sqs.sandbox.stateful.StatefulInstance;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
@@ -30,9 +35,21 @@ public class BuildOciImageCommandHandler implements DaemonCommandHandler {
      */
     public static final String TYPE = "build-oci-image";
 
+    /** Minimum wall-clock budget for user-submitted image builds (10 s). */
+    public static final int MIN_WALL_CLOCK_SECONDS = 10;
+    /** Maximum wall-clock budget for user-submitted image builds (30 min). */
+    public static final int MAX_WALL_CLOCK_SECONDS = 1800;
+
     private final ObjectMapper objectMapper;
     private final OciBuildContextStore contextStore;
     private final OciImageBuildService buildService;
+
+    private SqsChannelProperties channel;
+
+    @Autowired(required = false)
+    public void setChannelProperties(SqsChannelProperties channel) {
+        this.channel = channel;
+    }
 
     @Override
     public String type() {
@@ -47,17 +64,34 @@ public class BuildOciImageCommandHandler implements DaemonCommandHandler {
         } catch (Exception parse) {
             return DaemonCommandOutcome.failed("build-oci-image: malformed payload: " + message(parse));
         }
-        String envId = text(payload, "envId");
-        String buildId = text(payload, "buildId");
-        String ref = text(payload, "ref");
+        final String envId;
+        try {
+            envId = CommandEnvGuard.resolveAndVerifyEnvId(
+                    text(payload, "envId"), channel == null ? null : channel.getEnvId());
+        } catch (IllegalArgumentException mismatch) {
+            return DaemonCommandOutcome.failed("build-oci-image: " + mismatch.getMessage());
+        }
+        String buildIdRaw = text(payload, "buildId");
+        String refRaw = text(payload, "ref");
         String displayName = text(payload, "displayName");
-        if (buildId == null || buildId.isBlank()) {
+        if (buildIdRaw == null || buildIdRaw.isBlank()) {
             return DaemonCommandOutcome.failed("build-oci-image: payload missing 'buildId'");
         }
-        if (ref == null || ref.isBlank()) {
+        if (refRaw == null || refRaw.isBlank()) {
             return DaemonCommandOutcome.failed("build-oci-image: payload missing 'ref'");
         }
-        // : refuse before submit when the staged context is gone — do not queue a doomed build.
+        final String buildId;
+        final String ref;
+        try {
+            buildId = OciBuildPathValidator.requireBuildId(buildIdRaw);
+            ref = HardeningArgs.requireSafeImageRef(refRaw);
+        } catch (IllegalArgumentException bad) {
+            return DaemonCommandOutcome.failed("build-oci-image: " + bad.getMessage());
+        }
+        if (StatefulInstance.isPlatformManagedImageRef(ref)) {
+            return DaemonCommandOutcome.failed("build-oci-image: platform-managed image ref refused");
+        }
+        // Refuse before submit when the staged context is gone — do not queue a doomed build.
         if (!contextStore.contextExists(buildId)) {
             return DaemonCommandOutcome.failed(
                     "build-oci-image: build context missing for buildId=" + buildId);
@@ -68,6 +102,7 @@ public class BuildOciImageCommandHandler implements DaemonCommandHandler {
         if (wall <= 0) {
             wall = OciImageBuildService.DEFAULT_WALL_CLOCK_SECONDS;
         }
+        wall = Math.max(MIN_WALL_CLOCK_SECONDS, Math.min(MAX_WALL_CLOCK_SECONDS, wall));
         try {
             buildService.submit(new BuildRequest(envId, buildId, ref, displayName, wall));
             ObjectNode out = objectMapper.createObjectNode();

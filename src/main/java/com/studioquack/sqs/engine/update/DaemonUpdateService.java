@@ -2,39 +2,52 @@ package com.studioquack.sqs.engine.update;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.studioquack.sqs.engine.halt.ExecutionHaltGuard;
 import com.studioquack.sqs.maintenance.DaemonLifecycleService;
 import com.studioquack.sqs.maintenance.ServiceManagerDetector.ServiceManager;
 import com.studioquack.sqs.release.ReleaseHttpClient;
 import com.studioquack.sqs.release.ReleaseSignatureVerifier;
 import com.studioquack.sqs.runtime.DispatchExecutionRegistry;
 import com.studioquack.sqs.runtime.RunTerminationService;
+import com.studioquack.sqs.secrets.OwnerOnlyFiles;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.activiti.engine.ProcessEngine;
 import org.activiti.engine.impl.asyncexecutor.AsyncExecutor;
 import org.activiti.engine.impl.cfg.ProcessEngineConfigurationImpl;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.URI;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.Locale;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 /**
  * In-place boot-jar swap. Closes intake first so new starts stay on the control
@@ -68,6 +81,12 @@ public class DaemonUpdateService {
     static final int KILL_PASSES = 3;
     /** Non-zero on purpose: systemd's {@code Restart=on-failure} does not relaunch a clean exit. */
     public static final int RELAUNCH_EXIT_CODE = 75;
+    static final long MAX_UPDATE_BYTES = 1L * 1024 * 1024 * 1024; // 1 GiB
+    static final String INSTALLED_VERSION_STATE_REL = "config/installed-version.state";
+    static final Pattern ARTIFACT_PATH_PATTERN = Pattern.compile(
+            "^(sqs|sqs-pro)/(linux|macos|darwin|windows)(/[A-Za-z0-9._-]+)?/[A-Za-z0-9._-]+\\.jar$");
+    private static final Pattern SHA256_HEX_PATTERN = Pattern.compile("^[0-9a-fA-F]{64}$");
+    private static final int MAX_MANIFEST_BYTES = 1_048_576;
     private static final long HANDOVER_GRACE_MS = 3_000L;
     private static final Duration HTTP_TIMEOUT = Duration.ofMinutes(5);
     private static final String RELEASE_PREFIX = "/releases/client/";
@@ -87,6 +106,7 @@ public class DaemonUpdateService {
         return t;
     });
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private volatile ExecutionHaltGuard executionHaltGuard;
 
     public DaemonUpdateService(
             WorkIntakeGate intake,
@@ -107,6 +127,11 @@ public class DaemonUpdateService {
         this.releaseSignatures = releaseSignatures;
         this.lifecycle = lifecycle;
         this.backendBaseUrl = backendBaseUrl == null ? "" : backendBaseUrl.trim();
+    }
+
+    @Autowired(required = false)
+    public void setExecutionHaltGuard(ExecutionHaltGuard executionHaltGuard) {
+        this.executionHaltGuard = executionHaltGuard;
     }
 
     /**
@@ -294,7 +319,12 @@ public class DaemonUpdateService {
         }
     }
 
-    private void resumeJobAcquisition() {
+    void resumeJobAcquisition() {
+        ExecutionHaltGuard guard = this.executionHaltGuard;
+        if (guard != null) {
+            guard.resumeIfActive();
+            return;
+        }
         AsyncExecutor executor = asyncExecutor();
         if (executor != null && !executor.isActive()) {
             executor.start();
@@ -357,8 +387,13 @@ public class DaemonUpdateService {
         if (manifestResp.statusCode() != 200) {
             throw new IOException("manifest HTTP " + manifestResp.statusCode());
         }
-        releaseSignatures.verify("client release manifest", manifestResp.body(), signatureBeside(manifestUrl));
-        JsonNode artifacts = objectMapper.readTree(manifestResp.body()).path("artifacts");
+        byte[] manifestBody = manifestResp.body();
+        if (manifestBody == null || manifestBody.length == 0 || manifestBody.length > MAX_MANIFEST_BYTES) {
+            throw new IOException("manifest is empty or exceeds size cap");
+        }
+        releaseSignatures.verify("client release manifest", manifestBody, signatureBeside(manifestUrl));
+        JsonNode root = objectMapper.readTree(manifestBody);
+        JsonNode artifacts = root.path("artifacts");
         JsonNode match = null;
         for (JsonNode artifact : artifacts) {
             if (!"bootjar".equals(artifact.path("kind").asText())) {
@@ -376,28 +411,314 @@ public class DaemonUpdateService {
         if (match == null) {
             throw new IllegalStateException("no " + product + " " + os + " bootjar in the release manifest");
         }
-        String sha = match.path("sha256").asText("");
-        String path = match.path("path").asText("");
+        Path stateFile = UpdateDiskCheck.dataDir(jar).resolve(INSTALLED_VERSION_STATE_REL);
+        verifyManifestFreshnessAndAntiRollback(root, match, stateFile);
+
+        String sha = match.path("sha256").asText("").trim();
+        String path = match.path("path").asText("").trim();
         if (sha.isBlank() || path.isBlank()) {
             throw new IllegalStateException("release artifact is missing sha256 or path");
         }
+        if (!SHA256_HEX_PATTERN.matcher(sha).matches()) {
+            throw new IllegalStateException("release artifact has malformed sha256");
+        }
+        if (!isValidArtifactPath(product, path)) {
+            throw new SecurityException("release artifact path failed validation: " + path);
+        }
+        long manifestSize = match.path("size").asLong(-1L);
+        if (manifestSize > MAX_UPDATE_BYTES) {
+            throw new IOException("release artifact exceeds 1 GiB limit (" + manifestSize + " bytes)");
+        }
+        long byteCap = manifestSize > 0
+                ? Math.min(manifestSize + 1024L, MAX_UPDATE_BYTES)
+                : MAX_UPDATE_BYTES;
+
         String jarUrl = backendBaseUrl.replaceAll("/+$", "") + RELEASE_PREFIX + path;
         HttpRequest jarReq = releaseHttp.get(URI.create(jarUrl), HTTP_TIMEOUT).build();
         // Only a verified jar may ever sit at <jar>.new — the launcher swaps whatever is there.
         Path part = staged.resolveSibling(staged.getFileName() + ".part");
-        HttpResponse<Path> jarResp =
-                releaseHttp.client().send(jarReq, HttpResponse.BodyHandlers.ofFile(part));
-        if (jarResp.statusCode() != 200) {
-            Files.deleteIfExists(part);
-            throw new IOException("bootjar HTTP " + jarResp.statusCode());
+        boolean moved = false;
+        try {
+            HttpResponse<InputStream> jarResp =
+                    releaseHttp.client().send(jarReq, HttpResponse.BodyHandlers.ofInputStream());
+            if (jarResp.statusCode() != 200) {
+                try (InputStream ignored = jarResp.body()) {
+                    // close stream
+                }
+                throw new IOException("bootjar HTTP " + jarResp.statusCode());
+            }
+            String got = streamBoundedWithSha256(jarResp.body(), part, byteCap);
+            if (!sha.equalsIgnoreCase(got)) {
+                throw new IOException("bootjar sha256 mismatch");
+            }
+            try {
+                Files.move(part, staged, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException ignored) {
+                Files.move(part, staged, StandardCopyOption.REPLACE_EXISTING);
+            }
+            moved = true;
+        } finally {
+            if (!moved) {
+                try {
+                    Files.deleteIfExists(part);
+                } catch (IOException ignored) {
+                }
+            }
         }
-        String got = sha256(part);
-        if (!sha.equalsIgnoreCase(got)) {
-            Files.deleteIfExists(part);
-            throw new IOException("bootjar sha256 mismatch");
-        }
-        Files.move(part, staged, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        recordVersionState(stateFile, root, match);
         return sha;
+    }
+
+    static boolean isValidArtifactPath(String product, String path) {
+        if (product == null || path == null || path.isBlank() || !path.startsWith(product + "/")) {
+            return false;
+        }
+        if (path.contains("..") || path.indexOf('\\') >= 0 || path.indexOf('?') >= 0
+                || path.indexOf('#') >= 0 || path.indexOf(':') >= 0) {
+            return false;
+        }
+        for (int i = 0; i < path.length(); i++) {
+            char c = path.charAt(i);
+            if (c <= 0x1F || c == 0x7F) {
+                return false;
+            }
+        }
+        if (!ARTIFACT_PATH_PATTERN.matcher(path).matches()) {
+            return false;
+        }
+        for (String seg : path.split("/")) {
+            if (seg.isEmpty() || ".".equals(seg) || "..".equals(seg)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static String streamBoundedWithSha256(InputStream in, Path dest, long maxBytes) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        Files.createDirectories(dest.toAbsolutePath().getParent());
+        long total = 0L;
+        byte[] buf = new byte[64 * 1024];
+        try (InputStream src = in;
+             OutputStream out = Files.newOutputStream(
+                     dest, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+            int n;
+            while ((n = src.read(buf)) != -1) {
+                total += n;
+                if (total > maxBytes) {
+                    throw new IOException("download exceeded maximum allowed size (" + maxBytes + " bytes)");
+                }
+                digest.update(buf, 0, n);
+                out.write(buf, 0, n);
+            }
+            out.flush();
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    record VersionState(String version, String builtAt) {
+    }
+
+    /**
+     * Enforces optional {@code expiresAt} freshness (honored ONLY when present in the manifest) and
+     * SemVer anti-rollback against {@code <dataDir>/config/installed-version.state}.
+     */
+    static void verifyManifestFreshnessAndAntiRollback(JsonNode root, JsonNode artifact, Path stateFile) {
+        String expiresAt = firstNonBlankText(artifact, root, "expiresAt");
+        if (expiresAt != null) {
+            Instant exp;
+            try {
+                exp = Instant.parse(expiresAt);
+            } catch (Exception ex) {
+                throw new IllegalStateException("release manifest has invalid expiresAt: " + expiresAt, ex);
+            }
+            if (Instant.now().isAfter(exp)) {
+                throw new SecurityException("release manifest expired at " + exp);
+            }
+        }
+        boolean allowRollback = boolField(root, "allowRollback") || boolField(artifact, "allowRollback");
+        if (allowRollback) {
+            return;
+        }
+        String candidateVersion = firstNonBlankText(artifact, root, "version");
+        String candidateBuiltAt = firstNonBlankText(artifact, root, "builtAt");
+        VersionState installed = readVersionState(stateFile);
+        if (installed == null || installed.version() == null || candidateVersion == null) {
+            return;
+        }
+        int cmp = compareSemver(candidateVersion, installed.version());
+        if (cmp < 0) {
+            throw new SecurityException("refusing version downgrade from "
+                    + installed.version() + " to " + candidateVersion);
+        }
+        if (cmp == 0 && installed.builtAt() != null && candidateBuiltAt != null) {
+            try {
+                Instant candInst = Instant.parse(candidateBuiltAt);
+                Instant instInst = Instant.parse(installed.builtAt());
+                if (candInst.isBefore(instInst)) {
+                    throw new SecurityException("refusing older build timestamp for version "
+                            + candidateVersion + " (" + candidateBuiltAt + " < " + installed.builtAt() + ")");
+                }
+            } catch (SecurityException se) {
+                throw se;
+            } catch (Exception ignored) {
+                // Non-ISO informational build label — semver equality already verified.
+            }
+        }
+    }
+
+    static VersionState readVersionState(Path stateFile) {
+        if (stateFile == null || !Files.isRegularFile(stateFile, LinkOption.NOFOLLOW_LINKS)) {
+            return null;
+        }
+        try {
+            Properties p = new Properties();
+            p.load(new ByteArrayInputStream(Files.readAllBytes(stateFile)));
+            String ver = trimToNull(p.getProperty("version"));
+            String builtAt = trimToNull(p.getProperty("builtAt"));
+            return ver == null ? null : new VersionState(ver, builtAt);
+        } catch (Exception ex) {
+            log.warn("daemon-update: could not read {}: {}", stateFile, ex.getMessage());
+            return null;
+        }
+    }
+
+    static void recordVersionState(Path stateFile, JsonNode root, JsonNode artifact) {
+        if (stateFile == null) {
+            return;
+        }
+        String candidateVersion = firstNonBlankText(artifact, root, "version");
+        if (candidateVersion == null) {
+            return;
+        }
+        String candidateBuiltAt = firstNonBlankText(artifact, root, "builtAt");
+        try {
+            Properties p = new Properties();
+            p.setProperty("version", candidateVersion);
+            if (candidateBuiltAt != null) {
+                p.setProperty("builtAt", candidateBuiltAt);
+            }
+            p.setProperty("updatedAt", Instant.now().toString());
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            p.store(baos, "sqs highest installed version (anti-rollback)");
+            OwnerOnlyFiles.writeAtomic(stateFile, baos.toByteArray());
+        } catch (Exception ex) {
+            log.warn("daemon-update: could not persist {}: {}", stateFile, ex.getMessage());
+        }
+    }
+
+    /** Compares two SemVer 2.0.0 version strings (ignoring optional {@code v} prefix and {@code +build}). */
+    public static int compareSemver(String a, String b) {
+        String cleanA = stripBuildMeta(stripLeadingV(a));
+        String cleanB = stripBuildMeta(stripLeadingV(b));
+        int dashA = cleanA.indexOf('-');
+        int dashB = cleanB.indexOf('-');
+        String coreA = dashA >= 0 ? cleanA.substring(0, dashA) : cleanA;
+        String coreB = dashB >= 0 ? cleanB.substring(0, dashB) : cleanB;
+        String preA = dashA >= 0 ? cleanA.substring(dashA + 1) : null;
+        String preB = dashB >= 0 ? cleanB.substring(dashB + 1) : null;
+
+        String[] partsA = coreA.split("\\.");
+        String[] partsB = coreB.split("\\.");
+        int max = Math.max(partsA.length, partsB.length);
+        for (int i = 0; i < max; i++) {
+            long numA = i < partsA.length ? parseSegmentLong(partsA[i]) : 0L;
+            long numB = i < partsB.length ? parseSegmentLong(partsB[i]) : 0L;
+            if (numA >= 0 && numB >= 0) {
+                int c = Long.compare(numA, numB);
+                if (c != 0) {
+                    return c;
+                }
+            } else {
+                String sA = i < partsA.length ? partsA[i] : "0";
+                String sB = i < partsB.length ? partsB[i] : "0";
+                int c = sA.compareTo(sB);
+                if (c != 0) {
+                    return c;
+                }
+            }
+        }
+        if (preA == null && preB == null) {
+            return 0;
+        }
+        if (preA == null) {
+            return 1; // release > pre-release
+        }
+        if (preB == null) {
+            return -1;
+        }
+        String[] prePartsA = preA.split("\\.");
+        String[] prePartsB = preB.split("\\.");
+        int minPre = Math.min(prePartsA.length, prePartsB.length);
+        for (int i = 0; i < minPre; i++) {
+            long numA = parseSegmentLong(prePartsA[i]);
+            long numB = parseSegmentLong(prePartsB[i]);
+            int c;
+            if (numA >= 0 && numB >= 0) {
+                c = Long.compare(numA, numB);
+            } else if (numA >= 0) {
+                c = -1; // numeric identifiers have lower precedence than non-numeric in SemVer 2.0
+            } else if (numB >= 0) {
+                c = 1;
+            } else {
+                c = prePartsA[i].compareTo(prePartsB[i]);
+            }
+            if (c != 0) {
+                return c;
+            }
+        }
+        return Integer.compare(prePartsA.length, prePartsB.length);
+    }
+
+    private static String stripLeadingV(String v) {
+        String t = v == null ? "" : v.trim();
+        return (t.startsWith("v") || t.startsWith("V")) && t.length() > 1 ? t.substring(1) : t;
+    }
+
+    private static String stripBuildMeta(String v) {
+        int plus = v.indexOf('+');
+        return plus >= 0 ? v.substring(0, plus) : v;
+    }
+
+    private static long parseSegmentLong(String seg) {
+        if (seg == null || seg.isEmpty()) {
+            return 0L;
+        }
+        for (int i = 0; i < seg.length(); i++) {
+            if (!Character.isDigit(seg.charAt(i))) {
+                return -1L;
+            }
+        }
+        try {
+            return Long.parseLong(seg);
+        } catch (NumberFormatException ex) {
+            return -1L;
+        }
+    }
+
+    private static String firstNonBlankText(JsonNode primary, JsonNode fallback, String field) {
+        String a = textField(primary, field);
+        return a != null ? a : textField(fallback, field);
+    }
+
+    private static String textField(JsonNode node, String field) {
+        if (node == null || !node.isObject()) {
+            return null;
+        }
+        JsonNode v = node.get(field);
+        return v != null && v.isTextual() ? trimToNull(v.asText()) : null;
+    }
+
+    private static boolean boolField(JsonNode node, String field) {
+        return node != null && node.isObject() && node.path(field).asBoolean(false);
+    }
+
+    private static String trimToNull(String s) {
+        if (s == null) {
+            return null;
+        }
+        String t = s.trim();
+        return t.isEmpty() ? null : t;
     }
 
     /**

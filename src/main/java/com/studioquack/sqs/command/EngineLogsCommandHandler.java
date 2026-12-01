@@ -7,11 +7,13 @@ import com.studioquack.sqs.channel.command.DaemonCommand;
 import com.studioquack.sqs.channel.command.DaemonCommandHandler;
 import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
 import com.studioquack.sqs.engine.quota.NodeExecutionMeter;
+import com.studioquack.sqs.sandbox.redactor.Redactor;
 import com.studioquack.sqs.status.log.SandboxLogEntity;
 import com.studioquack.sqs.status.log.SandboxLogRepository;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Component;
 
@@ -45,13 +47,23 @@ public class EngineLogsCommandHandler implements DaemonCommandHandler {
     private final ObjectMapper objectMapper;
     private final SandboxLogRepository repository;
     private final ObjectProvider<NodeExecutionMeter> nodeExecutionMeter;
+    private final Redactor redactor;
 
     public EngineLogsCommandHandler(ObjectMapper objectMapper,
                                     SandboxLogRepository repository,
                                     ObjectProvider<NodeExecutionMeter> nodeExecutionMeter) {
+        this(objectMapper, repository, nodeExecutionMeter, null);
+    }
+
+    @Autowired
+    public EngineLogsCommandHandler(ObjectMapper objectMapper,
+                                    SandboxLogRepository repository,
+                                    ObjectProvider<NodeExecutionMeter> nodeExecutionMeter,
+                                    @Autowired(required = false) Redactor redactor) {
         this.objectMapper = objectMapper;
         this.repository = repository;
         this.nodeExecutionMeter = nodeExecutionMeter;
+        this.redactor = redactor != null ? redactor : new Redactor();
     }
 
     @Override
@@ -74,34 +86,28 @@ public class EngineLogsCommandHandler implements DaemonCommandHandler {
         String runId = payload == null ? null : StringUtils.trimToNull(payload.workflowExecutionId());
         String sinceRaw = payload == null ? null : StringUtils.trimToNull(payload.since());
 
-        try {
-            List<SandboxLogEntity> entities;
-            if (runId != null) {
-                List<SandboxLogEntity> forRun = repository.findByWorkflowExecutionIdOrderByCdateAsc(runId);
-                entities = forRun.size() > limit ? forRun.subList(0, limit) : forRun;
-            } else if (sinceRaw != null) {
-                OffsetDateTime since;
-                try {
-                    since = OffsetDateTime.parse(sinceRaw);
-                } catch (DateTimeParseException badDate) {
-                    return DaemonCommandOutcome.failed("engine-logs: invalid ISO-8601 'since': " + sinceRaw);
-                }
-                entities = repository.findAfter(since, PageRequest.of(0, limit));
-            } else {
-                List<SandboxLogEntity> recent = new ArrayList<>(repository.findRecent(PageRequest.of(0, limit)));
-                Collections.reverse(recent);
-                entities = recent;
+        OffsetDateTime since = null;
+        if (sinceRaw != null) {
+            try {
+                since = OffsetDateTime.parse(sinceRaw);
+            } catch (DateTimeParseException badDate) {
+                return DaemonCommandOutcome.failed("engine-logs: invalid ISO-8601 'since': " + sinceRaw);
             }
+        }
 
-            List<EngineLogEntry> rows = new ArrayList<>(entities.size());
+        try {
+            PageRequest page = PageRequest.of(0, limit);
+            List<SandboxLogRepository.EngineLogSummaryRow> summaries = querySummaries(runId, since, limit, page);
+
+            List<EngineLogEntry> rows = new ArrayList<>(summaries.size());
             OffsetDateTime latestCdate = null;
-            for (SandboxLogEntity entity : entities) {
-                if (entity == null) {
+            for (SandboxLogRepository.EngineLogSummaryRow s : summaries) {
+                if (s == null) {
                     continue;
                 }
-                rows.add(toEntry(entity));
-                if (entity.getCdate() != null && (latestCdate == null || entity.getCdate().isAfter(latestCdate))) {
-                    latestCdate = entity.getCdate();
+                rows.add(toEntry(s));
+                if (s.cdate() != null && (latestCdate == null || s.cdate().isAfter(latestCdate))) {
+                    latestCdate = s.cdate();
                 }
             }
             NodeExecutionMeter meter = nodeExecutionMeter == null ? null : nodeExecutionMeter.getIfAvailable();
@@ -118,8 +124,72 @@ public class EngineLogsCommandHandler implements DaemonCommandHandler {
         }
     }
 
-    private static EngineLogEntry toEntry(SandboxLogEntity e) {
-        return new EngineLogEntry(
+    private List<SandboxLogRepository.EngineLogSummaryRow> querySummaries(String runId,
+                                                                          OffsetDateTime since,
+                                                                          int limit,
+                                                                          PageRequest page) {
+        if (runId != null && since != null) {
+            List<SandboxLogRepository.EngineLogSummaryRow> proj =
+                    repository.findSummaryByRunAndAfter(runId, since, page);
+            if (proj != null && !proj.isEmpty()) {
+                return proj;
+            }
+            List<SandboxLogEntity> legacy = repository.findByWorkflowExecutionIdOrderByCdateAsc(runId);
+            if (legacy == null || legacy.isEmpty()) {
+                return List.of();
+            }
+            return legacy.stream()
+                    .filter(e -> e != null && e.getCdate() != null && e.getCdate().isAfter(since))
+                    .limit(limit)
+                    .map(EngineLogsCommandHandler::toSummary)
+                    .toList();
+        }
+        if (runId != null) {
+            List<SandboxLogRepository.EngineLogSummaryRow> proj = repository.findSummaryByRun(runId, page);
+            if (proj != null && !proj.isEmpty()) {
+                return proj;
+            }
+            List<SandboxLogEntity> legacy = repository.findByWorkflowExecutionIdOrderByCdateAsc(runId);
+            if (legacy == null || legacy.isEmpty()) {
+                return List.of();
+            }
+            return legacy.stream()
+                    .filter(java.util.Objects::nonNull)
+                    .limit(limit)
+                    .map(EngineLogsCommandHandler::toSummary)
+                    .toList();
+        }
+        if (since != null) {
+            List<SandboxLogRepository.EngineLogSummaryRow> proj = repository.findSummaryAfter(since, page);
+            if (proj != null && !proj.isEmpty()) {
+                return proj;
+            }
+            List<SandboxLogEntity> legacy = repository.findAfter(since, page);
+            return legacy == null ? List.of() : legacy.stream()
+                    .filter(java.util.Objects::nonNull)
+                    .map(EngineLogsCommandHandler::toSummary)
+                    .toList();
+        }
+        List<SandboxLogRepository.EngineLogSummaryRow> proj = repository.findSummaryRecent(page);
+        if (proj != null && !proj.isEmpty()) {
+            List<SandboxLogRepository.EngineLogSummaryRow> ordered = new ArrayList<>(proj);
+            Collections.reverse(ordered);
+            return ordered;
+        }
+        List<SandboxLogEntity> recent = repository.findRecent(page);
+        if (recent == null || recent.isEmpty()) {
+            return List.of();
+        }
+        List<SandboxLogEntity> copy = new ArrayList<>(recent);
+        Collections.reverse(copy);
+        return copy.stream()
+                .filter(java.util.Objects::nonNull)
+                .map(EngineLogsCommandHandler::toSummary)
+                .toList();
+    }
+
+    private static SandboxLogRepository.EngineLogSummaryRow toSummary(SandboxLogEntity e) {
+        return new SandboxLogRepository.EngineLogSummaryRow(
                 e.getId(),
                 e.getWorkflowExecutionId(),
                 e.getNodeId(),
@@ -130,8 +200,24 @@ public class EngineLogsCommandHandler implements DaemonCommandHandler {
                 e.getExitCode(),
                 e.getFailureKind(),
                 e.getErrorMessage(),
-                e.getCdate() == null ? null : e.getCdate().toString(),
-                Boolean.TRUE.equals(e.getRetry()) ? Boolean.TRUE : null);
+                e.getCdate(),
+                e.getRetry());
+    }
+
+    private EngineLogEntry toEntry(SandboxLogRepository.EngineLogSummaryRow e) {
+        return new EngineLogEntry(
+                e.id(),
+                e.workflowExecutionId(),
+                e.nodeId(),
+                e.nodeName(),
+                e.status(),
+                e.language(),
+                e.durationMs(),
+                e.exitCode(),
+                e.failureKind(),
+                e.errorMessage() == null ? null : redactor.redact(e.errorMessage()),
+                e.cdate() == null ? null : e.cdate().toString(),
+                Boolean.TRUE.equals(e.retry()) ? Boolean.TRUE : null);
     }
 
     private static int clampLimit(Integer raw) {

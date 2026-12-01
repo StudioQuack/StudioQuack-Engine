@@ -42,6 +42,7 @@ public class StreamSessionManager {
     /** Duplex connect budget — high wall so active stream-through is never cut; idle reaper applies. */
     static final Duration CONNECT_BUDGET = Duration.ofSeconds(
             com.studioquack.sqs.transport.StreamIdleLimits.STREAM_CURL_MAX_TIME_SEC);
+    static final int MAX_SSE_EVENT_CHARS = 4 * 1024 * 1024;
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(5);
 
     private final HelperRequestRouter helperRouter;
@@ -542,6 +543,10 @@ public class StreamSessionManager {
                     String payload = line.substring("data:".length());
                     if (payload.startsWith(" ")) {
                         payload = payload.substring(1);
+                    }
+                    long nextLen = (long) data.length() + (data.length() > 0 ? 1L : 0L) + payload.length();
+                    if (nextLen > MAX_SSE_EVENT_CHARS) {
+                        throw new IOException("SSE event data exceeds " + MAX_SSE_EVENT_CHARS + " chars");
                     }
                     if (data.length() > 0) {
                         data.append('\n');

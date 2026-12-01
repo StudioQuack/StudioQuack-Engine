@@ -193,34 +193,45 @@ public class DaemonWebhookKeyStore {
      * of {@code presentedSecret} equals the stored digest under
      * {@link MessageDigest#isEqual(byte[], byte[])}.
      */
+    public static final String GENERIC_FAILURE_REASON = "invalid_api_secret";
+
     @Transactional(readOnly = true)
     public VerificationResult verifySecret(String refId,
                                            String keyId,
                                            String presentedSecret,
                                            EngineApiKeyScope expectedScope) {
         if (expectedScope == null) {
-            return VerificationResult.denied("missing_expected_scope");
+            log.debug("engine-api-key.verify denied: missing_expected_scope refId={} keyPrefix={}",
+                    refId, WebhookKeyFormat.safeKeyIdPrefix(keyId));
+            return VerificationResult.denied(GENERIC_FAILURE_REASON);
         }
         Optional<DaemonWebhookKeyEntity> resolved = resolveAndCheckIdentity(refId, keyId);
         if (resolved.isEmpty()) {
-            return deniedReasonForIdentity(refId, keyId);
+            logDeniedIdentityDiagnostic(refId, keyId);
+            return VerificationResult.denied(GENERIC_FAILURE_REASON);
         }
         DaemonWebhookKeyEntity entity = resolved.get();
         if (entity.effectiveKeyScope() != expectedScope) {
-            return VerificationResult.denied("key_scope_mismatch");
+            log.debug("engine-api-key.verify denied: key_scope_mismatch refId={} keyPrefix={} expected={} actual={}",
+                    entity.getRefId(), WebhookKeyFormat.safeKeyIdPrefix(entity.getKeyId()),
+                    expectedScope, entity.effectiveKeyScope());
+            return VerificationResult.denied(GENERIC_FAILURE_REASON);
         }
         if (StringUtils.isBlank(presentedSecret) || StringUtils.isBlank(entity.getSecretSha256())) {
-            return VerificationResult.denied("invalid_api_secret");
+            log.debug("engine-api-key.verify denied: blank_secret_or_digest refId={}", entity.getRefId());
+            return VerificationResult.denied(GENERIC_FAILURE_REASON);
         }
         byte[] expectedDigest;
         try {
             expectedDigest = HexFormat.of().parseHex(entity.getSecretSha256());
         } catch (IllegalArgumentException badHex) {
-            return VerificationResult.denied("corrupt_key_digest");
+            log.debug("engine-api-key.verify denied: corrupt_key_digest refId={}", entity.getRefId());
+            return VerificationResult.denied(GENERIC_FAILURE_REASON);
         }
         byte[] presentedDigest = sha256Bytes(presentedSecret);
         if (!MessageDigest.isEqual(expectedDigest, presentedDigest)) {
-            return VerificationResult.denied("invalid_api_secret");
+            log.debug("engine-api-key.verify denied: secret_mismatch refId={}", entity.getRefId());
+            return VerificationResult.denied(GENERIC_FAILURE_REASON);
         }
         return VerificationResult.ok(
                 entity.getRefId(), entity.getKeyId(), entity.effectiveKeyScope());
@@ -270,7 +281,10 @@ public class DaemonWebhookKeyStore {
         return Optional.of(entity);
     }
 
-    private VerificationResult deniedReasonForIdentity(String refId, String keyId) {
+    private void logDeniedIdentityDiagnostic(String refId, String keyId) {
+        if (!log.isDebugEnabled()) {
+            return;
+        }
         String normalizedRefId = StringUtils.trimToNull(refId);
         String normalizedKeyId = StringUtils.trimToNull(keyId);
         Optional<DaemonWebhookKeyEntity> found = Optional.empty();
@@ -279,17 +293,18 @@ public class DaemonWebhookKeyStore {
         } else if (normalizedKeyId != null) {
             found = repository.findByKeyId(normalizedKeyId);
         }
+        String diag;
         if (found.isEmpty()) {
-            return VerificationResult.denied("unknown_api_key");
+            diag = "unknown_api_key";
+        } else if (!DaemonWebhookKeyEntity.STATUS_ACTIVE.equalsIgnoreCase(found.get().getStatus())) {
+            diag = "revoked_api_key";
+        } else if (normalizedKeyId != null && !normalizedKeyId.equals(found.get().getKeyId())) {
+            diag = "key_id_mismatch";
+        } else {
+            diag = "ref_id_mismatch";
         }
-        DaemonWebhookKeyEntity entity = found.get();
-        if (!DaemonWebhookKeyEntity.STATUS_ACTIVE.equalsIgnoreCase(entity.getStatus())) {
-            return VerificationResult.denied("revoked_api_key");
-        }
-        if (normalizedKeyId != null && !normalizedKeyId.equals(entity.getKeyId())) {
-            return VerificationResult.denied("key_id_mismatch");
-        }
-        return VerificationResult.denied("ref_id_mismatch");
+        log.debug("engine-api-key.verify denied: {} refId={} keyPrefix={}",
+                diag, normalizedRefId, WebhookKeyFormat.safeKeyIdPrefix(normalizedKeyId));
     }
 
     private String allocateUniqueKeyId() {

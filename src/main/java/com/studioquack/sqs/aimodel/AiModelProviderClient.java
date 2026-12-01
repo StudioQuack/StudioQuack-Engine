@@ -8,6 +8,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
@@ -50,9 +51,7 @@ public class AiModelProviderClient {
     private final AiModelProviderHolder holder;
     private final AiModelLoadState loadState;
     private final AiModelCapabilityState capabilityState;
-    private final HttpClient http = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(3))
-            .build();
+    private final HttpClient http = ProviderDialGuard.newHttpClient(Duration.ofSeconds(3));
 
     public AiModelProviderClient(AiModelProviderHolder holder, AiModelLoadState loadState,
                                  AiModelCapabilityState capabilityState) {
@@ -89,7 +88,9 @@ public class AiModelProviderClient {
                 builder.header("Authorization", "Bearer " + config.apiKey());
             }
             builder.POST(HttpRequest.BodyPublishers.ofByteArray(JSON.writeValueAsBytes(JSON.createObjectNode())));
-            HttpResponse<byte[]> resp = http.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
+            HttpResponse<byte[]> resp = http.send(
+                    builder.build(),
+                    ProviderDialGuard.boundedByteArrayHandler(ProviderDialGuard.MAX_BUFFERED_RESPONSE_BYTES));
             int status = resp.statusCode();
             if (isRouteAbsentStatus(status)) {
                 log.info("ai-model: capability probe demoted to provider-managed (HTTP {} from load path)", status);
@@ -847,7 +848,9 @@ public class AiModelProviderClient {
             }
             builder.POST(HttpRequest.BodyPublishers.ofByteArray(
                     JSON.writeValueAsBytes(body)));
-            HttpResponse<byte[]> resp = http.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
+            HttpResponse<byte[]> resp = http.send(
+                    builder.build(),
+                    ProviderDialGuard.boundedByteArrayHandler(ProviderDialGuard.MAX_BUFFERED_RESPONSE_BYTES));
             boolean ok = resp.statusCode() >= 200 && resp.statusCode() < 300;
             if (ok) {
                 log.info("ai-model: {} OK model='{}' status={}", op, model, resp.statusCode());
@@ -891,15 +894,11 @@ public class AiModelProviderClient {
         if (!config.configured()) {
             return "NOT_CONFIGURED";
         }
-        if (ProviderDialGuard.refusalIfPresent(config.server()) != null) {
-            return "OFFLINE";
-        }
-        String host;
+        URI uri;
         int port;
         try {
-            URI uri = URI.create(config.server());
-            host = uri.getHost();
-            if (host == null) {
+            uri = URI.create(config.server());
+            if (uri.getHost() == null) {
                 return "UNKNOWN";
             }
             port = uri.getPort() > 0 ? uri.getPort() : ("https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80);
@@ -907,8 +906,14 @@ public class AiModelProviderClient {
             log.debug("aimodel.healthProbe: unusable server URL {}: {}", config.server(), badUri.toString());
             return "UNKNOWN";
         }
+        InetAddress verified;
+        try {
+            verified = ProviderDialGuard.resolveVerifiedAddress(uri);
+        } catch (ProviderDialGuard.DialRefusedException refused) {
+            return "OFFLINE";
+        }
         try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress(host, port), HEALTH_PROBE_TIMEOUT_MS);
+            socket.connect(new InetSocketAddress(verified, port), HEALTH_PROBE_TIMEOUT_MS);
             return "ONLINE";
         } catch (IOException unreachable) {
             return "OFFLINE";
@@ -970,7 +975,9 @@ public class AiModelProviderClient {
         if (apiKey != null && !apiKey.isBlank()) {
             builder.header("Authorization", "Bearer " + apiKey);
         }
-        return http.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+        return http.send(
+                builder.build(),
+                ProviderDialGuard.boundedStringHandler(ProviderDialGuard.MAX_BUFFERED_RESPONSE_BYTES));
     }
 
     /** Success detail: reached URL + optional model count from an OpenAI-compatible list body. */

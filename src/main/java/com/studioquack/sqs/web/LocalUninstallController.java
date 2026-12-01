@@ -2,8 +2,11 @@ package com.studioquack.sqs.web;
 
 import com.studioquack.sqs.maintenance.UninstallService;
 import com.studioquack.sqs.maintenance.UninstallService.UninstallSummary;
+import jakarta.annotation.PostConstruct;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -11,15 +14,15 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.io.IOException;
+import java.nio.file.Path;
 import java.util.Map;
 import java.util.Optional;
 
 /**
- * Localhost-only ops endpoint for the copy-paste uninstall script path (
- * {@code POST /sqs/v1/ops/local-uninstall}). The generated uninstall snippet (see
- * {@code DaemonOpsPanel}) curls this BEFORE it {@code pkill}s / {@code rm}s the daemon, so the
- * OS-store secrets this daemon owns are purged even when the engine is torn down by hand rather
- * than vithe.
+ * Localhost-only ops endpoint for the host uninstall script path
+ * ({@code POST /sqs/v1/ops/local-uninstall}), guarded by {@link LoopbackOpsGuard} and
+ * {@code <dataDir>/config/host-op.token}.
  */
 @Slf4j
 @RestController
@@ -27,9 +30,34 @@ import java.util.Optional;
 public class LocalUninstallController {
 
     private final UninstallService uninstallService;
+    private final String dataDir;
+    private final boolean requireToken;
 
     public LocalUninstallController(UninstallService uninstallService) {
+        this(uninstallService, "./data", false);
+    }
+
+    @Autowired
+    public LocalUninstallController(
+            UninstallService uninstallService,
+            @Value("${SQS_DATA_DIR:./data}") String dataDir,
+            @Value("${sqs.ops.require-token:false}") boolean requireToken) {
         this.uninstallService = uninstallService;
+        this.dataDir = (dataDir == null || dataDir.isBlank()) ? "./data" : dataDir.trim();
+        this.requireToken = requireToken;
+    }
+
+    @PostConstruct
+    void initOpsToken() {
+        try {
+            LoopbackOpsGuard.initHostOpToken(Path.of(dataDir), requireToken);
+        } catch (IOException e) {
+            if (requireToken) {
+                throw new IllegalStateException("Failed to initialize required host-op.token under " + dataDir, e);
+            }
+            log.warn("ops: could not initialize host-op.token under {} ({}) — legacy marker mode remains active",
+                    dataDir, e.getMessage());
+        }
     }
 
     @PostMapping("/local-uninstall")

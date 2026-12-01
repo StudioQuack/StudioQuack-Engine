@@ -66,6 +66,7 @@ public final class ListenerExecutors {
                 if (!inFlight.tryAcquire()) {
                     throw new RejectedExecutionException(namePrefix + ": " + maxInFlight + " requests in flight");
                 }
+                boolean accepted = false;
                 try {
                     threads.execute(() -> {
                         if (tcl != null) {
@@ -77,9 +78,11 @@ public final class ListenerExecutors {
                             inFlight.release();
                         }
                     });
-                } catch (RejectedExecutionException e) {
-                    inFlight.release();
-                    throw e;
+                    accepted = true;
+                } finally {
+                    if (!accepted) {
+                        inFlight.release();
+                    }
                 }
             }
 

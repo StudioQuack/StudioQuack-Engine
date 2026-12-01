@@ -33,6 +33,48 @@ public final class StatefulInstance {
      */
     private static final String PLATFORM_DOCLING_IMAGE_MARKER = "docling-serve";
 
+    /**
+     * Matched as a substring of the normalised image ref (lowercase, {@code /} → {@code -}) for the
+     * platform-managed built-in node library image ({@code sq-local/sq-builtin-node-library:*}).
+     */
+    private static final String PLATFORM_BUILTIN_LIBRARY_IMAGE_MARKER = "sq-builtin-node-library";
+
+    /**
+     * True when {@code instanceId} names a platform-managed stateful container
+     * ({@code docling} or {@code sq-builtin-node-library}).
+     */
+    public static boolean isPlatformManagedInstanceId(String instanceId) {
+        if (instanceId == null) {
+            return false;
+        }
+        String trimmed = instanceId.trim();
+        if (trimmed.isEmpty()) {
+            return false;
+        }
+        return PLATFORM_DOCLING_INSTANCE_ID.equalsIgnoreCase(trimmed)
+                || BUILTIN_NODE_LIBRARY_INSTANCE_ID.equalsIgnoreCase(trimmed);
+    }
+
+    /**
+     * True when {@code imageRef} names a platform-managed OCI image
+     * ({@code docling-serve} or {@code sq-builtin-node-library}).
+     */
+    public static boolean isPlatformManagedImageRef(String imageRef) {
+        if (imageRef == null || imageRef.isBlank()) {
+            return false;
+        }
+        String normalised = imageRef.trim().toLowerCase(Locale.ROOT).replace('/', '-');
+        return normalised.contains(PLATFORM_DOCLING_IMAGE_MARKER)
+                || normalised.contains(PLATFORM_BUILTIN_LIBRARY_IMAGE_MARKER);
+    }
+
+    /**
+     * Unified platform-managed predicate checking both {@code instanceId} and {@code imageRef}.
+     */
+    public static boolean isPlatformManagedInstance(String instanceId, String imageRef) {
+        return isPlatformManagedInstanceId(instanceId) || isPlatformManagedImageRef(imageRef);
+    }
+
     private final String instanceId;
     /** Mutable only through {@link #rebindEnv}: a survivor of a previous enrolment joins the current env. */
     private volatile String envId;
@@ -169,19 +211,10 @@ public final class StatefulInstance {
     }
 
     /**
-     * True when this is the platform-managed Docling sidecar: instance id {@code docling}
-     * (ignore case, trimmed) or an image ref whose normalised lowercase form (with
-     * {@code /} → {@code -}) contains {@code docling-serve}.
+     * True when this is a platform-managed container ({@code docling} or {@code sq-builtin-node-library}),
+     * matched by reserved instance id or reserved OCI image marker.
      */
     public boolean isPlatformManaged() {
-        if (instanceId != null
-                && PLATFORM_DOCLING_INSTANCE_ID.equalsIgnoreCase(instanceId.trim())) {
-            return true;
-        }
-        if (imageRef == null || imageRef.isBlank()) {
-            return false;
-        }
-        String normalised = imageRef.toLowerCase(Locale.ROOT).replace('/', '-');
-        return normalised.contains(PLATFORM_DOCLING_IMAGE_MARKER);
+        return isPlatformManagedInstance(instanceId, imageRef);
     }
 }

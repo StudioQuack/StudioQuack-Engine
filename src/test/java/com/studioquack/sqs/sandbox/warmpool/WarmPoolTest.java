@@ -570,4 +570,52 @@ class WarmPoolTest {
 
         assertEquals(0, pool.invalidateImage(PYTHON_IMG));
     }
+
+    @Test
+    void sh059_reconcile_does_not_requeue_concurrently_leased_slot_during_liveness_probe() throws Exception {
+        java.util.concurrent.CountDownLatch inAliveProbe = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch allowProbeFinish = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger spawns = new java.util.concurrent.atomic.AtomicInteger();
+        Set<String> live = ConcurrentHashMap.newKeySet();
+        Warmer slowProbeWarmer = new Warmer() {
+            @Override public String kind() { return "slow"; }
+            @Override public WarmSlot warm(WarmSpec spec) {
+                String cid = "sc" + spawns.incrementAndGet();
+                live.add(cid);
+                return new WarmSlot(spec.language(), "w_" + cid, cid, "slow", spec.imageRef(), Instant.now());
+            }
+            @Override public void cool(WarmSlot slot) { if (slot != null) live.remove(slot.containerId()); }
+            @Override public void remove(String cid) { live.remove(cid); }
+            @Override public List<OwnedContainer> ownedContainers() { return List.of(); }
+            @Override public boolean alive(WarmSlot slot) {
+                if ("sc1".equals(slot.containerId()) && inAliveProbe.getCount() > 0) {
+                    inAliveProbe.countDown();
+                    try { allowProbeFinish.await(5, java.util.concurrent.TimeUnit.SECONDS); }
+                    catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                }
+                return live.contains(slot.containerId());
+            }
+        };
+        // Non-inline refill executor so we explicitly test the gap between reconcile's snapshot and 2nd lock.
+        WarmPool pool = new WarmPool(slowProbeWarmer, Map.of(PYTHON_IMG, 1), r -> {}, OWNERSHIP);
+        pool.reconcile();
+        assertEquals(1, pool.size(PYTHON_IMG));
+
+        Thread reconciler = new Thread(pool::reconcile);
+        reconciler.start();
+        assertTrue(inAliveProbe.await(5, java.util.concurrent.TimeUnit.SECONDS));
+
+        // Lease sc1 while reconcile() is mid-probe outside lock!
+        WarmSlot leasedSlot = pool.acquire(PYTHON_IMG).orElseThrow();
+        assertEquals("sc1", leasedSlot.containerId());
+        assertEquals(0, pool.size(PYTHON_IMG));
+
+        allowProbeFinish.countDown();
+        reconciler.join(5_000);
+
+        // Next acquire MUST NOT receive sc1 again!
+        WarmSlot secondSlot = pool.acquire(PYTHON_IMG).orElseThrow();
+        org.junit.jupiter.api.Assertions.assertNotEquals("sc1", secondSlot.containerId(),
+                "leased container must never be re-queued into idle by a racing reconcile()");
+    }
 }

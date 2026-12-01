@@ -149,7 +149,7 @@ class IngestWebhookCommandHandlerTest {
         assertFalse(resp.secretValid());
         assertFalse(resp.accepted());
         assertEquals(401, resp.httpStatus());
-        assertEquals("key_scope_mismatch", resp.rejectionReason());
+        assertEquals("invalid_api_secret", resp.rejectionReason());
         assertEquals(1, telemetry.drain().get("webhook_key_auth"));
         verify(bindingStore, never()).findByWebhookKeyRef(any());
         verify(nodeInvoker, never()).invoke(any());
@@ -177,7 +177,7 @@ class IngestWebhookCommandHandlerTest {
         assertTrue(resp.isHandshake());
         assertTrue(resp.accepted());
         assertEquals(200, resp.httpStatus());
-        assertEquals("text/plain", resp.contentType());
+        assertEquals("text/plain; charset=utf-8", resp.contentType());
         assertEquals("challenge-xyz", resp.responseBody());
         assertEquals(0, resp.matchedCount());
         verify(correlationService, never()).correlateWebhook(any());

@@ -26,6 +26,9 @@ public final class FakeOciCli implements OciCli {
      */
     public final java.util.List<java.util.Map<String, String>> envs =
             new java.util.concurrent.CopyOnWriteArrayList<>();
+    /** Merged {@code processEnv} + parsed {@code --env-file} entries per call. */
+    public final java.util.List<java.util.Map<String, String>> effectiveEnvs =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
     public Function<List<String>, Result> responder = argv -> new Result(0, "", "", false);
 
     @Override
@@ -47,8 +50,29 @@ public final class FakeOciCli implements OciCli {
     public Result run(List<String> argv, byte[] stdin, Duration timeout,
                       java.util.Map<String, String> processEnv) {
         calls.add(List.copyOf(argv));
+        java.util.Map<String, String> mergedEnv = new java.util.LinkedHashMap<>();
+        if (processEnv != null && !processEnv.isEmpty()) {
+            mergedEnv.putAll(processEnv);
+        }
+        for (int i = 0; i + 1 < argv.size(); i++) {
+            if ("--env-file".equals(argv.get(i))) {
+                java.nio.file.Path envFile = java.nio.file.Path.of(argv.get(i + 1));
+                if (java.nio.file.Files.isRegularFile(envFile)) {
+                    try {
+                        for (String line : java.nio.file.Files.readAllLines(envFile, java.nio.charset.StandardCharsets.UTF_8)) {
+                            int eq = line.indexOf('=');
+                            if (eq > 0) {
+                                mergedEnv.put(line.substring(0, eq), line.substring(eq + 1));
+                            }
+                        }
+                    } catch (java.io.IOException ignored) {
+                    }
+                }
+            }
+        }
         envs.add(processEnv == null || processEnv.isEmpty()
                 ? java.util.Map.of() : java.util.Map.copyOf(processEnv));
+        effectiveEnvs.add(mergedEnv.isEmpty() ? java.util.Map.of() : java.util.Map.copyOf(mergedEnv));
         lastStdin = stdin == null ? new byte[0] : stdin;
         stdins.add(lastStdin);
         // SandboxNetworkEnsure exists/inspect/rm/create must not collide with image-inspect

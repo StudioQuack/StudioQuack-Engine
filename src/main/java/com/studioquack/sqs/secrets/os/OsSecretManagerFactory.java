@@ -21,7 +21,8 @@ public final class OsSecretManagerFactory {
                     + "context crypto stays plaintext-disabled and $secretRef resolution no-op.");
             return new UnavailableSecretManager();
         }
-        Path dataDir = Path.of(props.getDataDir());
+        String rawDataDir = props.getDataDir();
+        Path dataDir = Path.of((rawDataDir == null || rawDataDir.isBlank()) ? "./data" : rawDataDir.trim());
         String provider = props.getProvider() == null ? "auto" : props.getProvider().trim().toLowerCase();
 
         OsSecretManager selected = switch (provider) {

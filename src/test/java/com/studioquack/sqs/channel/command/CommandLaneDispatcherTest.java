@@ -177,4 +177,44 @@ class CommandLaneDispatcherTest {
             lanes.shutdown();
         }
     }
+
+    @Test
+    void webhookLaneIsIsolatedFromEmergencyLane() throws Exception {
+        CountDownLatch webhookEntered = new CountDownLatch(4);
+        CountDownLatch releaseWebhooks = new CountDownLatch(1);
+        DaemonCommandHandler blockingWebhook = new DaemonCommandHandler() {
+            @Override
+            public String type() {
+                return "ingest-webhook-key-event";
+            }
+
+            @Override
+            public DaemonCommandOutcome handle(DaemonCommand command) {
+                webhookEntered.countDown();
+                try {
+                    releaseWebhooks.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                return DaemonCommandOutcome.ok("ok");
+            }
+        };
+        ConcurrentLinkedQueue<String> emergencyRan = new ConcurrentLinkedQueue<>();
+        DaemonCommandRegistry registry = new DaemonCommandRegistry(List.of(
+                blockingWebhook, new RecordingHandler("net-reconnect", emergencyRan)));
+        CommandLaneDispatcher lanes = new CommandLaneDispatcher(registry, r -> { }, () -> { });
+        try {
+            for (int i = 0; i < 8; i++) {
+                lanes.submit(cmd("wh-" + i, "ingest-webhook-key-event"));
+            }
+            assertTrue(webhookEntered.await(5, TimeUnit.SECONDS));
+
+            lanes.submit(cmd("em-1", "net-reconnect"));
+            awaitTrue(() -> emergencyRan.contains("em-1"),
+                    "emergency management command must run immediately despite blocked webhook dispatches");
+        } finally {
+            releaseWebhooks.countDown();
+            lanes.shutdown();
+        }
+    }
 }

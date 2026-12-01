@@ -130,6 +130,33 @@ class BuildOciImageCommandHandlerTest {
         verify(service, never()).submit(any(BuildRequest.class));
     }
 
+    @Test
+    void clampsWallClockAndRefusesUnsafeOrPlatformRefsAndEnvMismatch() {
+        OciBuildContextStore store = mock(OciBuildContextStore.class);
+        when(store.contextExists(any())).thenReturn(true);
+        OciImageBuildService service = mock(OciImageBuildService.class);
+        BuildOciImageCommandHandler handler = new BuildOciImageCommandHandler(mapper, store, service);
+        com.studioquack.sqs.channel.config.SqsChannelProperties ch =
+                new com.studioquack.sqs.channel.config.SqsChannelProperties();
+        ch.setEnvId("env-1");
+        handler.setChannelProperties(ch);
+
+        // Refuse env mismatch, flag ref, '.' buildId, and platform-managed ref.
+        assertFalse(handler.handle(cmd("{\"envId\":\"env-2\",\"buildId\":\"b1\",\"ref\":\"sq-local/x:1\"}")).succeeded());
+        assertFalse(handler.handle(cmd("{\"envId\":\"env-1\",\"buildId\":\"b1\",\"ref\":\"--network=host\"}")).succeeded());
+        assertFalse(handler.handle(cmd("{\"envId\":\"env-1\",\"buildId\":\".\",\"ref\":\"sq-local/x:1\"}")).succeeded());
+        assertFalse(handler.handle(cmd("{\"envId\":\"env-1\",\"buildId\":\"b1\",\"ref\":\"sq-local/sq-builtin-node-library:1.0.0\"}")).succeeded());
+        verify(service, never()).submit(any(BuildRequest.class));
+
+        // Clamp wallClockSeconds to [10, 1800].
+        org.mockito.ArgumentCaptor<BuildRequest> captor = org.mockito.ArgumentCaptor.forClass(BuildRequest.class);
+        assertTrue(handler.handle(cmd("{\"envId\":\"env-1\",\"buildId\":\"b1\",\"ref\":\"sq-local/x:1\",\"wallClockSeconds\":99999}")).succeeded());
+        assertTrue(handler.handle(cmd("{\"envId\":\"env-1\",\"buildId\":\"b1\",\"ref\":\"sq-local/x:1\",\"wallClockSeconds\":3}")).succeeded());
+        verify(service, org.mockito.Mockito.times(2)).submit(captor.capture());
+        assertEquals(1800, captor.getAllValues().get(0).wallClockSeconds());
+        assertEquals(10, captor.getAllValues().get(1).wallClockSeconds());
+    }
+
     private DaemonCommand cmd(String payload) {
         return new DaemonCommand("cmd-1", BuildOciImageCommandHandler.TYPE, null, payload);
     }

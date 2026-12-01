@@ -25,6 +25,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Executes ONE stateful-node dispatch against an already-running instance. This is the seam {@code
@@ -60,13 +61,12 @@ public class StatefulSandboxExecution {
     private final ConcurrentHashMap<String, InstanceGate> instanceLocks = new ConcurrentHashMap<>();
 
     /**
-     * Run ids with a dispatch currently in flight per instance. A function-port sub-PI child whose
-     * ancestor chain contains one of these runs is RE-ENTRANT: its parent is parked inside the
-     * container waiting for exactly this child, so queuing the child on the instance FIFO deadlocks
-     * (parent holds the only permit until its wall-clock, child can never start — observed as a 300 s
-     * "stateful request deadline exceeded" with a silent instance).
+     * Ref-counted run ids with dispatches currently in flight per instance. Reference counting per
+     * parallel branch ensures finishing one branch does not erase the run id while a sibling branch
+     * still holds a permit and invokes a function-port sub-PI child.
      */
-    private final ConcurrentHashMap<String, Set<String>> inFlightRunsByInstance = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, ConcurrentHashMap<String, AtomicInteger>> inFlightRunsByInstance =
+            new ConcurrentHashMap<>();
 
     /** One fair semaphore plus the permit count it was created with. */
     private record InstanceGate(Semaphore lock, int permits) {}
@@ -110,8 +110,10 @@ public class StatefulSandboxExecution {
         // instance (waiting on exactly this child) bypasses the admission gate — queuing it on
         // the FIFO deadlocks parent and child until the parent's request wall-clock.
         String jobRunId = job.workflowExecutionId();
-        Set<String> inFlight = jobRunId == null ? null : inFlightRunsByInstance.get(instance.instanceId());
-        if (inFlight != null && subProcessRegistry.hasAncestorIn(jobRunId, inFlight)) {
+        ConcurrentHashMap<String, AtomicInteger> inFlightMap =
+                jobRunId == null ? null : inFlightRunsByInstance.get(instance.instanceId());
+        Set<String> inFlight = inFlightMap == null ? null : inFlightMap.keySet();
+        if (inFlight != null && !inFlight.isEmpty() && subProcessRegistry.hasAncestorIn(jobRunId, inFlight)) {
             log.info("[SQ-6] stateful.dispatch job={} node={} instance={} — re-entrant sub-PI "
                             + "dispatch (ancestor run in flight on this instance); bypassing the FIFO",
                     job.jobId(), job.currentNodeId(), instance.instanceId());
@@ -203,11 +205,20 @@ public class StatefulSandboxExecution {
         String admittedCid = null;
         String runId = job.workflowExecutionId();
         if (runId != null && !runId.isBlank()) {
-            // Recorded for the whole invoke so a function-port child of THIS run can recognise
-            // the re-entrant case and bypass the gate (see execute()).
-            inFlightRunsByInstance
-                    .computeIfAbsent(instance.instanceId(), k -> ConcurrentHashMap.newKeySet())
-                    .add(runId);
+            // Ref-counted across parallel branches so one branch finishing never clears the run id
+            // while a sibling branch still holds a permit and invokes a function-port child.
+            inFlightRunsByInstance.compute(instance.instanceId(), (k, existing) -> {
+                ConcurrentHashMap<String, AtomicInteger> runs =
+                        existing != null ? existing : new ConcurrentHashMap<>();
+                runs.compute(runId, (rk, count) -> {
+                    if (count == null) {
+                        return new AtomicInteger(1);
+                    }
+                    count.incrementAndGet();
+                    return count;
+                });
+                return runs;
+            });
         }
         try {
             // A dead helper broker (its process was killed — OOM shows up as exit 137) leaves the container
@@ -281,7 +292,7 @@ public class StatefulSandboxExecution {
             // deadline exceeded" mid-delegation even though real work is in flight.
             boolean idleReaper = job.streaming() || brokerUp;
             StatefulLauncher.LauncherOutcome outcome = launcher.invoke(
-                    target, requestJson, helperSocket, helperToken, job.envId(),
+                    target, job.jobId(), requestJson, helperSocket, helperToken, job.envId(),
                     idleReaper,
                     () -> helperRouter.lookup(activityToken)
                             .map(HelperJob::lastActivityNanos)
@@ -303,7 +314,8 @@ public class StatefulSandboxExecution {
             statefulInstances.endDispatch(admittedCid);
             if (runId != null && !runId.isBlank()) {
                 inFlightRunsByInstance.computeIfPresent(instance.instanceId(), (k, runs) -> {
-                    runs.remove(runId);
+                    runs.computeIfPresent(runId, (rk, count) ->
+                            count.decrementAndGet() <= 0 ? null : count);
                     return runs.isEmpty() ? null : runs;
                 });
             }
@@ -423,7 +435,7 @@ public class StatefulSandboxExecution {
      */
     void abortThisRequest(StatefulInstance instance, String requestId) {
         try {
-            launcher.abortInFlight();
+            launcher.abortInFlight(instance, requestId);
         } catch (RuntimeException e) {
             log.debug("stateful.abort.interrupt skipped job={}: {}", requestId, e.toString());
         }

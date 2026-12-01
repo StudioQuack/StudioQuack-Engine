@@ -127,7 +127,7 @@ class NetHandshakeClientTest {
     }
 
     @Test
-    void status404_throwsEnvNotFound() throws Exception {
+    void status404_throwsEnvNotFoundOnlyWhenErrorCodeMatches() throws Exception {
         FakeNetAgentClient agent = new FakeNetAgentClient().withVersion("1.0");
         try (MockBackend be = new MockBackend()) {
             String envBase = be.baseUrl() + "/be/v1/sqvm/environments/" + ENV_ID;
@@ -137,6 +137,13 @@ class NetHandshakeClientTest {
             NetHandshakeException ex = assertThrows(NetHandshakeException.class, client::handshake);
             assertTrue(ex.envNotFound());
             assertEquals(404, ex.status());
+
+            be.stub("/be/v1/sqvm/environments/" + ENV_ID + NetHandshakeClient.PATH, req ->
+                    MockBackend.Response.json(404, "<html>404 Gateway Not Found</html>"));
+            NetHandshakeException transient404 = assertThrows(NetHandshakeException.class, client::handshake);
+            assertEquals(404, transient404.status());
+            assertFalse(transient404.envNotFound(),
+                    "generic proxy/CDN 404 without Error_EnvNotFound must never trigger self-uninstall");
         }
     }
 

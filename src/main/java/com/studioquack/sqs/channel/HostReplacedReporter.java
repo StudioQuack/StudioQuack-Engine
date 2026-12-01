@@ -1,5 +1,6 @@
 package com.studioquack.sqs.channel;
 
+import com.studioquack.sqs.channel.config.HttpsEndpointPolicy;
 import com.studioquack.sqs.channel.config.SqsChannelProperties;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -43,6 +44,11 @@ public class HostReplacedReporter {
     public boolean reportReplaced(String replacedByEnvironmentId) {
         if (backendBaseUrl == null || backendBaseUrl.isBlank()) {
             log.warn("host-replace: no sqs.backend.base-url — the replacement cannot be reported");
+            return false;
+        }
+        String httpsRefusal = HttpsEndpointPolicy.refusal(backendBaseUrl);
+        if (httpsRefusal != null) {
+            log.warn("host-replace: refusing to send channel credential over insecure base URL ({})", httpsRefusal);
             return false;
         }
         String credential = props.getBearer();

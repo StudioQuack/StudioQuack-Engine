@@ -4,9 +4,12 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studioquack.common.dto.flow.FunctionPortTransformsDto;
 import com.studioquack.common.dto.flow.InOutValueDto;
+import com.studioquack.common.dto.flow.NodeDto;
 import com.studioquack.common.dto.flow.PortDto;
+import com.studioquack.sqs.channel.net.OverlayAddresses;
 import com.studioquack.sqs.channel.wg.GrantedPeerDirectory;
 import com.studioquack.sqs.channel.wg.mesh.CrossEnvAuthorizationClient;
+import com.studioquack.sqs.command.store.DeployedArtifactStore;
 import com.studioquack.sqs.engine.SqsEngine;
 import com.studioquack.sqs.engine.WorkflowGraph;
 import com.studioquack.sqs.execution.context.ExecutionContext;
@@ -22,11 +25,14 @@ import org.apache.commons.lang3.StringUtils;
 import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -37,8 +43,11 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
+import org.activiti.engine.repository.ProcessDefinition;
 
 /**
  * Daemon-mediated {@code studioquack.execute()} handler. For client-orchestrated environments the
@@ -51,6 +60,9 @@ import java.util.concurrent.TimeUnit;
 public class HelperExecuteService {
 
     private static final String FUNCTION_PORT_TRANSFORMS_KEY = "__sq_function_port_transforms__";
+    public static final String PEER_ORIGINATED_KEY = "__sq_peer_originated";
+    public static final String ERROR_PEER_TLS_NOT_READY = "PeerTlsNotReady";
+    static final int MAX_PEER_RESPONSE_BYTES = 32 * 1024 * 1024;
 
     private final ObjectMapper mapper;
     private final SqsEngine sqsEngine;
@@ -86,9 +98,13 @@ public class HelperExecuteService {
     private com.studioquack.sqs.channel.net.PeerAddressResolver peerAddressResolver;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.studioquack.sqs.channel.net.MeshPeerHttp meshPeerHttp;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private DeployedArtifactStore artifactStore;
 
     @org.springframework.beans.factory.annotation.Value("${sqs.overlay.execute-port:8443}")
     private int overlayExecutePort;
+    @org.springframework.beans.factory.annotation.Value("${sqs.env-id:}")
+    private String configuredEnvId = "";
     private final RefOnlyVarBuilder refOnlyVarBuilder;
     private final TransformDirectiveApplier transformApplier;
     private final ExecutionContextStore contextStore;
@@ -521,9 +537,13 @@ public class HelperExecuteService {
                             + "backend that cannot sign cannot cross environments). Re-handshake "
                             + "against a signing backend and retry.");
         }
-        Map<String, Object> childEc = buildExecuteEc(srcEc, detail, portValue, payload, targetEnvId);
+        if (meshPeerHttp != null && meshPeerHttp.meshCaPem() == null) {
+            throw new CrossEnvCallException(ERROR_PEER_TLS_NOT_READY,
+                    "cross-env execute to " + targetEnvId + " refused: mesh TLS CA is not yet initialized");
+        }
+        Map<String, Object> childEc = buildPeerOutboundEc(srcEc, detail, portValue, payload, targetEnvId);
         HttpClient http = peerHttp(targetEnvId);
-        String baseUrl = peerScheme() + "://" + address + ":" + overlayExecutePort;
+        String baseUrl = peerScheme() + "://" + OverlayAddresses.formatHostPort(address, overlayExecutePort);
         String url = baseUrl + "/sqs/v1/overlay/execute";
         // Lets this side cancel the peer's child run if our caller goes away mid-call.
         String callId = com.studioquack.sqs.channel.overlay.PeerCallRegistry.newCallId();
@@ -574,6 +594,9 @@ public class HelperExecuteService {
             return parsed.get("result");
         } catch (CrossEnvCallException | IllegalStateException rethrow) {
             throw rethrow;
+        } catch (PeerResponseTooLargeException tooLarge) {
+            throw new IllegalStateException("peer " + targetEnvId + " response exceeded "
+                    + MAX_PEER_RESPONSE_BYTES + " bytes", tooLarge);
         } catch (IOException e) {
             // Connect refused / connect or read timeout / reset: the granted peer could not be reached on the
             // overlay at dial time (Error_PeerUnreachable) — the message carries the tunnel/directory context
@@ -602,7 +625,8 @@ public class HelperExecuteService {
      */
     private HttpResponse<String> awaitPeer(HttpClient http, HttpRequest request, HelperJob parent,
                                            Runnable cancelOnPeer) throws IOException, InterruptedException {
-        CompletableFuture<HttpResponse<String>> call = http.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+        CompletableFuture<HttpResponse<String>> call = http.sendAsync(
+                request, boundedStringBodyHandler(MAX_PEER_RESPONSE_BYTES));
         Runnable callerGone = () -> {
             call.cancel(true);
             cancelOnPeer.run();
@@ -626,6 +650,89 @@ public class HelperExecuteService {
         } finally {
             if (parent != null) {
                 parent.removeRevokeListener(callerGone);
+            }
+        }
+    }
+
+    static HttpResponse.BodyHandler<String> boundedStringBodyHandler(int maxBytes) {
+        return responseInfo -> HttpResponse.BodySubscribers.mapping(
+                boundedByteArraySubscriber(maxBytes),
+                bytes -> new String(bytes, StandardCharsets.UTF_8));
+    }
+
+    static HttpResponse.BodySubscriber<byte[]> boundedByteArraySubscriber(int maxBytes) {
+        return new BoundedByteArraySubscriber(maxBytes);
+    }
+
+    static final class PeerResponseTooLargeException extends IOException {
+        PeerResponseTooLargeException(int maxBytes) {
+            super("response body exceeded limit of " + maxBytes + " bytes");
+        }
+    }
+
+    private static final class BoundedByteArraySubscriber implements HttpResponse.BodySubscriber<byte[]> {
+        private final int maxBytes;
+        private final CompletableFuture<byte[]> result = new CompletableFuture<>();
+        private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        private Flow.Subscription subscription;
+        private long totalBytes;
+        private boolean overflowed;
+
+        private BoundedByteArraySubscriber(int maxBytes) {
+            this.maxBytes = maxBytes;
+        }
+
+        @Override
+        public CompletionStage<byte[]> getBody() {
+            return result;
+        }
+
+        @Override
+        public void onSubscribe(Flow.Subscription subscription) {
+            if (this.subscription != null) {
+                subscription.cancel();
+                return;
+            }
+            this.subscription = subscription;
+            subscription.request(Long.MAX_VALUE);
+        }
+
+        @Override
+        public void onNext(List<ByteBuffer> item) {
+            if (overflowed || result.isDone()) {
+                return;
+            }
+            for (ByteBuffer bb : item) {
+                int rem = bb.remaining();
+                if (rem <= 0) {
+                    continue;
+                }
+                if (totalBytes + rem > maxBytes) {
+                    overflowed = true;
+                    if (subscription != null) {
+                        subscription.cancel();
+                    }
+                    result.completeExceptionally(new PeerResponseTooLargeException(maxBytes));
+                    return;
+                }
+                byte[] chunk = new byte[rem];
+                bb.get(chunk);
+                buffer.write(chunk, 0, rem);
+                totalBytes += rem;
+            }
+        }
+
+        @Override
+        public void onError(Throwable throwable) {
+            if (!overflowed) {
+                result.completeExceptionally(throwable);
+            }
+        }
+
+        @Override
+        public void onComplete() {
+            if (!overflowed) {
+                result.complete(buffer.toByteArray());
             }
         }
     }
@@ -690,19 +797,221 @@ public class HelperExecuteService {
 
     /**
      * Runs a function-port target on THIS daemon on behalf of a sibling (the far side of a cross-env
-     * call, entered from {@code OverlayPeerListener} on the overlay-bound peer endpoint). Deliberately
-     * the same {@link #executeLocal} the caller would have used had the target been in its own
-     * environment: crossing an environment boundary changes who runs the sub-process, not how.
+     * call, entered from {@code OverlayPeerListener} on the overlay-bound peer endpoint). Never trusts
+     * peer-supplied graph definitions, variable scopes, or transform directives: the authoritative
+     * workflow graph and variable scopes are loaded exclusively from the local {@link DeployedArtifactStore}.
      */
     public Object executeForPeer(Map<String, Object> executionContext, String targetNodeId,
                                  String portValue, Object payload, HelperJob caller) {
-        // The caller daemon stamped the source port type onto the forwarded nextNodeInputList
-        // (buildExecuteEc on its side). Recover it so executeLocal's rebuild does not wipe the
-        // stamp and reclassify FUNCTION-sourced thinking as an answer on this side.
-        ConnectionDetail detail = new ConnectionDetail(targetNodeId, portValue,
-                carriedSourcePortType(executionContext, targetNodeId));
-        return executeLocal(executionContext, detail, portValue, payload,
-                "peer:" + str(executionContext.get("workflowExecutionId")), caller);
+        if (!isValidPeerIdentifier(targetNodeId, 191)
+                || targetNodeId.contains(WorkflowGraph.DRAFT_MARKER)) {
+            throw new IllegalStateException("sub-process definition not deployed: Process_SubProc_"
+                    + StringUtils.defaultString(targetNodeId));
+        }
+        String bpmnProcessId = "Process_SubProc_" + targetNodeId;
+        String subDefId = sqsEngine.findLatestDefinitionId(bpmnProcessId);
+        if (subDefId == null) {
+            throw new IllegalStateException("sub-process definition not deployed: " + bpmnProcessId
+                    + " (the function-port target node is not deployed on this environment)");
+        }
+        ProcessDefinition subDef = sqsEngine.findProcessDefinition(subDefId);
+        String workflowId = resolveDeployedWorkflowIdForSubProcess(subDef);
+        if (StringUtils.isBlank(workflowId) || artifactStore == null) {
+            throw new IllegalStateException("deployed workflow graph not available for sub-process: "
+                    + bpmnProcessId);
+        }
+        DeployedArtifactStore.DeployedGraph deployedGraph = artifactStore.loadDeployedGraph(workflowId)
+                .orElseThrow(() -> new IllegalStateException(
+                        "deployed graph not found for workflow: " + workflowId));
+        NodeDto targetNode = deployedGraph.nodes() == null ? null : deployedGraph.nodes().stream()
+                .filter(n -> n != null && targetNodeId.equals(n.getId()))
+                .findFirst()
+                .orElse(null);
+        if (targetNode == null) {
+            throw new IllegalStateException("target node not in deployed graph: " + targetNodeId);
+        }
+        DeployedArtifactStore.VariableScopes scopes = artifactStore.loadDeployVariables(workflowId).orElse(null);
+        String safePortValue = sanitizePeerScalar(portValue, 128);
+        if (safePortValue == null) {
+            safePortValue = "";
+        }
+        String carriedTargetPort = sanitizePeerScalar(
+                carriedInboundField(executionContext, targetNodeId, "targetPortValue"), 128);
+        String resolvedTargetPort = (carriedTargetPort != null && targetNodeHasPort(targetNode, carriedTargetPort))
+                ? carriedTargetPort
+                : safePortValue;
+        String sourcePortType = sanitizePeerScalar(carriedSourcePortType(executionContext, targetNodeId), 64);
+        String callerNodeId = sanitizePeerScalar(
+                carriedInboundField(executionContext, targetNodeId, "nodeId"), 128);
+        String sourceNodeLabel = sanitizePeerScalar(
+                carriedInboundField(executionContext, targetNodeId, "sourceNodeLabel"), 256);
+        if (sourceNodeLabel == null) {
+            sourceNodeLabel = sanitizePeerScalar(callerNodeLabel(executionContext), 256);
+        }
+        String peerWfeId = sanitizePeerScalar(
+                executionContext == null ? null : str(executionContext.get("workflowExecutionId")), 128);
+        String parentMarker = "peer:" + (peerWfeId == null ? "" : peerWfeId);
+        String localEnvId = resolveLocalEnvId(executionContext);
+
+        Map<String, Object> inboundItem = new LinkedHashMap<>();
+        inboundItem.put("targetNodeId", targetNodeId);
+        inboundItem.put("targetPortValue", resolvedTargetPort);
+        inboundItem.put("portValue", safePortValue);
+        if (sourcePortType != null) {
+            inboundItem.put("sourcePortType", sourcePortType);
+        }
+        if (callerNodeId != null) {
+            inboundItem.put("nodeId", callerNodeId);
+        }
+        if (sourceNodeLabel != null) {
+            inboundItem.put("sourceNodeLabel", sourceNodeLabel);
+        }
+        inboundItem.put("value", payload);
+
+        Map<String, Object> localEc = new LinkedHashMap<>();
+        localEc.put("workflowId", workflowId);
+        localEc.put("envId", localEnvId);
+        localEc.put("currentNodeId", targetNodeId);
+        localEc.put("nextNodeInputList", List.of(inboundItem));
+        localEc.put(PEER_ORIGINATED_KEY, Boolean.TRUE);
+        localEc.put("peerOriginated", Boolean.TRUE);
+
+        String childWfeId = UUID.randomUUID().toString();
+        ExecutionContext childCtx = mapper.convertValue(localEc, ExecutionContext.class);
+        childCtx.setWorkflowExecutionId(childWfeId);
+        childCtx.setWorkflowId(workflowId);
+        childCtx.setEnvId(localEnvId);
+        childCtx.setNodes(deployedGraph.nodes());
+        childCtx.setEdges(deployedGraph.edges());
+        childCtx.setWorkflowVariables(scopes == null || scopes.globalParams() == null
+                ? new LinkedHashMap<>() : new LinkedHashMap<>(scopes.globalParams()));
+        childCtx.setProjectVariables(scopes == null || scopes.projectVariables() == null
+                ? new LinkedHashMap<>() : new LinkedHashMap<>(scopes.projectVariables()));
+        childCtx.createCurrentNode();
+
+        logExecute(safePortValue, "helper-execute.peer starting sub-pi bpmn={} workflowId={} targetNode={} child={}",
+                bpmnProcessId, workflowId, targetNodeId, childWfeId);
+
+        CompletableFuture<Map<String, Object>> completion =
+                subProcessRegistry.register(new SubProcessCompletionRegistry.SubPiLink(
+                        childWfeId, parentMarker, parentMarker, localEnvId, bpmnProcessId, null));
+        Map<String, Object> startVars = new LinkedHashMap<>(refOnlyVarBuilder.toEngineVariables(childCtx));
+        startVars.put(PEER_ORIGINATED_KEY, Boolean.TRUE);
+        try {
+            Thread current = Thread.currentThread();
+            ClassLoader prevCl = current.getContextClassLoader();
+            try {
+                current.setContextClassLoader(getClass().getClassLoader());
+                sqsEngine.startLatest(bpmnProcessId, childWfeId, startVars);
+            } finally {
+                current.setContextClassLoader(prevCl);
+            }
+            Map<String, Object> rawVars = awaitSubPi(completion, caller, childWfeId);
+            List<Object> aggregated = aggregateSubPiResult(rawVars, childWfeId, targetNodeId, safePortValue);
+            return aggregated.size() == 1 ? aggregated.get(0) : aggregated;
+        } catch (Exception ex) {
+            subProcessRegistry.cancel(childWfeId, ex.getMessage());
+            throw new IllegalStateException("peer sub-process failed: " + ex.getMessage(), ex);
+        }
+    }
+
+    private String resolveDeployedWorkflowIdForSubProcess(ProcessDefinition subDef) {
+        if (subDef == null || StringUtils.isBlank(subDef.getDeploymentId())) {
+            return null;
+        }
+        List<ProcessDefinition> defs = sqsEngine.findDeployedDefinitions(subDef.getDeploymentId());
+        if (defs != null) {
+            for (ProcessDefinition def : defs) {
+                if (def == null || def.getKey() == null) {
+                    continue;
+                }
+                String key = def.getKey();
+                if (key.startsWith("Process_") && !key.startsWith("Process_SubProc_")) {
+                    if (!WorkflowGraph.namespaceSuffixOf(key).isEmpty()) {
+                        return null;
+                    }
+                    return WorkflowGraph.workflowIdOf(key);
+                }
+            }
+        }
+        return null;
+    }
+
+    private String resolveLocalEnvId(Map<String, Object> fallbackPeerEc) {
+        if (configuredEnvId != null && !configuredEnvId.isBlank()) {
+            return configuredEnvId.trim();
+        }
+        String fallback = sanitizePeerScalar(
+                fallbackPeerEc == null ? null : str(fallbackPeerEc.get("envId")), 128);
+        return fallback == null ? "" : fallback;
+    }
+
+    private static boolean targetNodeHasPort(NodeDto node, String portValue) {
+        if (node == null || StringUtils.isBlank(portValue)) {
+            return false;
+        }
+        if (node.getData() == null) {
+            return true;
+        }
+        List<PortDto> ports = node.getData().getPorts();
+        if (ports == null || ports.isEmpty()) {
+            // Minimal test/synthetic node definitions may omit the port catalog while BPMN Process_SubProc_<id> is deployed.
+            return true;
+        }
+        for (PortDto p : ports) {
+            if (p != null && (portValue.equals(p.getValue())
+                    || portValue.equals(p.getName())
+                    || portValue.equals(p.getId()))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isValidPeerIdentifier(String value, int maxLen) {
+        if (value == null || value.isBlank() || value.length() > maxLen) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < 0x20 || c == 0x7F) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String sanitizePeerScalar(String raw, int maxLen) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || trimmed.length() > maxLen) {
+            return null;
+        }
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c < 0x20 || c == 0x7F) {
+                return null;
+            }
+        }
+        return trimmed;
+    }
+
+    private static String carriedInboundField(Map<String, Object> ec, String targetNodeId, String field) {
+        Object raw = ec == null ? null : ec.get("nextNodeInputList");
+        if (raw instanceof List<?> list) {
+            for (Object item : list) {
+                if (item instanceof Map<?, ?> m
+                        && (targetNodeId == null || targetNodeId.equals(str(m.get("targetNodeId"))))) {
+                    String val = str(m.get(field));
+                    if (!val.isBlank()) {
+                        return val;
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     private Object applyRequestTransforms(Map<String, Object> ec, String portValue, Object payload) {
@@ -868,6 +1177,41 @@ public class HelperExecuteService {
             return list.isEmpty();
         }
         return value instanceof String s && s.isBlank();
+    }
+
+    /**
+     * Minimal outbound context for cross-environment execute: sends only target routing and caller
+     * attribution metadata, never leaking the caller's own graph, variables, or transform directives.
+     */
+    private Map<String, Object> buildPeerOutboundEc(Map<String, Object> srcEc, ConnectionDetail detail,
+                                                    String portValue, Object payload, String targetEnvId) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        if (StringUtils.isNotBlank(targetEnvId)) {
+            out.put("envId", targetEnvId);
+        }
+        String parentWfeId = str(srcEc.get("workflowExecutionId"));
+        if (!parentWfeId.isBlank()) {
+            out.put("workflowExecutionId", parentWfeId);
+        }
+        out.put("currentNodeId", detail.targetNodeId());
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("targetNodeId", detail.targetNodeId());
+        item.put("targetPortValue", detail.targetPortValue());
+        item.put("portValue", portValue);
+        if (detail.sourcePortType() != null) {
+            item.put("sourcePortType", detail.sourcePortType());
+        }
+        String callerNodeId = str(srcEc.get("currentNodeId"));
+        if (!callerNodeId.isBlank()) {
+            item.put("nodeId", callerNodeId);
+        }
+        String callerLabel = callerNodeLabel(srcEc);
+        if (callerLabel != null) {
+            item.put("sourceNodeLabel", callerLabel);
+        }
+        item.put("value", payload);
+        out.put("nextNodeInputList", List.of(item));
+        return out;
     }
 
     private Map<String, Object> buildExecuteEc(Map<String, Object> srcEc, ConnectionDetail detail,
@@ -1147,11 +1491,22 @@ public class HelperExecuteService {
     }
 
     private String peerScheme() {
-        return meshPeerHttp != null && meshPeerHttp.meshCaPem() != null ? "https" : "http";
+        if (meshPeerHttp != null) {
+            if (meshPeerHttp.meshCaPem() == null) {
+                throw new CrossEnvCallException(ERROR_PEER_TLS_NOT_READY,
+                        "mesh TLS CA is not yet initialized");
+            }
+            return "https";
+        }
+        return "http";
     }
 
     private HttpClient peerHttp(String targetEnvId) {
-        if (meshPeerHttp != null && meshPeerHttp.meshCaPem() != null) {
+        if (meshPeerHttp != null) {
+            if (meshPeerHttp.meshCaPem() == null) {
+                throw new CrossEnvCallException(ERROR_PEER_TLS_NOT_READY,
+                        "mesh TLS CA is not yet initialized");
+            }
             return meshPeerHttp.clientFor(targetEnvId);
         }
         return overlayHttp;
@@ -1164,6 +1519,10 @@ public class HelperExecuteService {
 
     void setMeshPeerHttp(com.studioquack.sqs.channel.net.MeshPeerHttp http) {
         this.meshPeerHttp = http;
+    }
+
+    void setArtifactStore(DeployedArtifactStore store) {
+        this.artifactStore = store;
     }
 
     private record ConnectionDetail(String targetNodeId, String targetPortValue, String sourcePortType) {

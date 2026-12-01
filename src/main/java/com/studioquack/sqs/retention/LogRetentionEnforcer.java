@@ -3,16 +3,23 @@ package com.studioquack.sqs.retention;
 import com.studioquack.sqs.engine.SqsEngine;
 import com.studioquack.sqs.entitlement.EntitlementsHolder;
 import com.studioquack.sqs.entitlement.EnvironmentEntitlements;
+import com.studioquack.sqs.files.ClientFileStore;
+import com.studioquack.sqs.runtime.SubProcessCompletionRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Deletes a finished run's local history after the logs are confirmed stored and the run has been
@@ -78,6 +85,15 @@ public class LogRetentionEnforcer {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private ActivitiHistoryRetentionRepository activitiHistoryRetentionRepository;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ClientFileStore clientFileStore;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private SubProcessCompletionRegistry subProcessCompletionRegistry;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
+
     public LogRetentionEnforcer(ExecutionHistoryRetentionRepository retentionRepository,
                                 EntitlementsHolder entitlementsHolder,
                                 SqsEngine sqsEngine,
@@ -103,7 +119,6 @@ public class LogRetentionEnforcer {
      */
     @Scheduled(fixedDelayString = "${sqs.log-retention.disk.interval-ms:300000}",
             initialDelayString = "${sqs.log-retention.disk.interval-ms:300000}")
-    @Transactional
     public void enforceDiskWatermarkScheduled() {
         if (!enabled || !diskEnabled) {
             return;
@@ -116,7 +131,6 @@ public class LogRetentionEnforcer {
      * day-based window. When usage is still over the watermark after shedding everything safely
      * purgeable, it logs an actionable ALERT rather than deleting live/recent data.
      */
-    @Transactional
     public int enforceDiskWatermark() {
         // Disk-watermark shedding runs only when that sweep is enabled.
         if (!diskEnabled || !selfHosted()) {
@@ -169,7 +183,6 @@ public class LogRetentionEnforcer {
      */
     @Scheduled(fixedDelayString = "${sqs.log-retention.reported.interval-ms:300000}",
             initialDelayString = "${sqs.log-retention.reported.interval-ms:300000}")
-    @Transactional
     public void enforceReportedScheduled() {
         if (!enabled || reportedRegistry == null) {
             return;
@@ -179,9 +192,9 @@ public class LogRetentionEnforcer {
 
     /**
      * Hard-deletes the {@code execution_context} of acknowledged, fully-terminated runs. Returns rows
-     * purged (test/metric hook).
+     * purged (test/metric hook). Each table step runs in its own {@code REQUIRES_NEW} transaction so
+     * a satellite table fault never rolls back the primary purge.
      */
-    @Transactional
     public int enforceReportedPurge() {
         if (reportedRegistry == null) {
             return 0;
@@ -210,11 +223,12 @@ public class LogRetentionEnforcer {
         if (purgeable.isEmpty()) {
             return 0;
         }
+        Set<String> familyRunIds = expandFamilyRunIds(purgeable);
         int deleted = 0;
         try {
             for (int i = 0; i < purgeable.size(); i += DELETE_BATCH) {
                 List<String> batch = purgeable.subList(i, Math.min(i + DELETE_BATCH, purgeable.size()));
-                deleted += retentionRepository.deleteByWorkflowExecutionIdIn(batch);
+                deleted += inRequiresNew(() -> retentionRepository.deleteByWorkflowExecutionIdIn(batch));
                 purgeSubPiInvocations(batch, "reported");
                 purgeOperatorInputOverrides(batch, "reported");
             }
@@ -223,11 +237,12 @@ public class LogRetentionEnforcer {
             return 0;
         }
         int sandboxDeleted = purgeSandboxLogs(purgeable, "reported");
+        int filesDeleted = purgeClientFiles(familyRunIds, "reported");
         int historyDeleted = purgeActivitiHistory(purgeable, "reported");
         reportedRegistry.forget(purgeable);
         log.info("log-retention[reported]: purged {} execution_context row(s) + {} sandbox_log row(s) "
-                + "+ {} ACT_HI_PROCINST row(s) across {} BE-acked terminated run(s)",
-                deleted, sandboxDeleted, historyDeleted, purgeable.size());
+                + "+ {} client_file row(s) + {} ACT_HI_PROCINST row(s) across {} BE-acked terminated run(s)",
+                deleted, sandboxDeleted, filesDeleted, historyDeleted, purgeable.size());
         return deleted;
     }
 
@@ -238,8 +253,8 @@ public class LogRetentionEnforcer {
      */
     private int purgeTerminatedBefore(OffsetDateTime cutoffAt, String reason) {
         Date cutoff = Date.from(cutoffAt.toInstant());
-        List<String> candidateRuns =
-                retentionRepository.findDistinctWorkflowExecutionIdsCreatedBefore(cutoffAt);
+        List<String> candidateRuns = inRequiresNew(
+                () -> retentionRepository.findDistinctWorkflowExecutionIdsCreatedBefore(cutoffAt));
         if (candidateRuns.isEmpty()) {
             return 0;
         }
@@ -260,18 +275,23 @@ public class LogRetentionEnforcer {
                     reason, candidateRuns.size());
             return 0;
         }
+        Set<String> familyRunIds = expandFamilyRunIds(purgeableRuns);
         int deleted = 0;
         for (int i = 0; i < purgeableRuns.size(); i += DELETE_BATCH) {
             List<String> batch = purgeableRuns.subList(i, Math.min(i + DELETE_BATCH, purgeableRuns.size()));
-            deleted += retentionRepository.deleteByWorkflowExecutionIdIn(batch);
+            deleted += inRequiresNew(() -> retentionRepository.deleteByWorkflowExecutionIdIn(batch));
             purgeSubPiInvocations(batch, reason);
             purgeOperatorInputOverrides(batch, reason);
         }
         int sandboxDeleted = purgeSandboxLogs(purgeableRuns, reason);
+        int filesDeleted = purgeClientFiles(familyRunIds, reason);
         int historyDeleted = purgeActivitiHistory(purgeableRuns, reason);
+        if (reportedRegistry != null) {
+            reportedRegistry.forget(purgeableRuns);
+        }
         log.info("log-retention[{}]: purged {} execution_context row(s) + {} sandbox_log row(s) "
-                        + "+ {} ACT_HI_PROCINST row(s) across {} terminated run(s)",
-                reason, deleted, sandboxDeleted, historyDeleted, purgeableRuns.size());
+                        + "+ {} client_file row(s) + {} ACT_HI_PROCINST row(s) across {} terminated run(s)",
+                reason, deleted, sandboxDeleted, filesDeleted, historyDeleted, purgeableRuns.size());
         return deleted;
     }
 
@@ -290,11 +310,12 @@ public class LogRetentionEnforcer {
             int deleted = 0;
             for (int i = 0; i < purgeableRuns.size(); i += DELETE_BATCH) {
                 List<String> batch = purgeableRuns.subList(i, Math.min(i + DELETE_BATCH, purgeableRuns.size()));
-                List<String> instanceIds =
-                        activitiHistoryRetentionRepository.findProcessInstanceIdsByBusinessKeys(batch);
+                List<String> instanceIds = inRequiresNew(
+                        () -> activitiHistoryRetentionRepository.findProcessInstanceIdsByBusinessKeys(batch));
                 for (int j = 0; j < instanceIds.size(); j += DELETE_BATCH) {
-                    deleted += activitiHistoryRetentionRepository.deleteByProcessInstanceIds(
-                            instanceIds.subList(j, Math.min(j + DELETE_BATCH, instanceIds.size())));
+                    List<String> subBatch = instanceIds.subList(j, Math.min(j + DELETE_BATCH, instanceIds.size()));
+                    deleted += inRequiresNew(
+                            () -> activitiHistoryRetentionRepository.deleteByProcessInstanceIds(subBatch));
                 }
             }
             return deleted;
@@ -328,6 +349,60 @@ public class LogRetentionEnforcer {
     }
 
 
+    private <T> T inRequiresNew(Supplier<T> step) {
+        if (transactionManager == null) {
+            return step.get();
+        }
+        TransactionTemplate tpl = new TransactionTemplate(transactionManager);
+        tpl.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        return tpl.execute(status -> step.get());
+    }
+
+    private Set<String> expandFamilyRunIds(List<String> purgeableRuns) {
+        Set<String> out = new LinkedHashSet<>(purgeableRuns);
+        if (subProcessCompletionRegistry != null) {
+            for (String r : purgeableRuns) {
+                try {
+                    out.addAll(subProcessCompletionRegistry.familyRunIds(r));
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+        if (subPiInvocationRepository != null) {
+            for (String r : purgeableRuns) {
+                try {
+                    subPiInvocationRepository.findByParentExecutionIdOrderByIdAsc(r)
+                            .forEach(inv -> {
+                                if (inv != null && inv.getChildExecutionId() != null
+                                        && !inv.getChildExecutionId().isBlank()) {
+                                    out.add(inv.getChildExecutionId());
+                                }
+                            });
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+        return out;
+    }
+
+    private int purgeClientFiles(Set<String> runIds, String reason) {
+        if (!selfHosted() || clientFileStore == null || runIds == null || runIds.isEmpty()) {
+            return 0;
+        }
+        try {
+            List<String> allIds = new ArrayList<>(runIds);
+            int deleted = 0;
+            for (int i = 0; i < allIds.size(); i += DELETE_BATCH) {
+                List<String> batch = allIds.subList(i, Math.min(i + DELETE_BATCH, allIds.size()));
+                deleted += inRequiresNew(() -> clientFileStore.deleteRunScopes(batch));
+            }
+            return deleted;
+        } catch (RuntimeException e) {
+            log.warn("log-retention[{}]: client_file purge failed: {}", reason, e.toString());
+            return 0;
+        }
+    }
+
     private boolean selfHosted() {
         return reportedRegistry != null;
     }
@@ -345,7 +420,7 @@ public class LogRetentionEnforcer {
             int deleted = 0;
             for (int i = 0; i < purgeableRuns.size(); i += DELETE_BATCH) {
                 List<String> batch = purgeableRuns.subList(i, Math.min(i + DELETE_BATCH, purgeableRuns.size()));
-                deleted += sandboxLogRetentionRepository.deleteByWorkflowExecutionIdIn(batch);
+                deleted += inRequiresNew(() -> sandboxLogRetentionRepository.deleteByWorkflowExecutionIdIn(batch));
             }
             return deleted;
         } catch (RuntimeException e) {
@@ -364,7 +439,7 @@ public class LogRetentionEnforcer {
             return;
         }
         try {
-            int deleted = subPiInvocationRepository.deleteByParentOrChildExecutionIdIn(batch);
+            int deleted = inRequiresNew(() -> subPiInvocationRepository.deleteByParentOrChildExecutionIdIn(batch));
             log.debug("log-retention[{}]: purged {} sub_pi_invocation row(s) for {} run(s)",
                     reason, deleted, batch.size());
         } catch (RuntimeException e) {
@@ -384,7 +459,7 @@ public class LogRetentionEnforcer {
             return;
         }
         try {
-            long deleted = operatorInputOverrideRepository.deleteByWorkflowExecutionIdIn(batch);
+            long deleted = inRequiresNew(() -> operatorInputOverrideRepository.deleteByWorkflowExecutionIdIn(batch));
             log.debug("log-retention[{}]: purged {} operator_input_override row(s) for {} run(s)",
                     reason, deleted, batch.size());
         } catch (RuntimeException e) {

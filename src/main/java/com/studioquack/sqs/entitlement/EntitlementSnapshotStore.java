@@ -3,6 +3,7 @@ package com.studioquack.sqs.entitlement;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studioquack.sqs.channel.config.SqsChannelProperties;
 import com.studioquack.sqs.execution.crypto.ContextKeyProvider;
+import com.studioquack.sqs.secrets.OwnerOnlyFiles;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
@@ -12,12 +13,9 @@ import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.PosixFilePermission;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.Base64;
-import java.util.EnumSet;
 import java.util.Optional;
 
 /**
@@ -86,9 +84,8 @@ public class EntitlementSnapshotStore {
                     snapshot.apiKeyHashes().size());
             return;
         }
+        byte[] plaintext = null;
         try {
-            Files.createDirectories(file.getParent());
-            byte[] plaintext;
             if (appliedAt == null) {
                 plaintext = objectMapper.writeValueAsBytes(snapshot);
             } else {
@@ -108,21 +105,16 @@ public class EntitlementSnapshotStore {
             System.arraycopy(iv, 0, wire, 0, iv.length);
             System.arraycopy(ct, 0, wire, iv.length, ct.length);
 
-            // Atomic replace (same posture as KemIkmStore): write tmp → 0600 → move → 0600.
-            Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
-            Files.write(tmp, wire);
-            restrict(tmp);
-            try {
-                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
-                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
-            }
-            restrict(file);
+            OwnerOnlyFiles.writeAtomic(file, wire);
             log.info("entitlement-snapshot: sealed persist ok (apiKeyHashes count={})",
                     snapshot.apiKeyHashes().size());
         } catch (Exception e) {
             // Loud but non-throwing: sealed persist is best-effort relative to the live apply.
             log.warn("entitlement-snapshot: failed to seal snapshot to {} ({})", file, e.getMessage());
+        } finally {
+            if (plaintext != null) {
+                Arrays.fill(plaintext, (byte) 0);
+            }
         }
     }
 
@@ -225,20 +217,6 @@ public class EntitlementSnapshotStore {
         } catch (IllegalArgumentException e) {
             log.warn("entitlement-snapshot: context key is not valid Base64 — custody unavailable");
             return Optional.empty();
-        }
-    }
-
-    /** Best-effort owner-only mode ({@code 0600}); non-POSIX filesystems ignore. */
-    private static void restrict(Path f) {
-        try {
-            Files.setPosixFilePermissions(f, EnumSet.of(
-                    PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
-        } catch (UnsupportedOperationException | java.io.IOException ignore) {
-            try {
-                Files.setPosixFilePermissions(f, PosixFilePermissions.fromString("rw-------"));
-            } catch (Exception ignored) {
-                // Non-POSIX (Windows) — installer/ACL owns the data dir.
-            }
         }
     }
 }

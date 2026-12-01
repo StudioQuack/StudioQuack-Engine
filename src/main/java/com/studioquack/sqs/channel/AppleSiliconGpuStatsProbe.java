@@ -1,6 +1,8 @@
 package com.studioquack.sqs.channel;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -10,9 +12,9 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * The GPU of an Apple Silicon Mac, in the same wire shape as {@link NvidiaSmiGpuStatsProbe} (
- * {@code index, name, utilisation_pct}). The GPU shares system memory with the CPU, so no {@code mem_*} fields
- * are sent, exactly as for an NVIDIA GPU without dedicated VRAM.
+ * The GPU of an Apple Silicon Mac, in the same wire shape as {@link NvidiaSmiGpuStatsProbe}
+ * ({@code index, name, utilisation_pct}). The GPU shares system memory with the CPU, so no
+ * {@code mem_*} fields are sent, exactly as for an NVIDIA GPU without dedicated VRAM.
  */
 final class AppleSiliconGpuStatsProbe implements DefaultHeartbeatResourceProvider.GpuStatsProbe {
 
@@ -26,6 +28,7 @@ final class AppleSiliconGpuStatsProbe implements DefaultHeartbeatResourceProvide
     private static final long ABSENT_RETRY_MS = 600_000L;
     private static final long CHIP_TIMEOUT_MS = 10_000L;
     private static final long LOAD_TIMEOUT_MS = 3_000L;
+    private static final int STDOUT_CAP_BYTES = 512 * 1024;
 
     private String gpuName;
     private long nextNameLookupAtMs = 0L;
@@ -62,9 +65,10 @@ final class AppleSiliconGpuStatsProbe implements DefaultHeartbeatResourceProvide
     }
 
     /**
-     * Stdout of a short command, or null when it is missing, fails or overruns.
+     * Stdout of a short command drained concurrently on a bounded virtual reader thread before
+     * {@code waitFor(timeoutMs)}, or {@code null} when missing, failing, or timing out.
      */
-    private static String run(String[] command, long timeoutMs) {
+    static String run(String[] command, long timeoutMs) {
         Process process;
         try {
             process = new ProcessBuilder(command).redirectErrorStream(true).start();
@@ -72,17 +76,43 @@ final class AppleSiliconGpuStatsProbe implements DefaultHeartbeatResourceProvide
             return null;
         }
         try {
+            process.getOutputStream().close();
+        } catch (IOException ignored) {
+        }
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        Thread reader = Thread.ofVirtual().name("apple-gpu-drain").start(() -> {
+            byte[] chunk = new byte[8192];
+            int n;
+            try (InputStream in = process.getInputStream()) {
+                while ((n = in.read(chunk)) != -1) {
+                    synchronized (buf) {
+                        if (buf.size() < STDOUT_CAP_BYTES) {
+                            buf.write(chunk, 0, Math.min(n, STDOUT_CAP_BYTES - buf.size()));
+                        }
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        });
+        try {
             if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
                 process.destroyForcibly();
+                reader.join(1_000L);
                 return null;
             }
-            String out = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            return process.exitValue() == 0 ? out : null;
+            reader.join(1_000L);
+            if (process.exitValue() != 0) {
+                return null;
+            }
+            synchronized (buf) {
+                return buf.toString(StandardCharsets.UTF_8);
+            }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             process.destroyForcibly();
             return null;
-        } catch (IOException | RuntimeException failed) {
+        } catch (RuntimeException failed) {
+            process.destroyForcibly();
             return null;
         }
     }

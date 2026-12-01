@@ -66,9 +66,14 @@ class UninstallServiceEnrollmentTest {
         UninstallService.UninstallSummary summary = service.purge(false);
 
         assertFalse(Files.exists(enrollment), "live enrollment.properties must be gone");
-        assertTrue(Files.exists(config.resolve("enrollment.properties.uninstalled")));
-        assertTrue(Files.readString(config.resolve("enrollment.properties.uninstalled"))
-                .contains("INVALIDATED by uninstall"));
+        Path tombstone = config.resolve("enrollment.properties.uninstalled");
+        assertTrue(Files.exists(tombstone));
+        String tombstoneText = Files.readString(tombstone);
+        assertTrue(tombstoneText.startsWith("# INVALIDATED uninstalledAt="), tombstoneText);
+        assertTrue(tombstoneText.contains("INVALIDATED by uninstall"));
+        assertFalse(tombstoneText.contains("secret"), "raw enrollment bearer must be stripped from tombstone");
+        assertFalse(tombstoneText.contains("sqs.channel.bearer"), tombstoneText);
+        assertTrue(UninstallService.SANDBOX_LABELS.contains("studioquack.sqs.temporary"));
         assertFalse(Files.exists(channel), "channel data dir must be cleared");
         assertTrue(summary.notes().stream().anyMatch(n -> n.contains("enrollment config invalidated")));
     }

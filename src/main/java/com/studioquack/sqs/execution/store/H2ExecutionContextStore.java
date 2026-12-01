@@ -12,6 +12,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
@@ -43,11 +44,13 @@ public class H2ExecutionContextStore implements ExecutionContextStore {
      * written fine. Bounded headroom instead of unlimited so a true runaway still fails fast.
      */
     private static final int MAX_CONTEXT_STRING_LENGTH = 250_000_000;
+    private static final int REVISION_LOCK_STRIPES = 64;
 
     private final ExecutionContextRepository repository;
     private final ObjectMapper objectMapper;
     private final ExecutionContextCrypto crypto;
     private final SubPiInvocationRepository subPiInvocationRepository;
+    private final Object[] revisionLocks;
 
     /** Test / slice constructor — sub-PI index is a no-op when the repository is absent. */
     public H2ExecutionContextStore(ExecutionContextRepository repository,
@@ -70,6 +73,15 @@ public class H2ExecutionContextStore implements ExecutionContextStore {
                 .build());
         this.crypto = crypto;
         this.subPiInvocationRepository = subPiInvocationRepository;
+        this.revisionLocks = new Object[REVISION_LOCK_STRIPES];
+        for (int i = 0; i < REVISION_LOCK_STRIPES; i++) {
+            this.revisionLocks[i] = new Object();
+        }
+    }
+
+    private Object revisionLockFor(String executionId, String bpmnFlowNodeId) {
+        int h = (StringUtils.defaultString(executionId) + "|" + StringUtils.defaultString(bpmnFlowNodeId)).hashCode();
+        return revisionLocks[(h & 0x7fffffff) % REVISION_LOCK_STRIPES];
     }
 
     @Override
@@ -85,30 +97,36 @@ public class H2ExecutionContextStore implements ExecutionContextStore {
         String nodeRefId = REF_PREFIX + NanoIdUtils.randomNanoId();
         String executionId = ctx.getWorkflowExecutionId();
         String bpmnFlowNodeId = ctx.getCurrentNodeIdSafe();
-        long revision = repository.countByExecutionIdAndBpmnFlowNodeId(executionId, bpmnFlowNodeId);
 
         List<InOutValueDto> inputList = ctx.getCurrentNode() == null
                 ? null : ctx.getCurrentNode().getInputList();
+        String sealedInputs = sealListToJson(inputList, nodeRefId);
+        String sealedOutputs = sealListToJson(new ArrayList<>(), nodeRefId);
+        String sealedBlob = sealMapToJson(toContextBlob(ctx), nodeRefId);
 
-        OffsetDateTime now = OffsetDateTime.now();
-        ExecutionContextEntity entity = ExecutionContextEntity.builder()
-                .nodeRefId(nodeRefId)
-                .executionId(executionId)
-                .workflowExecutionId(ctx.getWorkflowExecutionId())
-                .bpmnFlowNodeId(bpmnFlowNodeId)
-                .envId(ctx.getEnvId())
-                .ownerId(ctx.getUserId())
-                .workflowId(ctx.getWorkflowId())
-                .revision(revision)
-                .status(STATUS_RUNNING)
-                .inputsJson(sealListToJson(inputList, nodeRefId))
-                .outputsJson(sealListToJson(new ArrayList<>(), nodeRefId))
-                .contextBlobJson(sealMapToJson(toContextBlob(ctx), nodeRefId))
-                .jobKey(jobKey)
-                .cdate(now)
-                .udate(now)
-                .build();
-        repository.save(entity);
+        long revision;
+        synchronized (revisionLockFor(executionId, bpmnFlowNodeId)) {
+            revision = repository.findMaxRevision(executionId, bpmnFlowNodeId) + 1L;
+            OffsetDateTime now = OffsetDateTime.now();
+            ExecutionContextEntity entity = ExecutionContextEntity.builder()
+                    .nodeRefId(nodeRefId)
+                    .executionId(executionId)
+                    .workflowExecutionId(ctx.getWorkflowExecutionId())
+                    .bpmnFlowNodeId(bpmnFlowNodeId)
+                    .envId(ctx.getEnvId())
+                    .ownerId(ctx.getUserId())
+                    .workflowId(ctx.getWorkflowId())
+                    .revision(revision)
+                    .status(STATUS_RUNNING)
+                    .inputsJson(sealedInputs)
+                    .outputsJson(sealedOutputs)
+                    .contextBlobJson(sealedBlob)
+                    .jobKey(jobKey)
+                    .cdate(now)
+                    .udate(now)
+                    .build();
+            repository.save(entity);
+        }
         log.debug("Snapshotted execution context: executionId={} nodeRefId={} revision={}",
                 executionId, nodeRefId, revision);
 
@@ -126,7 +144,10 @@ public class H2ExecutionContextStore implements ExecutionContextStore {
         if (ref == null || ref.getCurrentNodeRefId() == null) {
             return Optional.empty();
         }
-        return repository.findByNodeRefId(ref.getCurrentNodeRefId()).map(this::rehydrate);
+        String expectedExecutionId = expectedExecutionIdOf(ref);
+        return repository.findByNodeRefId(ref.getCurrentNodeRefId())
+                .filter(doc -> verifyRowOwnership(doc, expectedExecutionId, "loadByRef"))
+                .map(this::rehydrate);
     }
 
     @Override
@@ -136,7 +157,7 @@ public class H2ExecutionContextStore implements ExecutionContextStore {
         }
         // The seed row is the run's first snapshot (start-run); every dispatch row of the same
         // run orders after it. REF-ONLY: only the tiny handle is rebuilt, the blob stays sealed.
-        return repository.findFirstByExecutionIdOrderByCdateAscRevisionAsc(executionId)
+        return repository.findFirstByExecutionIdOrderByCdateAscRevisionAscNodeRefIdAsc(executionId)
                 .map(row -> ProcessContextRef.builder()
                         .executionId(row.getExecutionId())
                         .workflowExecutionId(row.getWorkflowExecutionId())
@@ -151,9 +172,9 @@ public class H2ExecutionContextStore implements ExecutionContextStore {
         if (ref == null || StringUtils.isBlank(ref.getExecutionId()) || StringUtils.isBlank(currentNodeId)) {
             return new ArrayList<>();
         }
-        // revision ASC → latest attempt's value wins per binding key (retry idempotency).
+        // revision ASC, cdate ASC, nodeRefId ASC → deterministic latest-wins per binding key.
         List<ExecutionContextEntity> attempts =
-                repository.findByExecutionIdOrderByRevisionAsc(ref.getExecutionId());
+                repository.findByExecutionIdOrderByRevisionAscCdateAscNodeRefIdAsc(ref.getExecutionId());
         if (attempts == null || attempts.isEmpty()) {
             return new ArrayList<>();
         }
@@ -216,7 +237,8 @@ public class H2ExecutionContextStore implements ExecutionContextStore {
         if (StringUtils.isBlank(executionId)) {
             return grouped;
         }
-        List<ExecutionContextEntity> attempts = repository.findByExecutionIdOrderByRevisionAsc(executionId);
+        List<ExecutionContextEntity> attempts =
+                repository.findByExecutionIdOrderByRevisionAscCdateAscNodeRefIdAsc(executionId);
         if (attempts == null || attempts.isEmpty()) {
             return grouped;
         }
@@ -248,12 +270,61 @@ public class H2ExecutionContextStore implements ExecutionContextStore {
         if (ref == null || ref.getCurrentNodeRefId() == null) {
             return;
         }
+        String expectedExecutionId = expectedExecutionIdOf(ref);
         repository.findByNodeRefId(ref.getCurrentNodeRefId()).ifPresent(doc -> {
+            if (!verifyRowOwnership(doc, expectedExecutionId, "saveOutputs")) {
+                throw new SecurityException(
+                        "execution_context ownership mismatch on saveOutputs for nodeRefId=" + doc.getNodeRefId());
+            }
             doc.setOutputsJson(sealListToJson(outputs, doc.getNodeRefId()));
             doc.setStatus(STATUS_COMPLETED);
             doc.setUdate(OffsetDateTime.now());
             repository.save(doc);
         });
+    }
+
+    @Override
+    @Transactional
+    public int purgeNonSeedRowsForReplay(String executionId, String keepSeedNodeRefId) {
+        if (StringUtils.isBlank(executionId)) {
+            return 0;
+        }
+        if (StringUtils.isBlank(keepSeedNodeRefId)) {
+            return repository.deleteByExecutionId(executionId);
+        }
+        int deleted = repository.deleteByExecutionIdAndNodeRefIdNot(executionId, keepSeedNodeRefId);
+        repository.findByNodeRefId(keepSeedNodeRefId).ifPresent(seedDoc -> {
+            if (executionId.equals(seedDoc.getExecutionId())) {
+                seedDoc.setOutputsJson(sealListToJson(new ArrayList<>(), seedDoc.getNodeRefId()));
+                seedDoc.setStatus(STATUS_RUNNING);
+                seedDoc.setUdate(OffsetDateTime.now());
+                repository.save(seedDoc);
+            }
+        });
+        return deleted;
+    }
+
+    private static String expectedExecutionIdOf(ProcessContextRef ref) {
+        if (ref == null) {
+            return null;
+        }
+        return StringUtils.defaultIfBlank(ref.getExecutionId(), ref.getWorkflowExecutionId());
+    }
+
+    private static boolean verifyRowOwnership(ExecutionContextEntity doc,
+                                              String expectedExecutionId,
+                                              String op) {
+        if (doc == null) {
+            return false;
+        }
+        if (StringUtils.isNotBlank(expectedExecutionId)
+                && StringUtils.isNotBlank(doc.getExecutionId())
+                && !expectedExecutionId.equals(doc.getExecutionId())) {
+            log.warn("execution_context ownership mismatch on {}: nodeRefId={} expectedExec={} actualExec={}",
+                    op, doc.getNodeRefId(), expectedExecutionId, doc.getExecutionId());
+            return false;
+        }
+        return true;
     }
 
     @Override

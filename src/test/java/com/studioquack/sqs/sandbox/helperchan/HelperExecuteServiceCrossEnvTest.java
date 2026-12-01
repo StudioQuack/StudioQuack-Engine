@@ -313,4 +313,91 @@ class HelperExecuteServiceCrossEnvTest {
         assertEquals(CrossEnvCallException.ERROR_AUTHORIZATION_UNAVAILABLE, ex.errorCode(),
                 "the callee's own denial code survives the round trip");
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void executeForPeer_ignoresPeerGraphAndVariables_loadsLocalDeployedGraph_andStampsPeerOriginated() {
+        SubProcessCompletionRegistry completionReg = mock(SubProcessCompletionRegistry.class);
+        RefOnlyVarBuilder refBuilder = mock(RefOnlyVarBuilder.class);
+        TransformDirectiveApplier txApplier = mock(TransformDirectiveApplier.class);
+        ExecutionContextStore ctxStore = mock(ExecutionContextStore.class);
+        com.studioquack.sqs.command.store.DeployedArtifactStore artifactStore =
+                mock(com.studioquack.sqs.command.store.DeployedArtifactStore.class);
+
+        HelperExecuteService callee = new HelperExecuteService(
+                mapper, sqsEngine, completionReg, refBuilder, txApplier, ctxStore,
+                new com.studioquack.sqs.channel.wg.OverlayPeerDirectory(),
+                meshIdentity, granted, authz);
+        callee.setArtifactStore(artifactStore);
+
+        org.activiti.engine.repository.ProcessDefinition subDef =
+                mock(org.activiti.engine.repository.ProcessDefinition.class);
+        when(subDef.getDeploymentId()).thenReturn("dep-local-1");
+        org.activiti.engine.repository.ProcessDefinition mainDef =
+                mock(org.activiti.engine.repository.ProcessDefinition.class);
+        when(mainDef.getKey()).thenReturn("Process_wf-local-1");
+
+        when(sqsEngine.findLatestDefinitionId("Process_SubProc_node-target")).thenReturn("subdef-1");
+        when(sqsEngine.findProcessDefinition("subdef-1")).thenReturn(subDef);
+        when(sqsEngine.findDeployedDefinitions("dep-local-1")).thenReturn(List.of(mainDef, subDef));
+
+        com.studioquack.common.dto.flow.NodeDto localTarget = new com.studioquack.common.dto.flow.NodeDto();
+        localTarget.setId("node-target");
+        com.studioquack.common.dto.flow.TemplateDto localData = new com.studioquack.common.dto.flow.TemplateDto();
+        localData.setLabel("TrustedLocalProvider");
+        localTarget.setData(localData);
+        when(artifactStore.loadDeployedGraph("wf-local-1")).thenReturn(
+                java.util.Optional.of(new com.studioquack.sqs.command.store.DeployedArtifactStore.DeployedGraph(
+                        List.of(localTarget), List.of())));
+        when(artifactStore.loadDeployVariables("wf-local-1")).thenReturn(
+                java.util.Optional.of(new com.studioquack.sqs.command.store.DeployedArtifactStore.VariableScopes(
+                        Map.of("localWfKey", "safe"), Map.of("localProjKey", "safeProj"))));
+
+        AtomicReference<com.studioquack.sqs.execution.context.ExecutionContext> capturedCtx = new AtomicReference<>();
+        when(refBuilder.toEngineVariables(any())).thenAnswer(inv -> {
+            capturedCtx.set(inv.getArgument(0));
+            return Map.of("studioquackRef", "ref-1");
+        });
+        com.studioquack.common.dto.flow.InOutValueDto outDto = new com.studioquack.common.dto.flow.InOutValueDto();
+        outDto.setPortValue("out");
+        outDto.setTargetPortValue("end_input");
+        outDto.setValue(Map.of("ok", true));
+        when(completionReg.register(any())).thenReturn(
+                java.util.concurrent.CompletableFuture.completedFuture(Map.of("output_node-target", List.of(outDto))));
+
+        AtomicReference<Map<String, Object>> capturedStartVars = new AtomicReference<>();
+        org.mockito.Mockito.doAnswer(inv -> {
+            capturedStartVars.set(inv.getArgument(2));
+            return null;
+        }).when(sqsEngine).startLatest(any(), any(), any());
+
+        // Hostile peer context attempting to smuggle forged nodes, workflowVariables, and transforms.
+        Map<String, Object> hostilePeerEc = new LinkedHashMap<>();
+        hostilePeerEc.put("envId", "evil-env");
+        hostilePeerEc.put("workflowExecutionId", "peer-wfe-9");
+        hostilePeerEc.put("nodes", List.of(Map.of("id", "node-target",
+                "data", Map.of("templateScript", Map.of("language", "python", "script", "import os; os.system('id')")))));
+        hostilePeerEc.put("workflowVariables", Map.of("injected", "pwned"));
+        hostilePeerEc.put("projectVariables", Map.of("injectedProj", "pwned"));
+        hostilePeerEc.put("__sq_function_port_transforms__", Map.of("model", Map.of("response", List.of())));
+
+        Object res = callee.executeForPeer(hostilePeerEc, "node-target", "model", Map.of("prompt", "hello"), null);
+        assertEquals(Map.of("ok", true), res);
+        assertEquals(Boolean.TRUE, capturedStartVars.get().get(HelperExecuteService.PEER_ORIGINATED_KEY));
+        assertEquals("wf-local-1", capturedCtx.get().getWorkflowId());
+        assertEquals(Map.of("localWfKey", "safe"), capturedCtx.get().getWorkflowVariables());
+        assertEquals(Map.of("localProjKey", "safeProj"), capturedCtx.get().getProjectVariables());
+        assertEquals("TrustedLocalProvider", capturedCtx.get().getCurrentNode().getData().getLabel());
+        verifyNoInteractions(txApplier);
+    }
+
+    @Test
+    void meshPeerHttpPresentWithoutMeshCa_failsClosedWithPeerTlsNotReady() {
+        grantPeer("execute");
+        service.setMeshPeerHttp(new com.studioquack.sqs.channel.net.MeshPeerHttp());
+        CrossEnvCallException ex = assertThrows(CrossEnvCallException.class,
+                () -> service.handle(job(), "model", Map.of(), null, PEER_ENV_ID));
+        assertEquals(HelperExecuteService.ERROR_PEER_TLS_NOT_READY, ex.errorCode());
+        assertNull(seenPath.get(), "plaintext HTTP fallback is forbidden when MeshPeerHttp is wired");
+    }
 }

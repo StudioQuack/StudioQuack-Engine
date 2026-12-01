@@ -172,7 +172,9 @@ public class SandboxWebhookNodeInvoker implements WebhookNodeInvoker {
                         StatefulCaps.uncapped(),
                         BuiltinNodeLibraryManager.INSTANCE_ID, null, null, (Map<String, String>) null);
             } else {
-                res = statefulInstances.start(envId, job.ociImageRef(), true, StatefulCaps.uncapped());
+                // User custom OCI images run under job-declared or default caps; uncapped is strictly reserved
+                // for the built-in node library above.
+                res = statefulInstances.start(envId, job.ociImageRef(), true, StatefulCaps.fromJobOrDefaults(job));
             }
         } catch (RuntimeException e) {
             log.warn("webhook-ingress: cold start threw for ref='{}': {}", job.ociImageRef(), e.toString());

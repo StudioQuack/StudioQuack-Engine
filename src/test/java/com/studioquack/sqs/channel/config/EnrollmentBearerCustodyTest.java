@@ -197,6 +197,33 @@ class EnrollmentBearerCustodyTest {
         assertTrue(ikm.load().isEmpty(), "a new plaintext bearer discards the deactivated kemIkm");
     }
 
+    @Test
+    void degradedMarker_isSaltedV2_upgradesLegacyOnce_andIsDeletedWhenSealedCustodyActives() throws Exception {
+        Path marker = dataDir.resolve("enrollment").resolve("installer-bearer.sha256");
+        Files.createDirectories(marker.getParent());
+        String rawSha256 = java.util.HexFormat.of().formatHex(
+                java.security.MessageDigest.getInstance("SHA-256").digest(BEARER.getBytes(StandardCharsets.UTF_8)));
+        // Simulate pre-upgrade unsalted marker on disk.
+        Files.writeString(marker, rawSha256);
+        com.studioquack.sqs.channel.KemIkmStore ikm = com.studioquack.sqs.channel.KemIkmStore.under(dataDir);
+        ikm.save(new byte[]{9, 8, 7, 6});
+
+        // First upgrade boot without OS custody: legacy marker accepted once, rewritten to salted v2.
+        SqsChannelProperties degraded = props(ENV_A, BEARER);
+        new EnrollmentBearerCustody(degraded, custody(new UnavailableSecretManager(), degraded),
+                new MockEnvironment(), List.of()).migrateOrLoad();
+        assertTrue(ikm.load().isPresent(), "legacy matching marker must not reset identity on upgrade");
+        String upgradedMarker = Files.readString(marker).trim();
+        assertTrue(upgradedMarker.startsWith(EnrollmentBearerCustody.MARKER_V2_PREFIX), upgradedMarker);
+        assertFalse(upgradedMarker.contains(rawSha256), "raw SHA-256(bearer) IKM must never remain on disk");
+
+        // Once OS custody becomes available, leftover installer-bearer.sha256 is deleted.
+        SqsChannelProperties withCustody = props(ENV_A, BEARER);
+        new EnrollmentBearerCustody(withCustody, custody(new InMemorySecretManager(), withCustody),
+                new MockEnvironment(), List.of()).migrateOrLoad();
+        assertFalse(Files.exists(marker), "degraded marker must be deleted once sealed custody is active");
+    }
+
     // --- helpers ------------------------------------------------------------------------------
 
     private Path enrollmentProps(String... lines) throws Exception {

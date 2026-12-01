@@ -188,10 +188,98 @@ public final class HelperJob {
 
     /** Per-job helper-log list cap (PRO-Q-08). */
     public static final int MAX_LOGS = 256;
+    /** Per-job metric entry and byte caps. */
+    public static final int MAX_METRICS = 1024;
+    static final long MAX_METRICS_BYTES = 1024L * 1024L;
+    /** Per-job dispatch entry and byte caps. */
+    public static final int MAX_DISPATCH = 256;
+    static final long MAX_DISPATCH_BYTES = 4L * 1024L * 1024L;
+    /** Per-job BPMN throw/correlate event cap. */
+    public static final int MAX_BPMN_EVENTS = 64;
     static final int MAX_LOG_KEYS = 16;
     static final int MAX_LOG_DEPTH = 3;
     static final int MAX_LOG_STRING_CHARS = 4096;
     static final int MAX_LOG_LIST_ITEMS = 16;
+
+    private final AtomicLong metricsBytes = new AtomicLong();
+    private final AtomicLong dispatchBytes = new AtomicLong();
+    private final AtomicInteger bpmnEvents = new AtomicInteger();
+
+    /**
+     * Acquires one BPMN helper event slot ({@code escalate}/{@code signal}/{@code message}) up to
+     * {@link #MAX_BPMN_EVENTS}.
+     */
+    public boolean tryAcquireBpmnEventSlot() {
+        while (true) {
+            int cur = bpmnEvents.get();
+            if (cur >= MAX_BPMN_EVENTS) {
+                return false;
+            }
+            if (bpmnEvents.compareAndSet(cur, cur + 1)) {
+                return true;
+            }
+        }
+    }
+
+    /** Appends one redacted metric map if within item and memory bounds. */
+    public boolean tryAppendMetric(Map<String, Object> entry) {
+        if (entry == null) {
+            return false;
+        }
+        long approx = estimateObjectBytes(entry, 0);
+        synchronized (metrics) {
+            if (metrics.size() >= MAX_METRICS || metricsBytes.get() + approx > MAX_METRICS_BYTES) {
+                return false;
+            }
+            metrics.add(entry);
+            metricsBytes.addAndGet(approx);
+            return true;
+        }
+    }
+
+    /** Appends one dispatch echo map if within item and memory bounds. */
+    public boolean tryAppendDispatch(Map<String, Object> entry) {
+        if (entry == null) {
+            return false;
+        }
+        long approx = estimateObjectBytes(entry, 0);
+        synchronized (dispatch) {
+            if (dispatch.size() >= MAX_DISPATCH || dispatchBytes.get() + approx > MAX_DISPATCH_BYTES) {
+                return false;
+            }
+            dispatch.add(entry);
+            dispatchBytes.addAndGet(approx);
+            return true;
+        }
+    }
+
+    private static long estimateObjectBytes(Object v, int depth) {
+        if (v == null || depth > 8) {
+            return 8L;
+        }
+        if (v instanceof String s) {
+            return 16L + (long) s.length() * 2L;
+        }
+        if (v instanceof Number || v instanceof Boolean) {
+            return 16L;
+        }
+        if (v instanceof Map<?, ?> m) {
+            long sum = 32L;
+            for (Map.Entry<?, ?> e : m.entrySet()) {
+                sum += estimateObjectBytes(e.getKey(), depth + 1)
+                        + estimateObjectBytes(e.getValue(), depth + 1);
+            }
+            return sum;
+        }
+        if (v instanceof List<?> list) {
+            long sum = 24L;
+            for (Object item : list) {
+                sum += estimateObjectBytes(item, depth + 1);
+            }
+            return sum;
+        }
+        return 32L + String.valueOf(v).length() * 2L;
+    }
 
     /**
      * Clamps and appends one helper log. Returns {@code false} when the job is at

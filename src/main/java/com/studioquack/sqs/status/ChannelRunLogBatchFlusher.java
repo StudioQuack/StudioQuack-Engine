@@ -5,15 +5,20 @@ import com.studioquack.sqs.channel.ChannelHttp;
 import com.studioquack.sqs.channel.ChannelHttpClients;
 import com.studioquack.sqs.channel.OutboundBaseHolder;
 import com.studioquack.sqs.channel.config.SqsChannelProperties;
+import com.studioquack.sqs.files.ClientFileStore;
+import com.studioquack.sqs.files.FileAccessScope;
 import com.studioquack.sqs.runtime.SubProcessCompletionRegistry;
 import com.studioquack.sqs.status.log.SandboxLogEntity;
+import com.studioquack.sqs.status.log.SandboxLogFileHydrator;
 import com.studioquack.sqs.status.log.SandboxLogRepository;
 import com.studioquack.sqs.status.log.SandboxLogRowMapper;
 import com.studioquack.sqs.status.log.SandboxLogWireRow;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Component;
 
 import java.net.URLEncoder;
@@ -40,6 +45,9 @@ public class ChannelRunLogBatchFlusher implements RunLogBatchFlusher {
 
     /** Rows per POST — matches control-plane batch row cap. */
     static final int CHUNK_SIZE = SandboxLogIngestLimits.MAX_BATCH_ROWS;
+
+    /** Rows fetched and hydrated per DB page so multi-thousand-node runs never OOM in heap. */
+    static final int HYDRATE_PAGE_SIZE = 100;
 
     /** Per-chunk POST budget: generous, because a chunk may carry multi-MB hydrated file bytes. */
     private static final Duration CHUNK_TIMEOUT = Duration.ofSeconds(60);
@@ -82,6 +90,9 @@ public class ChannelRunLogBatchFlusher implements RunLogBatchFlusher {
     /** Null in unit tests that construct this flusher by hand. */
     private volatile com.studioquack.sqs.engine.halt.ExecutionHaltGuard executionHaltGuard;
 
+    @Autowired(required = false)
+    private ClientFileStore clientFileStore;
+
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setExecutionHaltGuard(com.studioquack.sqs.engine.halt.ExecutionHaltGuard executionHaltGuard) {
         this.executionHaltGuard = executionHaltGuard;
@@ -98,43 +109,82 @@ public class ChannelRunLogBatchFlusher implements RunLogBatchFlusher {
             return true;
         }
         try {
-            List<SandboxLogEntity> entities =
-                    repository.findByWorkflowExecutionIdOrderByCdateAsc(workflowExecutionId);
-            // HYDRATE: this is the ONE shipment the control plane persists (and spills to stored
-            // files for the Monitoring download). The on-demand run-logs pull stays REF_ONLY.
-            List<SandboxLogWireRow> rows =
-                    rowMapper.toWireRows(entities, SandboxLogRowMapper.FileMode.HYDRATE);
-            if (rows.isEmpty()) {
-                log.debug("run-log-batch[channel]: no buffered rows for run={} — nothing to flush",
-                        workflowExecutionId);
-                return true;
-            }
-            // Sub-PI re-key (parity with ChannelSandboxLogCallback's STREAM path): a function-port
-            // child runs under a fresh id the control plane never registered, so posting under it
-            // 404s (Error_RunNotFound) and the provider node's logs never land. Rows stay buffered
-            // under the child id locally; only the POST target moves to the top-level run.
             String reportRunId = resolveReportRunId(workflowExecutionId);
             String url = outboundBaseHolder.currentEnvironmentBase(props.environmentBase(backendBaseUrl))
                     + "/runs/" + URLEncoder.encode(reportRunId, StandardCharsets.UTF_8)
                     + "/sandbox-logs/batch";
-            if (!reportRunId.equals(workflowExecutionId)) {
-                log.info("run-log-batch[channel]: run={} is a sub-PI child — posting {} row(s) under top-level run={}",
-                        workflowExecutionId, rows.size(), reportRunId);
-            }
-            List<List<SandboxLogWireRow>> chunks = partitionByBudget(rows);
-            int chunkIndex = 0;
-            for (List<SandboxLogWireRow> chunk : chunks) {
-                chunkIndex++;
-                if (!postChunk(url, reportRunId, chunk)) {
-                    log.warn("run-log-batch[channel]: run={} NOT fully flushed ({} row(s) buffered, "
-                                    + "failed at chunk {}/{}) — rows retained locally; run stays out of "
-                                    + "the reported-purge sweep",
-                            workflowExecutionId, rows.size(), chunkIndex, chunks.size());
-                    return false;
+            FileAccessScope fileScope = clientFileStore != null
+                    ? clientFileStore.buildAccessScope(workflowExecutionId, null)
+                    : null;
+
+            List<SandboxLogEntity> firstPage = repository.findPageByWorkflowExecutionId(
+                    workflowExecutionId, PageRequest.of(0, HYDRATE_PAGE_SIZE));
+            boolean useLegacyFallback = (firstPage == null || firstPage.isEmpty());
+            List<SandboxLogEntity> legacyAll = null;
+            if (useLegacyFallback) {
+                legacyAll = repository.findByWorkflowExecutionIdOrderByCdateAsc(workflowExecutionId);
+                if (legacyAll == null || legacyAll.isEmpty()) {
+                    log.debug("run-log-batch[channel]: no buffered rows for run={} — nothing to flush",
+                            workflowExecutionId);
+                    return true;
                 }
             }
-            log.info("run-log-batch[channel] run={} flushed {} row(s) in {} chunk(s)",
-                    workflowExecutionId, rows.size(), chunks.size());
+
+            int totalRows = 0;
+            int totalChunks = 0;
+            int page = 0;
+            while (true) {
+                final List<SandboxLogEntity> pageEntities;
+                if (useLegacyFallback) {
+                    int from = page * HYDRATE_PAGE_SIZE;
+                    if (from >= legacyAll.size()) {
+                        break;
+                    }
+                    pageEntities = legacyAll.subList(from, Math.min(from + HYDRATE_PAGE_SIZE, legacyAll.size()));
+                } else {
+                    pageEntities = page == 0
+                            ? firstPage
+                            : repository.findPageByWorkflowExecutionId(
+                                    workflowExecutionId, PageRequest.of(page, HYDRATE_PAGE_SIZE));
+                    if (pageEntities == null || pageEntities.isEmpty()) {
+                        break;
+                    }
+                }
+                page++;
+
+                List<SandboxLogWireRow> rows = FileAccessScope.withScope(fileScope, () ->
+                        SandboxLogFileHydrator.withBatchBudget(
+                                SandboxLogFileHydrator.MAX_BATCH_HYDRATE_BYTES,
+                                () -> rowMapper.toWireRows(pageEntities, SandboxLogRowMapper.FileMode.HYDRATE)));
+                if (rows.isEmpty()) {
+                    if (pageEntities.size() < HYDRATE_PAGE_SIZE) {
+                        break;
+                    }
+                    continue;
+                }
+                totalRows += rows.size();
+                if (page == 1 && !reportRunId.equals(workflowExecutionId)) {
+                    log.info("run-log-batch[channel]: run={} is a sub-PI child — posting buffered rows under top-level run={}",
+                            workflowExecutionId, reportRunId);
+                }
+                List<List<SandboxLogWireRow>> chunks = partitionByBudget(rows);
+                for (List<SandboxLogWireRow> chunk : chunks) {
+                    totalChunks++;
+                    if (!postChunk(url, reportRunId, chunk)) {
+                        log.warn("run-log-batch[channel]: run={} NOT fully flushed (failed at chunk {}) — "
+                                        + "rows retained locally; run stays out of the reported-purge sweep",
+                                workflowExecutionId, totalChunks);
+                        return false;
+                    }
+                }
+                if (pageEntities.size() < HYDRATE_PAGE_SIZE) {
+                    break;
+                }
+            }
+            if (totalRows > 0) {
+                log.info("run-log-batch[channel] run={} flushed {} row(s) in {} chunk(s)",
+                        workflowExecutionId, totalRows, totalChunks);
+            }
             return true;
         } catch (Exception ex) {
             // Best-effort: the terminal status still goes out; the rows remain in the local store.

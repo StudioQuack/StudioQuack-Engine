@@ -327,14 +327,24 @@ class ChannelConversationStreamCallbackTest {
             }
             assertThat(cb.liveUploadDisabled()).isTrue();
 
-            // Turn 2 must ride the coalescing per-batch POST path.
+            // Turn 2 must ride the coalescing per-batch POST path (Turn 1's unacknowledged stream-end
+            // was also losslessly replayed onto the fallback path when the live stream answered 404).
             cb.emit(deltaFrame());
             assertThat(dispatcher.awaitIdle(Duration.ofSeconds(5))).isTrue();
-            MockBackend.Recorded rec = be.firstMatching("/conversation-stream");
-            assertThat(rec).isNotNull();
-            assertThat(rec.path()).isEqualTo(STREAM_PATH);
-            JsonNode json = MAPPER.readTree(rec.body());
-            assertThat(json.get("delta").asText()).isEqualTo("hello token");
+            java.util.List<JsonNode> fallbackPayloads = be.requests().stream()
+                    .filter(r -> r.path().endsWith("/conversation-stream"))
+                    .map(r -> {
+                        try {
+                            return MAPPER.readTree(r.body());
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    })
+                    .toList();
+            assertThat(fallbackPayloads).isNotEmpty();
+            assertThat(fallbackPayloads.stream()
+                    .anyMatch(j -> j.hasNonNull("delta") && "hello token".equals(j.get("delta").asText())))
+                    .isTrue();
         } finally {
             dispatcher.shutdown();
         }

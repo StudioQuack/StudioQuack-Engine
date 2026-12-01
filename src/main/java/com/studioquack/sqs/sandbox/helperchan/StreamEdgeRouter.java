@@ -234,6 +234,22 @@ public class StreamEdgeRouter {
         return loaded;
     }
 
+    /**
+     * Evicts cached deployed-graph entries for {@code workflowId} (and any namespaced draft keys)
+     * when a workflow is redeployed or undeployed so subsequent runs never route over stale edges.
+     */
+    public void invalidateWorkflow(String workflowId) {
+        if (workflowId == null || workflowId.isBlank()) {
+            return;
+        }
+        String id = workflowId.trim();
+        synchronized (graphCache) {
+            graphCache.remove(id);
+            String prefix = id + "__";
+            graphCache.keySet().removeIf(k -> k != null && k.startsWith(prefix));
+        }
+    }
+
     private GraphView loadGraphView(String workflowId) {
         try {
             DeployedArtifactStore.DeployedGraph graph = graphLookup.load(workflowId);

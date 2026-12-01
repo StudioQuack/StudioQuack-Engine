@@ -26,11 +26,10 @@ import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
+import java.util.regex.Pattern;
 
 /**
- * BE-pushed secret mutations (`commit-secret`, `rotate-secret`, `delete-secret`). The BE stores only an
+ * Control-plane pushed secret mutations (`commit-secret`, `rotate-secret`, `delete-secret`). The control plane stores only an
  * {@link SecureEnvelope} in the heartbeat command queue.
  */
 @Slf4j
@@ -39,6 +38,21 @@ final class SecretCommandHandlers {
     static final String AAD_COMMIT = "secret-commit";
     static final String AAD_ROTATE = "secret-rotate";
     static final String AAD_DELETE = "secret-delete";
+    static final Pattern SECRET_ID_PATTERN = Pattern.compile("^sec_[0-9a-f]{24}$");
+
+    private static final Object[] LOCK_STRIPES = createLockStripes(64);
+
+    private static Object[] createLockStripes(int count) {
+        Object[] stripes = new Object[count];
+        for (int i = 0; i < count; i++) {
+            stripes[i] = new Object();
+        }
+        return stripes;
+    }
+
+    private static Object lockFor(String secretId) {
+        return LOCK_STRIPES[Math.floorMod(secretId.hashCode(), LOCK_STRIPES.length)];
+    }
 
     private SecretCommandHandlers() {
     }
@@ -83,8 +97,6 @@ final class SecretCommandHandlers {
         private final SecretStoreNamespace namespace;
         private final ClientSecretInventoryService inventory;
 
-        private final ConcurrentMap<String, Integer> versions = new ConcurrentHashMap<>();
-
         @Override
         public String type() {
             return "rotate-secret";
@@ -97,16 +109,22 @@ final class SecretCommandHandlers {
             if (req.secretId() == null || req.secretId().isBlank()) {
                 return DaemonCommandOutcome.failed("rotate-secret: secretId is required");
             }
+            String secretId = req.secretId().trim();
+            if (!SECRET_ID_PATTERN.matcher(secretId).matches()) {
+                return DaemonCommandOutcome.failed("rotate-secret: invalid secretId");
+            }
             if (req.plaintext() == null) {
                 return DaemonCommandOutcome.failed("rotate-secret: plaintext is required");
             }
-            int next = Math.max(2, versions.merge(req.secretId(), 1, Integer::sum));
-            DaemonCommandOutcome outcome = persist(req.secretId(), next, req.plaintext(), mapper, osSecrets, namespace);
-            // Raise the recorded max version so purge deletes every version we wrote.
-            if (outcome.succeeded()) {
-                inventory.recordCommit(req.secretId(), next);
+            synchronized (lockFor(secretId)) {
+                int next = Math.max(2, inventory.maxVersion(secretId) + 1);
+                DaemonCommandOutcome outcome = persist(secretId, next, req.plaintext(), mapper, osSecrets, namespace);
+                // Raise the recorded max version so purge deletes every version we wrote.
+                if (outcome.succeeded()) {
+                    inventory.recordCommit(secretId, next);
+                }
+                return outcome;
             }
-            return outcome;
         }
     }
 
@@ -131,9 +149,13 @@ final class SecretCommandHandlers {
             if (req.secretId() == null || req.secretId().isBlank()) {
                 return DaemonCommandOutcome.failed("delete-secret: secretId is required");
             }
-            int removed = inventory.deleteAllVersions(req.secretId());
+            String secretId = req.secretId().trim();
+            if (!SECRET_ID_PATTERN.matcher(secretId).matches()) {
+                return DaemonCommandOutcome.failed("delete-secret: invalid secretId");
+            }
+            int removed = inventory.deleteAllVersions(secretId);
             log.info("secret-command: deleted secretId={} versions={} from OS store backend={}",
-                    req.secretId(), removed, osSecrets.name());
+                    secretId, removed, osSecrets.name());
             return DaemonCommandOutcome.ok("{}");
         }
     }

@@ -108,11 +108,12 @@ function _sqHelperWorkerMain() {
         if (method !== "GET") req += payload;
         var client = net.createConnection(spec.socket);
         client.setTimeout(timeoutMs);
-        var buf = "";
+        var chunks = [];
         client.on("data", function (d) {
-          buf += d;
+          chunks.push(Buffer.isBuffer(d) ? d : Buffer.from(d));
         });
         client.on("end", function () {
+          var buf = Buffer.concat(chunks).toString("utf8");
           var split = buf.indexOf("\r\n\r\n");
           var head = split >= 0 ? buf.slice(0, split) : buf;
           var body = split >= 0 ? buf.slice(split + 4) : "";
@@ -150,11 +151,12 @@ function _sqHelperWorkerMain() {
             headers: headers,
           },
           function (res) {
-            var b = "";
+            var bChunks = [];
             res.on("data", function (c) {
-              b += c;
+              bChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
             });
             res.on("end", function () {
+              var b = Buffer.concat(bChunks).toString("utf8");
               finish({ status: res.statusCode, json: parseBody(b) });
             });
           }
@@ -426,6 +428,12 @@ function _sqMakeSource(root) {
   );
 }
 
+const _SQ_FORBIDDEN_PATH_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function _sqIsForbiddenKey(key) {
+  return _SQ_FORBIDDEN_PATH_KEYS.has(String(key));
+}
+
 function _sqMakeTarget() {
   const state = { value: null, written: false };
   function ensureObj() {
@@ -440,6 +448,11 @@ function _sqMakeTarget() {
       state.written = true;
       return;
     }
+    for (let i = 0; i < parts.length; i++) {
+      if (_sqIsForbiddenKey(parts[i])) {
+        throw new TransformDeniedError("denied: unsafe target property '" + parts[i] + "'");
+      }
+    }
     // Unwrap source proxy leaves when assigned.
     if (value != null && typeof value === "function" && typeof value.valueOf === "function") {
       try {
@@ -453,7 +466,7 @@ function _sqMakeTarget() {
     let cur = state.value;
     for (let i = 0; i < parts.length - 1; i++) {
       const p = parts[i];
-      if (cur[p] == null || typeof cur[p] !== "object" || Array.isArray(cur[p])) {
+      if (!Object.prototype.hasOwnProperty.call(cur, p) || cur[p] == null || typeof cur[p] !== "object" || Array.isArray(cur[p])) {
         cur[p] = {};
       }
       cur = cur[p];
@@ -467,9 +480,15 @@ function _sqMakeTarget() {
       {
         get(_t, prop) {
           if (typeof prop === "symbol") return undefined;
+          if (_sqIsForbiddenKey(prop)) {
+            throw new TransformDeniedError("denied: unsafe target property '" + String(prop) + "'");
+          }
           return writer(parts.concat([String(prop)]));
         },
         set(_t, prop, value) {
+          if (_sqIsForbiddenKey(prop)) {
+            throw new TransformDeniedError("denied: unsafe target property '" + String(prop) + "'");
+          }
           setPath(parts.concat([String(prop)]), value);
           return true;
         },
@@ -493,45 +512,80 @@ function _sqMakeTarget() {
   };
   return new Proxy(api, {
     get(t, prop) {
-      if (prop in t) return t[prop];
+      if (Object.prototype.hasOwnProperty.call(t, prop)) return t[prop];
       if (typeof prop === "symbol") return undefined;
+      if (_sqIsForbiddenKey(prop)) {
+        throw new TransformDeniedError("denied: unsafe target property '" + String(prop) + "'");
+      }
       return writer([String(prop)]);
     },
     set(_t, prop, value) {
+      if (_sqIsForbiddenKey(prop)) {
+        throw new TransformDeniedError("denied: unsafe target property '" + String(prop) + "'");
+      }
       setPath([String(prop)], value);
       return true;
     },
   });
 }
 
+var _SQ_TRANSFORM_NONCE = "__SQ_TRANSFORM_NONCE__";
+var _SQ_STDOUT_RESULT_PREFIX =
+  _SQ_TRANSFORM_NONCE && _SQ_TRANSFORM_NONCE !== "__SQ_TRANSFORM_NONCE__"
+    ? "SQ_EDGE_TRANSFORM_RESULT_" + _SQ_TRANSFORM_NONCE + ":"
+    : "SQ_EDGE_TRANSFORM_RESULT:";
+
 function _sqPostTransformResult(value) {
+  const portName = "__sq_edge_transform__";
+  const serializedResult = JSON.stringify(value);
   if (_sqHelperUrl() || process.env.SQ_HELPER_SOCKET) {
     _sqPostJson("/v1/helper/result", {
       ok: true,
-      items: [{ portValue: "__sq_edge_transform__", result: value }],
+      items: [{
+        port: portName,
+        value: serializedResult,
+        portValue: portName,
+        result: serializedResult,
+      }],
     });
   }
-  process.stdout.write("SQ_EDGE_TRANSFORM_RESULT:" + JSON.stringify(value) + "\n");
+  process.stdout.write(_SQ_STDOUT_RESULT_PREFIX + serializedResult + "\n");
 }
 
+function _sqHandleTransformError(e) {
+  if (e instanceof StudioQuackError) {
+    studioquack.fail(e.errorCode, e.message, e.data);
+  } else {
+    const errName = e && e.name ? e.name : "Error";
+    const errMsg = e && e.message ? e.message : String(e);
+    studioquack.fail("TRANSFORM_FAILED", errName + ": " + errMsg, { exceptionType: errName });
+  }
+}
+
+process.on("uncaughtException", function (e) {
+  _sqHandleTransformError(e);
+});
+
 let _sqInbound = null;
+var _SQ_TRANSFORM_INPUT_B64 = "__SQ_TRANSFORM_INPUT__";
 try {
-  const _enc = "__SQ_TRANSFORM_INPUT__";
-  _sqInbound = _enc ? JSON.parse(Buffer.from(_enc, "base64").toString("utf-8")) : null;
+  _sqInbound = _SQ_TRANSFORM_INPUT_B64
+    ? JSON.parse(Buffer.from(_SQ_TRANSFORM_INPUT_B64, "base64").toString("utf-8"))
+    : null;
 } catch (_e) {
   _sqInbound = null;
 }
 
-const source = _sqMakeSource(_sqInbound);
-const target = _sqMakeTarget();
+let source = _sqMakeSource(_sqInbound);
+let target = _sqMakeTarget();
+
+// === user script injected below (GenerateScriptService) ===
+__SQ_TRANSFORM_USER_SCRIPT__
+// === end user script ===
 
 try {
-  // === user script injected below ===
-  __SQ_TRANSFORM_USER_SCRIPT__
-  // === end user script ===
   const _sqTransformResult = target._resultOrEmpty();
   _sqPostTransformResult(_sqTransformResult);
 } catch (e) {
-  if (e instanceof StudioQuackError) studioquack.fail(e.errorCode, e.message, e.data);
-  else studioquack.fail("TRANSFORM_FAILED", (e && e.name ? e.name : "Error") + ": " + (e && e.message ? e.message : String(e)), {exceptionType: e && e.name ? e.name : "Error"});
+  _sqHandleTransformError(e);
 }

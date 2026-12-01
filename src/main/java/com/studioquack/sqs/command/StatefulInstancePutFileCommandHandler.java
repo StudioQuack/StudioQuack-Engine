@@ -81,7 +81,17 @@ public class StatefulInstancePutFileCommandHandler implements DaemonCommandHandl
                     "stateful-instance-put-file: malformed payload: " + message(parse));
         }
 
+        final String envId;
+        try {
+            envId = CommandEnvGuard.resolveAndVerifyEnvId(
+                    text(payload, "envId"), channel == null ? null : channel.getEnvId());
+        } catch (IllegalArgumentException mismatch) {
+            return DaemonCommandOutcome.failed(
+                    "stateful-instance-put-file: " + mismatch.getMessage());
+        }
+
         String instanceId = text(payload, "instanceId");
+        String imageRef = text(payload, "imageRef");
         String templateIdRaw = text(payload, "templateId");
         String nameRaw = text(payload, "name");
         String sha256Claim = text(payload, "sha256");
@@ -90,6 +100,10 @@ public class StatefulInstancePutFileCommandHandler implements DaemonCommandHandl
         if (instanceId == null || instanceId.isBlank()) {
             return DaemonCommandOutcome.failed(
                     "stateful-instance-put-file: payload missing 'instanceId'");
+        }
+        if (StatefulInstance.isPlatformManagedInstance(instanceId, imageRef)) {
+            return DaemonCommandOutcome.failed(
+                    "stateful-instance-put-file: platform-managed instance refuses bespoke files");
         }
         if (templateIdRaw == null || templateIdRaw.isBlank()) {
             return DaemonCommandOutcome.failed(
@@ -131,12 +145,12 @@ public class StatefulInstancePutFileCommandHandler implements DaemonCommandHandl
         }
 
         return manager.byInstanceId(instanceId)
-                .map(inst -> putFile(payload, inst, templateId, name, sizeBytes, sha256Claim.trim(), contentNode))
+                .map(inst -> putFile(envId, inst, templateId, name, sizeBytes, sha256Claim.trim(), contentNode))
                 .orElseGet(() -> DaemonCommandOutcome.failed(
                         "stateful-instance-put-file: unknown instanceId " + instanceId));
     }
 
-    private DaemonCommandOutcome putFile(JsonNode payload, StatefulInstance inst,
+    private DaemonCommandOutcome putFile(String envId, StatefulInstance inst,
                                          String templateId, String name,
                                          long sizeBytes, String sha256Claim,
                                          JsonNode contentNode) {
@@ -145,7 +159,7 @@ public class StatefulInstancePutFileCommandHandler implements DaemonCommandHandl
                     "stateful-instance-put-file: instance is not running (status="
                             + inst.status() + ")");
         }
-        if (BespokeFilePaths.isPlatformManaged(inst)) {
+        if (inst.isPlatformManaged() || BespokeFilePaths.isPlatformManaged(inst)) {
             return DaemonCommandOutcome.failed(
                     "stateful-instance-put-file: platform-managed instance refuses bespoke files");
         }
@@ -156,7 +170,7 @@ public class StatefulInstancePutFileCommandHandler implements DaemonCommandHandl
 
         byte[] rawBytes;
         try {
-            rawBytes = unsealContent(payload, contentNode);
+            rawBytes = unsealContent(envId, contentNode);
         } catch (Exception e) {
             return DaemonCommandOutcome.failed(
                     "stateful-instance-put-file: could not open content envelope: " + message(e));
@@ -217,17 +231,10 @@ public class StatefulInstancePutFileCommandHandler implements DaemonCommandHandl
     }
 
     /**
-     * Unseal {@code content} as a {@link SecureEnvelope}. Prefer payload {@code envId} when present and equal to
-     * the channel env; otherwise use the channel envId.
+     * Unseal {@code content} as a {@link SecureEnvelope} using the verified {@code envId}.
      */
-    private byte[] unsealContent(JsonNode payload, JsonNode contentNode) throws Exception {
+    private byte[] unsealContent(String envId, JsonNode contentNode) throws Exception {
         SecureEnvelope envelope = objectMapper.treeToValue(contentNode, SecureEnvelope.class);
-        String channelEnv = channel.getEnvId();
-        String payloadEnv = text(payload, "envId");
-        String envId = (payloadEnv != null && !payloadEnv.isBlank()
-                && payloadEnv.equals(channelEnv))
-                ? payloadEnv
-                : channelEnv;
         // kemIkm when persisted; installer bearer only as legacy fallback.
         byte[] kemIkm = KemIkmStore.loadOrNull(Path.of(channel.getDataDir()),
                 com.studioquack.sqs.secrets.DaemonFileCustody.resolveKemIkm(fileCustody, channel));

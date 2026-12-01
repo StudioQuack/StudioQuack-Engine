@@ -81,14 +81,18 @@ class SetNetworkRulesCommandHandlerTest {
     }
 
     @Test
-    void missingPayloadMeansEmptySet() {
+    void missingRulesFieldOrNullPayloadFailsWithoutWipingTheLiveSet() {
         handler.handle(cmd("{\"rules\":[{\"sourceEnvId\":\"engine-2\",\"port\":2222}]}"));
 
-        DaemonCommandOutcome outcome = handler.handle(cmd(null));
+        DaemonCommandOutcome nullOut = handler.handle(cmd(null));
+        assertFalse(nullOut.succeeded());
+        assertEquals(Set.of("engine-2"), store.allowedSourceEngineIds(2222),
+                "null payload must fail without wiping live rules");
 
-        assertTrue(outcome.succeeded(), () -> outcome.error());
-        assertTrue(store.snapshot().isEmpty());
-        assertTrue(store.outboundSnapshot().isEmpty());
+        DaemonCommandOutcome emptyObjOut = handler.handle(cmd("{}"));
+        assertFalse(emptyObjOut.succeeded());
+        assertEquals(Set.of("engine-2"), store.allowedSourceEngineIds(2222),
+                "malformed {} missing 'rules' array must fail without wiping live rules");
     }
 
     /**

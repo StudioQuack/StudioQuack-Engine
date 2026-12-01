@@ -179,4 +179,27 @@ class MaintenanceServiceTest {
         assertTrue(Files.exists(outside));
         assertTrue(Files.exists(link, java.nio.file.LinkOption.NOFOLLOW_LINKS));
     }
+
+    @Test
+    void tailLogs_redactsSecretsAndPii_andRefusesSymlinkedLogDirEscape() throws Exception {
+        writeFile(logDir, "app.log", "Authorization: Bearer supersecret123456 user@example.com", 1);
+        String tailed = service.tailLogs(100, 64_000L).content();
+        assertFalse(tailed.contains("supersecret123456"), tailed);
+        assertFalse(tailed.contains("user@example.com"), tailed);
+        assertTrue(tailed.contains("Bearer [redacted-token]"), tailed);
+
+        // Symlinked logDir inside dataDir pointing to an external foreign log dir must NOT re-bind!
+        Path foreignDir = Files.createDirectories(externalRoot.resolve("foreign-logs"));
+        writeFile(foreignDir, "foreign.log", "foreign-data", 1);
+        Files.writeString(foreignDir.resolve(MaintenanceService.LOG_DIR_INSTALL_MARKER),
+                "ffffffff-0000-1111-2222-333333333333", StandardCharsets.UTF_8);
+        Path symlinkInsideData = root.resolve("symlink-logs");
+        try {
+            Files.createSymbolicLink(symlinkInsideData, foreignDir);
+        } catch (Exception ex) {
+            org.junit.jupiter.api.Assumptions.assumeTrue(false, "symlinks not available: " + ex);
+        }
+        props.setLogDir(symlinkInsideData.toString());
+        assertThrows(MaintenanceService.MaintenanceException.class, () -> service.tailLogs(100, 64_000L));
+    }
 }

@@ -293,15 +293,30 @@ def _sq_post_json(path, body, timeout=15.0):
         return None
 
 
+_SQ_TRANSFORM_NONCE = "__SQ_TRANSFORM_NONCE__"
+_SQ_STDOUT_RESULT_PREFIX = (
+    "SQ_EDGE_TRANSFORM_RESULT_" + _SQ_TRANSFORM_NONCE + ":"
+    if _SQ_TRANSFORM_NONCE and _SQ_TRANSFORM_NONCE != "__SQ_TRANSFORM_NONCE__"
+    else "SQ_EDGE_TRANSFORM_RESULT:"
+)
+
+
 def _sq_post_transform_result(value):
     """Post transform result on helper channel when available; always print stdout marker."""
+    port_name = "__sq_edge_transform__"
+    serialized_result = _sq_json.dumps(value)
     if _sq_os.environ.get("SQ_HELPER_SOCKET"):
         _sq_post_json("/v1/helper/result", {
             "ok": True,
-            "items": [{"portValue": "__sq_edge_transform__", "result": value}],
+            "items": [{
+                "port": port_name,
+                "value": serialized_result,
+                "portValue": port_name,
+                "result": serialized_result,
+            }],
         })
     # Unit tests / harvest path — single line, no other payload dumps.
-    _sq_sys.stdout.write("SQ_EDGE_TRANSFORM_RESULT:" + _sq_json.dumps(value) + "\n")
+    _sq_sys.stdout.write(_SQ_STDOUT_RESULT_PREFIX + serialized_result + "\n")
     _sq_sys.stdout.flush()
 
 

@@ -2,8 +2,9 @@ package com.studioquack.sqs.runtime;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studioquack.sqs.execution.runtime.RefOnlyVariableGuard;
-import lombok.RequiredArgsConstructor;
+import com.studioquack.sqs.sandbox.redactor.Redactor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -23,11 +24,26 @@ import java.util.Optional;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class SubPiPendingTxService {
+
+    static final int MAX_ERROR_MESSAGE_CHARS = 1000;
 
     private final SubPiPendingRepository repository;
     private final ObjectMapper objectMapper;
+    private final Redactor redactor;
+
+    public SubPiPendingTxService(SubPiPendingRepository repository, ObjectMapper objectMapper) {
+        this(repository, objectMapper, null);
+    }
+
+    @Autowired
+    public SubPiPendingTxService(SubPiPendingRepository repository,
+                                 ObjectMapper objectMapper,
+                                 @Autowired(required = false) Redactor redactor) {
+        this.repository = repository;
+        this.objectMapper = objectMapper;
+        this.redactor = redactor != null ? redactor : new Redactor();
+    }
 
     /** Inserts the PENDING child link in the caller's transaction (before the child sub-PI starts). */
     @Transactional
@@ -68,12 +84,24 @@ public class SubPiPendingTxService {
         row.setStatus(status.name());
         row.setUpdatedAt(OffsetDateTime.now());
         if (errorMessage != null) {
-            row.setErrorMessage(errorMessage);
+            row.setErrorMessage(redactAndTruncate(errorMessage));
         }
         if (whitelistedVars != null && !whitelistedVars.isEmpty()) {
             row.setResultVariables(writeJson(whitelistedVars));
         }
         repository.save(row);
+    }
+
+    private String redactAndTruncate(String raw) {
+        String redacted = redactor.redact(raw);
+        if (redacted == null || redacted.length() <= MAX_ERROR_MESSAGE_CHARS) {
+            return redacted;
+        }
+        int end = MAX_ERROR_MESSAGE_CHARS;
+        if (Character.isHighSurrogate(redacted.charAt(end - 1))) {
+            end--;
+        }
+        return redacted.substring(0, end);
     }
 
     private String writeJson(Map<String, Object> map) {

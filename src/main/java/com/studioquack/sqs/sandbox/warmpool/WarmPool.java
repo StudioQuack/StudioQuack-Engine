@@ -1,5 +1,6 @@
 package com.studioquack.sqs.sandbox.warmpool;
 
+import com.studioquack.sqs.sandbox.EgressPolicy;
 import com.studioquack.sqs.sandbox.oci.HardeningArgs;
 import com.studioquack.sqs.sandbox.oci.SandboxOwnership;
 import lombok.extern.slf4j.Slf4j;
@@ -14,6 +15,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 
@@ -78,6 +80,8 @@ public final class WarmPool {
     /** Desired reservoir size per image ref (trimmed; OCI tags are case-sensitive — not lowercased). */
     private final Map<String, Integer> target = new ConcurrentHashMap<>();
     private final Map<String, Deque<WarmSlot>> idle = new ConcurrentHashMap<>();
+    /** Optional 1-slot air-gapped ({@code --network none}) warm reservoir keyed by image ref. */
+    private final Map<String, Deque<WarmSlot>> idleNone = new ConcurrentHashMap<>();
     /**
      * Slots handed out by {@link #acquire} and not yet {@link #release}d, keyed by container id.
      * These are the containers with a live job inside them.
@@ -85,6 +89,8 @@ public final class WarmPool {
     private final Map<String, WarmSlot> leased = new ConcurrentHashMap<>();
     /** Warms currently in flight per image (async refills) so we never over-/under-provision. */
     private final Map<String, Integer> inFlight = new ConcurrentHashMap<>();
+    /** Air-gapped warms currently in flight per image (capped at 1 idle slot). */
+    private final Map<String, Integer> inFlightNone = new ConcurrentHashMap<>();
     /** imageRef → language hint (runner/broker eligibility + status). */
     private final Map<String, String> languageByImage = new ConcurrentHashMap<>();
     /** Seeded factory defaults for status display (python's default image → 6, others → 0). */
@@ -279,20 +285,8 @@ public final class WarmPool {
         if (languageHint != null && !languageHint.isBlank()) {
             languageByImage.putIfAbsent(key, languageHint.trim().toLowerCase(java.util.Locale.ROOT));
         }
-        WarmSlot popped = null;
-        synchronized (lock) {
-            Deque<WarmSlot> d = idle.get(key);
-            while (d != null && !d.isEmpty()) {
-                WarmSlot slot = d.pollFirst();
-                if (warmer.alive(slot)) {
-                    popped = slot;
-                    break;
-                }
-                // Stale/dead slot — discard and try the next.
-                warmer.cool(slot);
-            }
-        }
-        // Single-use containers (Go the control plane parity): the consumed slot is torn down after the
+        WarmSlot popped = popLiveSlot(idle, key);
+        // Single-use containers (control plane parity): the consumed slot is torn down after the
         // job, so warm its replacement NOW, off-thread — consumption and creation overlap (FIFO), keeping
         // a live, preloaded slot ready for the next request without the dispatch waiting.
         scheduleRefill(key);
@@ -305,6 +299,57 @@ public final class WarmPool {
         } catch (Warmer.WarmException e) {
             log.debug("warmpool.acquire.warm-failed image={}: {}", key, e.getMessage());
             return Optional.empty();
+        }
+    }
+
+    /**
+     * Posture-aware acquire: {@link EgressPolicy#OPEN} uses the standard networked reservoir;
+     * {@link EgressPolicy#NONE} uses an isolated 1-slot {@code --network none} sub-reservoir when
+     * backed by {@link OciWarmer} (never handing out a networked slot to an air-gapped job).
+     */
+    public Optional<WarmSlot> acquire(String imageRef, String languageHint, WarmTargetEntry.Caps jobCaps,
+                                      EgressPolicy egress) {
+        if (egress == null || egress == EgressPolicy.OPEN) {
+            return acquire(imageRef, languageHint, jobCaps);
+        }
+        if (closed || !(warmer instanceof OciWarmer ociWarmer)) {
+            return Optional.empty();
+        }
+        String key = normaliseKey(imageRef);
+        if (key.isEmpty()) {
+            return Optional.empty();
+        }
+        if (languageHint != null && !languageHint.isBlank()) {
+            languageByImage.putIfAbsent(key, languageHint.trim().toLowerCase(java.util.Locale.ROOT));
+        }
+        WarmSlot popped = popLiveSlot(idleNone, key);
+        scheduleAirgappedRefill(key, ociWarmer);
+        if (popped != null) {
+            return Optional.of(lease(popped));
+        }
+        try {
+            return Optional.of(lease(ociWarmer.warm(warmSpecForAcquire(key, jobCaps), EgressPolicy.NONE)));
+        } catch (Warmer.WarmException e) {
+            log.debug("warmpool.acquire.airgapped.warm-failed image={}: {}", key, e.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    private WarmSlot popLiveSlot(Map<String, Deque<WarmSlot>> reservoir, String key) {
+        while (true) {
+            WarmSlot candidate;
+            synchronized (lock) {
+                Deque<WarmSlot> d = reservoir.get(key);
+                candidate = (d == null || d.isEmpty()) ? null : d.pollFirst();
+            }
+            if (candidate == null) {
+                return null;
+            }
+            if (warmer.alive(candidate)) {
+                return candidate;
+            }
+            // Stale/dead slot — discard outside lock and try the next.
+            warmer.cool(candidate);
         }
     }
 
@@ -387,7 +432,47 @@ public final class WarmPool {
         }
     }
 
-    /** Self-heal pass. Safe to call on a schedule (Go: every 30s after a 10s startup delay). */
+    private void scheduleAirgappedRefill(String key, OciWarmer ociWarmer) {
+        if (closed) {
+            return;
+        }
+        try {
+            refillExecutor.execute(() -> refillAirgappedOne(key, ociWarmer));
+        } catch (RuntimeException reject) {
+            log.debug("warmpool.refill.airgapped.reject image={}: {}", key, reject.getMessage());
+        }
+    }
+
+    private void refillAirgappedOne(String key, OciWarmer ociWarmer) {
+        synchronized (lock) {
+            Deque<WarmSlot> d = idleNone.get(key);
+            int cur = d == null ? 0 : d.size();
+            if (closed || cur + inFlightNone.getOrDefault(key, 0) >= 1) {
+                return;
+            }
+            inFlightNone.merge(key, 1, Integer::sum);
+        }
+        WarmSlot fresh = null;
+        try {
+            fresh = ociWarmer.warm(warmSpecFor(key), EgressPolicy.NONE);
+        } catch (Warmer.WarmException e) {
+            log.debug("warmpool.refill.airgapped.warm-failed image={}: {}", key, e.getMessage());
+        } finally {
+            boolean strandedByClose;
+            synchronized (lock) {
+                strandedByClose = fresh != null && closed;
+                if (fresh != null && !strandedByClose) {
+                    idleNone.computeIfAbsent(key, k -> new ArrayDeque<>()).addLast(fresh);
+                }
+                inFlightNone.merge(key, -1, Integer::sum);
+            }
+            if (strandedByClose) {
+                warmer.cool(fresh);
+            }
+        }
+    }
+
+    /** Self-heal pass. Safe to call on a schedule (every 30s after a 10s startup delay). */
     public ReconcileReport reconcile() {
         if (closed) {
             return new ReconcileReport(0, 0, 0, Map.of(), List.of());
@@ -399,26 +484,9 @@ public final class WarmPool {
 
         for (String key : reconcilableImages()) {
             int want = target(key);
-            // 1) prune dead idle slots
-            List<WarmSlot> live = new ArrayList<>();
-            synchronized (lock) {
-                Deque<WarmSlot> d = idle.getOrDefault(key, new ArrayDeque<>());
-                for (WarmSlot s : d) {
-                    if (warmer.alive(s)) {
-                        live.add(s);
-                    } else {
-                        warmer.cool(s);
-                    }
-                }
-            }
-            int prunedCount;
-            synchronized (lock) {
-                Deque<WarmSlot> d = idle.computeIfAbsent(key, k -> new ArrayDeque<>());
-                prunedCount = d.size() - live.size();
-                d.clear();
-                d.addAll(live);
-            }
-            removed += Math.max(0, prunedCount);
+            // 1) prune dead idle slots WITHOUT holding lock across subprocess probes, and remove ONLY
+            //    dead slots still in idle so concurrently leased or refilled slots are never touched.
+            removed += pruneDeadSlots(idle, key);
             // 2) cool the surplus when the reservoir is OVER target — the operator lowering a target
             //    (or removing an image) has to release the containers, not just stop replacing them.
             //    Oldest first: that is the slot the age reap would take next anyway.
@@ -428,8 +496,16 @@ public final class WarmPool {
             while (size(key) + inFlight.getOrDefault(key, 0) < want) {
                 try {
                     WarmSlot fresh = warmer.warm(warmSpecFor(key));
+                    boolean stranded;
                     synchronized (lock) {
-                        idle.computeIfAbsent(key, k -> new ArrayDeque<>()).addLast(fresh);
+                        stranded = closed;
+                        if (!stranded) {
+                            idle.computeIfAbsent(key, k -> new ArrayDeque<>()).addLast(fresh);
+                        }
+                    }
+                    if (stranded) {
+                        warmer.cool(fresh);
+                        break;
                     }
                     refilled++;
                 } catch (Warmer.WarmException ex) {
@@ -441,12 +517,56 @@ public final class WarmPool {
                 refills.put(key, refilled);
             }
         }
+        for (String key : reconcilableAirgappedImages()) {
+            removed += pruneDeadSlots(idleNone, key);
+        }
         int reclaimed = reclaimAbandoned();
         if (removed > 0 || trimmed > 0 || reclaimed > 0 || !refills.isEmpty() || !errors.isEmpty()) {
             log.info("warmpool.reconcile removed={} trimmed={} reclaimed={} refills={} errors={}",
                     removed, trimmed, reclaimed, refills, errors);
         }
         return new ReconcileReport(removed, trimmed, reclaimed, refills, errors);
+    }
+
+    private int pruneDeadSlots(Map<String, Deque<WarmSlot>> reservoir, String key) {
+        List<WarmSlot> snapshot;
+        synchronized (lock) {
+            Deque<WarmSlot> d = reservoir.get(key);
+            snapshot = (d == null || d.isEmpty()) ? List.of() : List.copyOf(d);
+        }
+        if (snapshot.isEmpty()) {
+            return 0;
+        }
+        Set<WarmSlot> dead = new LinkedHashSet<>();
+        for (WarmSlot s : snapshot) {
+            if (!warmer.alive(s)) {
+                dead.add(s);
+            }
+        }
+        if (dead.isEmpty()) {
+            return 0;
+        }
+        List<WarmSlot> toCool = new ArrayList<>(dead.size());
+        synchronized (lock) {
+            Deque<WarmSlot> d = reservoir.get(key);
+            if (d != null) {
+                for (WarmSlot s : dead) {
+                    if (d.remove(s)) {
+                        toCool.add(s);
+                    }
+                }
+            }
+        }
+        for (WarmSlot s : toCool) {
+            warmer.cool(s);
+        }
+        return toCool.size();
+    }
+
+    private List<String> reconcilableAirgappedImages() {
+        synchronized (lock) {
+            return List.copyOf(idleNone.keySet());
+        }
     }
 
     /**
@@ -501,7 +621,11 @@ public final class WarmPool {
             for (Deque<WarmSlot> d : idle.values()) {
                 d.forEach(s -> known.add(s.containerId()));
             }
-            warmSettled = inFlight.values().stream().mapToInt(Integer::intValue).sum() == 0;
+            for (Deque<WarmSlot> d : idleNone.values()) {
+                d.forEach(s -> known.add(s.containerId()));
+            }
+            warmSettled = inFlight.values().stream().mapToInt(Integer::intValue).sum() == 0
+                    && inFlightNone.values().stream().mapToInt(Integer::intValue).sum() == 0;
         }
         int reclaimed = 0;
         for (Warmer.OwnedContainer c : owned) {
@@ -529,26 +653,31 @@ public final class WarmPool {
      */
     public int reapIdle(Duration maxAge) {
         Instant cutoff = Instant.now().minus(maxAge);
-        int reaped = 0;
+        List<WarmSlot> toCool = new ArrayList<>();
         synchronized (lock) {
-            for (Deque<WarmSlot> d : idle.values()) {
-                List<WarmSlot> keep = new ArrayList<>();
-                for (WarmSlot s : d) {
-                    if (s.warmedAt().isBefore(cutoff)) {
-                        warmer.cool(s);
-                        reaped++;
-                    } else {
-                        keep.add(s);
-                    }
+            reapReservoir(idle, cutoff, toCool);
+            reapReservoir(idleNone, cutoff, toCool);
+        }
+        for (WarmSlot s : toCool) {
+            warmer.cool(s);
+        }
+        if (!toCool.isEmpty()) {
+            log.debug("warmpool.reap reaped={} olderThan={}", toCool.size(), maxAge);
+        }
+        return toCool.size();
+    }
+
+    private static void reapReservoir(Map<String, Deque<WarmSlot>> reservoir, Instant cutoff,
+                                      List<WarmSlot> toCool) {
+        for (Deque<WarmSlot> d : reservoir.values()) {
+            d.removeIf(s -> {
+                if (s.warmedAt().isBefore(cutoff)) {
+                    toCool.add(s);
+                    return true;
                 }
-                d.clear();
-                d.addAll(keep);
-            }
+                return false;
+            });
         }
-        if (reaped > 0) {
-            log.debug("warmpool.reap reaped={} olderThan={}", reaped, maxAge);
-        }
-        return reaped;
     }
 
     /**
@@ -573,6 +702,13 @@ public final class WarmPool {
                 if (d != null) {
                     WarmSlot slot;
                     while ((slot = d.pollFirst()) != null) {
+                        toCool.add(slot);
+                    }
+                }
+                Deque<WarmSlot> dn = idleNone.get(key);
+                if (dn != null) {
+                    WarmSlot slot;
+                    while ((slot = dn.pollFirst()) != null) {
                         toCool.add(slot);
                     }
                 }
@@ -608,6 +744,10 @@ public final class WarmPool {
         List<WarmSlot> idleSlots = new ArrayList<>();
         synchronized (lock) {
             for (Deque<WarmSlot> d : idle.values()) {
+                idleSlots.addAll(d);
+                d.clear();
+            }
+            for (Deque<WarmSlot> d : idleNone.values()) {
                 idleSlots.addAll(d);
                 d.clear();
             }

@@ -93,7 +93,9 @@ class ConversationStreamCoalescerTest {
         coalescer.offer("node-1", delta(1, "thinking", "t1"));
         coalescer.offer("node-1", delta(2, "answer", "a2"));
         coalescer.offer("node-1", delta(3, "answer", "a3"));
-        sink.completeLast();   // drains the burst
+        sink.completeLast();   // clocks next group (thinking), keeping 1 POST in flight
+        assertThat(sink.submitted).hasSize(2);
+        sink.completeLast();   // clocks following group (answer)
 
         assertThat(sink.submitted).hasSize(3);
         assertThat(sink.submitted.get(1).channel()).isEqualTo("thinking");

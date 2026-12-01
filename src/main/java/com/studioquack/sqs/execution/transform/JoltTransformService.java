@@ -45,6 +45,15 @@ public class JoltTransformService {
             "=toInteger", "=toDouble", "=toBoolean", "=toString", "=toList");
 
     /**
+     * Explicit built-in JOLT short-name allowlist for {@link Chainr#fromSpec(List)}.
+     * Any operation containing {@code .} or {@code $} or outside this allowlist is rejected
+     * before {@code Chainr} can treat it as a reflective {@code Class.forName} target.
+     */
+    private static final Set<String> ALLOWED_CHAINR_OPS = Set.of(
+            "shift", "default", "remove", "sort", "cardinality",
+            "modify-overwrite-beta", "modify-default-beta", "modify-define-beta");
+
+    /**
      * ArgDriven stock functions whose first evaluated arg is the driver (sep / index),
      * not the primary source value — FE stores the source in sourcePath and the driver
      * in args[0], so we reorder when emitting the modify expression.
@@ -139,9 +148,16 @@ public class JoltTransformService {
 
     /**
      * Soft-fail Chainr apply: never throw to the caller — log and passthrough {@code cur}.
+     * Rejects any unrecognized or class-qualified operation before {@link Chainr#fromSpec(List)}.
      */
     @SuppressWarnings("unchecked")
     private Object applyChainrOp(Object cur, Map<String, Object> op) {
+        String opName = op.get("operation") instanceof String s ? s : "";
+        if (opName.isEmpty() || opName.indexOf('.') >= 0 || opName.indexOf('$') >= 0
+                || !ALLOWED_CHAINR_OPS.contains(opName)) {
+            log.warn("JOLT Chainr op '{}' rejected by allowlist — passthrough", opName);
+            return cur;
+        }
         try {
             // Chainr mutates maps in place for some ops; deep-copy via Jackson so a failed
             // mid-chain cannot leave a half-written structure if we need to retry — and so
@@ -150,7 +166,7 @@ public class JoltTransformService {
             Object out = Chainr.fromSpec(List.of(op)).transform(input);
             return out == null ? cur : out;
         } catch (Exception e) {
-            log.warn("JOLT Chainr op '{}' failed — passthrough: {}", op.get("operation"), e.toString());
+            log.warn("JOLT Chainr op '{}' failed — passthrough: {}", opName, e.toString());
             return cur;
         }
     }
@@ -894,6 +910,10 @@ public class JoltTransformService {
         if (tp == null || tp.isEmpty()) {
             return null;
         }
+        if (!isSafeJoltTargetPath(tp)) {
+            log.warn("Rejected unsafe JOLT targetPath '{}' in modify expression", tp);
+            return null;
+        }
         int walkUp = Math.max(1, tp.split("\\.").length);
         String selfRef = "@(" + walkUp + "," + tp + ")";
 
@@ -942,11 +962,33 @@ public class JoltTransformService {
         };
     }
 
+    /**
+     * Rejects JOLT expression metacharacters and whitespace in {@code targetPath} before
+     * interpolating {@code @(<walkUp>,<tp>)} or scratch-path references.
+     */
+    private static boolean isSafeJoltTargetPath(String tp) {
+        if (tp == null || tp.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < tp.length(); i++) {
+            char c = tp.charAt(i);
+            if (c == ',' || c == '(' || c == ')' || c == '@' || c == '[' || c == ']'
+                    || c == '\0' || Character.isWhitespace(c)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static String escapeJoltSingleQuoted(String s) {
         if (s == null) {
             return "";
         }
-        return s.replace("'", "\\'");
+        return s.replace("\\", "\\\\")
+                .replace("'", "\\'")
+                .replace("\r", "\\r")
+                .replace("\n", "\\n")
+                .replace("\0", "");
     }
 
     private enum ArgKind { SOURCE_REF, STRING_LIT, NUMBER, BOOLEAN, RAW }

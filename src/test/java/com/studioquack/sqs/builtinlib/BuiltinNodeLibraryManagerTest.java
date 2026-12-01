@@ -984,4 +984,32 @@ class BuiltinNodeLibraryManagerTest {
                 "the char cap must keep the END, not the start");
         assertEquals("(no build output captured)", BuiltinNodeLibraryManager.tailLines(null, 40, 100));
     }
+
+    @Test
+    void manifestFields_validatesTarGzRegex_honorsOptionalExpiresAt_andCopyBoundedEnforcesCeiling() throws Exception {
+        FakeOciCli cli = hostCli(false);
+        OciBuildContextStore contexts = new OciBuildContextStore(dataDir.toString());
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        RecordingBuildService builds = new RecordingBuildService(contexts, executor);
+        BuiltinNodeLibraryManager mgr = manager(cli, builds, contexts, "https://example.com", false, "env-1");
+        String sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        assertNotNull(mgr.manifestFields(("{\"file\":\"sq-node-lib-1.0.0.tar.gz\",\"sha256\":\"" + sha + "\"}")
+                .getBytes(StandardCharsets.UTF_8)), "valid manifest without expiresAt must succeed");
+        assertNull(mgr.manifestFields(("{\"file\":\"../evil.tar.gz\",\"sha256\":\"" + sha + "\"}")
+                .getBytes(StandardCharsets.UTF_8)));
+        assertNull(mgr.manifestFields(("{\"file\":\"lib.tar.gz?x=1\",\"sha256\":\"" + sha + "\"}")
+                .getBytes(StandardCharsets.UTF_8)));
+        assertNull(mgr.manifestFields(("{\"file\":\"..tar.gz\",\"sha256\":\"" + sha + "\"}")
+                .getBytes(StandardCharsets.UTF_8)));
+        assertNull(mgr.manifestFields(("{\"file\":\"lib.tar.gz\",\"sha256\":\"" + sha
+                + "\",\"expiresAt\":\"2020-01-01T00:00:00Z\"}").getBytes(StandardCharsets.UTF_8)));
+
+        org.junit.jupiter.api.Assertions.assertThrows(IOException.class, () ->
+                BuiltinNodeLibraryManager.copyBounded(
+                        new java.io.ByteArrayInputStream("0123456789".getBytes(StandardCharsets.US_ASCII)),
+                        dataDir.resolve("cap.part"),
+                        4L));
+        executor.shutdownNow();
+    }
 }

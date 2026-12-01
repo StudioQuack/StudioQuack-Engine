@@ -109,15 +109,27 @@ class DeployedSecretBindingGuardTest {
     }
 
     @Test
-    void the_context_graph_is_the_fallback_when_no_deployed_graph_was_persisted() {
+    void the_context_graph_is_the_fallback_only_for_local_ephemeral_drafts() {
+        String draftKey = "wf-1" + com.studioquack.sqs.engine.WorkflowGraph.DRAFT_MARKER + "tok";
         when(store.loadDeployedGraph("wf-1")).thenReturn(Optional.empty());
+        when(store.loadDeployedGraph(draftKey)).thenReturn(Optional.empty());
         NodeDto fallback = node("n1", Map.of("$secretRef", BOUND));
 
+        // Local draft with no persisted artifact row may use graphFallback.
         assertDoesNotThrow(() -> guard.verifyNodeBindings(
-                "wf-1", "n1", node("n1", Map.of("$secretRef", BOUND)), List.of(fallback), Map.of()));
+                draftKey, "n1", node("n1", Map.of("$secretRef", BOUND)), List.of(fallback), Map.of(), false));
+        // Foreign ref on local draft is still rejected.
         assertThrows(DeployedSecretBindingGuard.SecretBindingViolation.class,
                 () -> guard.verifyNodeBindings(
-                        "wf-1", "n1", node("n1", Map.of("$secretRef", FOREIGN)), List.of(fallback), Map.of()));
+                        draftKey, "n1", node("n1", Map.of("$secretRef", FOREIGN)), List.of(fallback), Map.of(), false));
+        // Published workflow key must NEVER fall back to untrusted context graph.
+        assertThrows(DeployedSecretBindingGuard.SecretBindingViolation.class,
+                () -> guard.verifyNodeBindings(
+                        "wf-1", "n1", node("n1", Map.of("$secretRef", BOUND)), List.of(fallback), Map.of(), false));
+        // Peer-originated execution must NEVER fall back even with a __draft_ key.
+        assertThrows(DeployedSecretBindingGuard.SecretBindingViolation.class,
+                () -> guard.verifyNodeBindings(
+                        draftKey, "n1", node("n1", Map.of("$secretRef", BOUND)), List.of(fallback), Map.of(), true));
     }
 
     @Test

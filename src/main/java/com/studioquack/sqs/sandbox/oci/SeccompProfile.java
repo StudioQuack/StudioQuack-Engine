@@ -66,7 +66,7 @@ public final class SeccompProfile {
         return profilePath(false);
     }
 
-    private static Path materialise(boolean required) {
+    private static synchronized Path materialise(boolean required) {
         byte[] bytes = expectedBytes();
         if (bytes == null) {
             fail(required, "baseline resource " + RESOURCE + " not found on classpath");
@@ -85,15 +85,20 @@ public final class SeccompProfile {
             if (Files.isRegularFile(profile) && matches(profile, bytes)) {
                 return profile;
             }
-            Path tmp = dir.resolve("seccomp-baseline.json.tmp");
-            Files.write(tmp, bytes);
-            posix(tmp, "rw-------");
+            Path tmp = Files.createTempFile(dir, "seccomp-baseline-", ".tmp");
             try {
-                Files.move(tmp, profile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } catch (AtomicMoveNotSupportedException ex) {
-                Files.move(tmp, profile, StandardCopyOption.REPLACE_EXISTING);
+                posix(tmp, "rw-------");
+                Files.write(tmp, bytes);
+                posix(tmp, "rw-------");
+                try {
+                    Files.move(tmp, profile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } catch (AtomicMoveNotSupportedException ex) {
+                    Files.move(tmp, profile, StandardCopyOption.REPLACE_EXISTING);
+                }
+                posix(profile, "rw-------");
+            } finally {
+                Files.deleteIfExists(tmp);
             }
-            posix(profile, "rw-------");
             // NOTE: seccomp=<path> REPLACES the runtime's default profile (no stacking).
             log.info("seccomp: baseline materialised to {} (replaces the runtime default profile).", profile);
             return profile;

@@ -2,6 +2,10 @@ package com.studioquack.sqs.sandbox.oci;
 
 import lombok.extern.slf4j.Slf4j;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.EnumSet;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -23,13 +27,94 @@ public final class CgroupCaps {
 
     private static final Set<Controller> MISSING = ConcurrentHashMap.newKeySet();
     private static final Pattern UNAVAILABLE_CONTROLLER = Pattern.compile("controller `?([a-z]+)`? is not available");
+    private static final Pattern CONTROLLER_TOKEN = Pattern.compile("[a-z]+");
 
     private CgroupCaps() {
     }
 
-    /** False once a detached start proved the host cannot apply {@code controller}. */
+    /** False once a detached start or trusted host probe proved the host cannot apply {@code controller}. */
     public static boolean applies(Controller controller) {
         return !MISSING.contains(controller);
+    }
+
+    /**
+     * Parses available cgroup controller names from trusted sources (such as Linux
+     * {@code /sys/fs/cgroup/.../cgroup.controllers} or {@code podman info}'s
+     * {@code Host.CgroupControllers} JSON list). Never pass untrusted container stdout/stderr here.
+     */
+    public static Set<Controller> parseControllers(CharSequence controllersText) {
+        EnumSet<Controller> out = EnumSet.noneOf(Controller.class);
+        if (controllersText == null) {
+            return out;
+        }
+        Matcher m = CONTROLLER_TOKEN.matcher(controllersText.toString().toLowerCase(Locale.ROOT));
+        while (m.find()) {
+            switch (m.group()) {
+                case "memory" -> out.add(Controller.MEMORY);
+                case "cpu", "cpuset" -> out.add(Controller.CPU);
+                case "pids" -> out.add(Controller.PIDS);
+                default -> {
+                    // ignore other kernel controllers (io, rdma, hugetlb, misc)
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Trusted Linux cgroup v2 probe: resolves the process's own cgroup hierarchy from
+     * {@code /proc/self/cgroup} under {@code /sys/fs/cgroup} and reads {@code cgroup.controllers}.
+     *
+     * @return the delegated controller set on a Linux cgroup v2 host, or {@code null} when cgroup v2
+     *         files are not present (e.g. macOS/Windows host talking to a VM, or cgroups v1)
+     */
+    public static Set<Controller> probeLinuxCgroupV2Controllers(Path procSelfCgroup, Path sysFsCgroupRoot) {
+        if (sysFsCgroupRoot == null) {
+            return null;
+        }
+        Path rootControllers = sysFsCgroupRoot.resolve("cgroup.controllers");
+        if (!Files.isRegularFile(rootControllers)) {
+            return null;
+        }
+        Path targetDir = sysFsCgroupRoot;
+        if (procSelfCgroup != null && Files.isRegularFile(procSelfCgroup)) {
+            try {
+                for (String line : Files.readAllLines(procSelfCgroup)) {
+                    if (line != null && line.startsWith("0::")) {
+                        String rel = line.substring(3).trim();
+                        while (rel.startsWith("/")) {
+                            rel = rel.substring(1);
+                        }
+                        if (!rel.isEmpty()) {
+                            Path candidate = sysFsCgroupRoot.resolve(rel).normalize();
+                            if (candidate.startsWith(sysFsCgroupRoot.normalize())) {
+                                targetDir = candidate;
+                            }
+                        }
+                        break;
+                    }
+                }
+            } catch (IOException ignored) {
+                // fall back to sysFsCgroupRoot
+            }
+        }
+        Path cursor = targetDir;
+        Path normalizedRoot = sysFsCgroupRoot.normalize();
+        while (cursor != null && cursor.startsWith(normalizedRoot)) {
+            Path controllersFile = cursor.resolve("cgroup.controllers");
+            if (Files.isRegularFile(controllersFile)) {
+                try {
+                    return parseControllers(Files.readString(controllersFile));
+                } catch (IOException ignored) {
+                    // walk up toward root
+                }
+            }
+            if (cursor.equals(normalizedRoot)) {
+                break;
+            }
+            cursor = cursor.getParent();
+        }
+        return null;
     }
 
     /**

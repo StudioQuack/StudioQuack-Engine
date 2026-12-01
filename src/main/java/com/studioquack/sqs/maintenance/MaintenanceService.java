@@ -1,6 +1,8 @@
 package com.studioquack.sqs.maintenance;
 
+import com.studioquack.sqs.sandbox.redactor.Redactor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
@@ -54,14 +56,22 @@ public class MaintenanceService {
 
     private final String dataDir;
     private final MaintenanceProperties props;
+    private final Redactor redactor;
 
     /** Lazily resolved via {@link InstallIdentity#loadOrCreate(Path)}; never overwritten once set. */
     private volatile String installId;
 
+    public MaintenanceService(String dataDir, MaintenanceProperties props) {
+        this(dataDir, props, new Redactor());
+    }
+
+    @Autowired
     public MaintenanceService(@Value("${SQS_DATA_DIR:./data}") String dataDir,
-                              MaintenanceProperties props) {
+                              MaintenanceProperties props,
+                              Redactor redactor) {
         this.dataDir = (dataDir == null || dataDir.isBlank()) ? "./data" : dataDir;
         this.props = props;
+        this.redactor = redactor != null ? redactor : new Redactor();
     }
 
     /**
@@ -125,7 +135,7 @@ public class MaintenanceService {
                 }
                 sb.append(all[i]);
             }
-            String content = sb.toString();
+            String content = redactor.redact(sb.toString());
             int kept = all.length - start;
             log.info("maintenance.logs: tailed {} ({} line(s), {} bytes, truncated={})",
                     file.getFileName(), kept, content.length(), truncated);
@@ -245,8 +255,12 @@ public class MaintenanceService {
      */
     private boolean logDirIsInsideDataDir(Path logDir) {
         try {
-            Path data = Path.of(dataDir).toAbsolutePath().normalize();
-            return logDir.toAbsolutePath().normalize().startsWith(data);
+            if (Files.isSymbolicLink(logDir)) {
+                return false;
+            }
+            Path realData = Path.of(dataDir).toRealPath();
+            Path realLog = logDir.toRealPath();
+            return realLog.startsWith(realData);
         } catch (Exception e) {
             return false; // unresolvable path → treat as external and fail closed
         }

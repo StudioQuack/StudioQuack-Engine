@@ -76,6 +76,14 @@ public interface ExecutionContextStore {
     /** Persists the node's outputs onto its live row and marks it completed. */
     void saveOutputs(ProcessContextRef ref, List<InOutValueDto> outputs);
 
+    /**
+     * Purges prior non-seed {@code execution_context} rows (and clears stale outputs on the seed
+     * row) before a workflow replay restarts under the same {@code executionId}.
+     */
+    default int purgeNonSeedRowsForReplay(String executionId, String keepSeedNodeRefId) {
+        return 0;
+    }
+
     /** @return true when rows are sealed at rest (a {@link com.studioquack.sqs.execution.crypto.ContextKeyProvider} key is configured). */
     boolean encryptionEnabled();
 

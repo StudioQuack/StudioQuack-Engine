@@ -1,5 +1,6 @@
 package com.studioquack.sqs.conversation;
 
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.stereotype.Repository;
 
@@ -14,12 +15,19 @@ public interface ConversationMessageRepository extends JpaRepository<Conversatio
     /** The whole conversation in order — what a Duckbot start node reads on every run. */
     List<ConversationMessageEntity> findByConversationIdOrderByCreatedAtAsc(String conversationId);
 
+    /** Bounded latest-turns read for large threads. */
+    List<ConversationMessageEntity> findByConversationIdOrderByCreatedAtDesc(
+            String conversationId, Pageable pageable);
+
     /**
      * The same read, scoped to one user. Used when the request came from a person rather than from the
      * engine.
      */
     List<ConversationMessageEntity> findByConversationIdAndUserIdOrderByCreatedAtAsc(
             String conversationId, String userId);
+
+    List<ConversationMessageEntity> findByConversationIdAndUserIdOrderByCreatedAtAsc(
+            String conversationId, String userId, Pageable pageable);
 
     /** User-initiated delete of one conversation from the Duckbot modal. */
     long deleteByConversationId(String conversationId);

@@ -93,5 +93,26 @@ class DaemonCommandRegistryHeartbeatFallbackTest {
         assertTrue(d2.error().contains(DaemonCommandRegistry.ERROR_EMERGENCY_ONLY_CHANNEL));
         assertEquals("failed", s1.status());
         assertTrue(s1.error().contains(DaemonCommandRegistry.ERROR_EMERGENCY_ONLY_CHANNEL));
+
+        // Edge carrying transformScript or start-run for unverified draft key must also be refused.
+        String edgeScriptDeploy = """
+                {"workflowId":"wf-edge","version":1,"name":"temp","ephemeral":true,"draftToken":"tokEdge",
+                 "nodes":[
+                   {"id":"s1","data":{"bpmnType":"start.event"}},
+                   {"id":"e1","data":{"bpmnType":"end.event"}}
+                 ],
+                 "edges":[{"id":"ed1","source":"s1","target":"e1","data":{"transformScript":"return 1;"}}],
+                 "nodeScripts":[],"nodeImages":[]}
+                """;
+        String unverifiedDraftStart = """
+                {"workflowExecutionId":"run-unv","processKey":"Process_wf-unverified__draft_tok999",
+                 "seedVars":{},"seedContext":{"workflowExecutionId":"run-unv"}}
+                """;
+        var dEdge = reg.dispatch(new DaemonCommand("c8", "deploy", "2026-11-22T10:00:00Z", edgeScriptDeploy),
+                DaemonCommandRegistry.INBOUND_HEARTBEAT).orElseThrow();
+        var sUnv = reg.dispatch(new DaemonCommand("c9", "start-run", "2026-11-22T10:00:00Z", unverifiedDraftStart),
+                DaemonCommandRegistry.INBOUND_HEARTBEAT).orElseThrow();
+        assertEquals("failed", dEdge.status());
+        assertEquals("failed", sUnv.status());
     }
 }

@@ -241,6 +241,27 @@ class OverlayPeerListenerLlmRouteTest {
         }
     }
 
+    @Test
+    void llmRoute_blocksAdminLifecycleRoutes_andUnknownSubPaths() throws Exception {
+        AiModelProviderProxy proxy = mock(AiModelProviderProxy.class);
+        OverlayPeerListener listener = new OverlayPeerListener("127.0.0.1", 0,
+                mock(HelperExecuteService.class), PeerCallAuthenticator.allowAll(), proxy, MAPPER);
+        listener.start();
+        try {
+            for (String admin : new String[]{"load", "unload", "download", "download/status"}) {
+                HttpResponse<String> resp = post(listener.boundPort(),
+                        "/sqs/v1/overlay/llm/" + admin, "{\"model\":\"m\"}");
+                assertEquals(403, resp.statusCode(), "admin LLM route must be blocked on overlay: " + admin);
+            }
+            HttpResponse<String> unknown = post(listener.boundPort(),
+                    "/sqs/v1/overlay/llm/internal-debug", "{}");
+            assertEquals(404, unknown.statusCode());
+            verify(proxy, never()).forward(any(), any(), any(), any(), any());
+        } finally {
+            listener.stop();
+        }
+    }
+
     private static HttpResponse<String> post(int port, String path, String body) throws Exception {
         HttpRequest req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
                 .header("Content-Type", "application/json")

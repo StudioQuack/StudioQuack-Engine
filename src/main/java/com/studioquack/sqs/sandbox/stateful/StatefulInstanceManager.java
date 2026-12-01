@@ -6,19 +6,25 @@ import com.studioquack.sqs.command.BespokeFilePaths;
 import com.studioquack.sqs.sandbox.helperchan.HelperPipeChannel;
 import com.studioquack.sqs.sandbox.helperchan.HelperRequestRouter;
 import com.studioquack.sqs.sandbox.oci.CgroupCaps;
+import com.studioquack.sqs.sandbox.oci.HardeningArgs;
 import com.studioquack.sqs.sandbox.oci.HelperBroker;
 import com.studioquack.sqs.sandbox.oci.ShExec;
 import com.studioquack.sqs.sandbox.oci.SandboxNetworkEnsure;
 import com.studioquack.sqs.sandbox.oci.SandboxNetworks;
 import com.studioquack.sqs.sandbox.oci.SeccompProfile;
+import com.studioquack.sqs.sandbox.runtime.ContainerEnv;
 import com.studioquack.sqs.sandbox.runtime.ContainerRuntime;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -45,6 +51,8 @@ public class StatefulInstanceManager {
 
     /** Matches a sha256 content digest anywhere in podman {@code load} output. */
     private static final Pattern SHA256 = Pattern.compile("sha256:[0-9a-f]{12,64}");
+    /** Valid POSIX environment variable identifier syntax for container {@code --env-file} entries. */
+    private static final Pattern ENV_KEY_PATTERN = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*$");
 
     /** Operator-/app-facing note when plant/readiness/launch fails (BYO image missing python3). */
     static final String BROKER_NOTE_NO_RUNTIME =
@@ -262,35 +270,33 @@ public class StatefulInstanceManager {
      * content digest. The tarball is planted by the upload ingress at {@code <blobStore>/<safeRef>.tar}.
      */
     public LoadResult loadImage(String envId, String ref, String displayName) {
-        if (ref == null || ref.isBlank()) {
-            return new LoadResult(ref, null, StatefulStatus.FAILED);
-        }
+        String safeRef = HardeningArgs.requireSafeImageRef(ref);
         if (!cli.available()) {
-            log.warn("[SQ-6] load-oci-image ref={} — no container runtime available; reporting FAILED", ref);
-            return new LoadResult(ref, null, StatefulStatus.FAILED);
+            log.warn("[SQ-6] load-oci-image ref={} — no container runtime available; reporting FAILED", safeRef);
+            return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
-        Path tar = blobStore.pathFor(ref);
+        Path tar = blobStore.pathFor(safeRef);
         if (!Files.isRegularFile(tar)) {
             log.warn("[SQ-6] load-oci-image ref={} — no blob at {} (upload it first); reporting FAILED",
-                    ref, tar);
-            return new LoadResult(ref, null, StatefulStatus.FAILED);
+                    safeRef, tar);
+            return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
         try {
             OciCli.Result r = cli.run(List.of(cli.cliPath(), "load", "-i", tar.toString()), lifecycleTimeout());
             if (!r.ok()) {
-                log.warn("[SQ-6] load-oci-image ref={} exit={} err={}", ref, r.exitCode(), r.firstErrLine());
-                return new LoadResult(ref, null, StatefulStatus.FAILED);
+                log.warn("[SQ-6] load-oci-image ref={} exit={} err={}", safeRef, r.exitCode(), r.firstErrLine());
+                return new LoadResult(safeRef, null, StatefulStatus.FAILED);
             }
             String digest = parseDigest(r.stdout());
             if (digest == null) {
                 // Fall back to inspecting the ref for its image id (digest-equivalent).
-                digest = inspectImageDigest(ref);
+                digest = inspectImageDigest(safeRef);
             }
-            log.info("[SQ-6] load-oci-image ref={} LOADED digest={}", ref, digest);
-            return new LoadResult(ref, digest, StatefulStatus.LOADED);
+            log.info("[SQ-6] load-oci-image ref={} LOADED digest={}", safeRef, digest);
+            return new LoadResult(safeRef, digest, StatefulStatus.LOADED);
         } catch (Exception e) {
-            log.warn("[SQ-6] load-oci-image ref={} error: {}", ref, e.toString());
-            return new LoadResult(ref, null, StatefulStatus.FAILED);
+            log.warn("[SQ-6] load-oci-image ref={} error: {}", safeRef, e.toString());
+            return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
     }
 
@@ -314,31 +320,29 @@ public class StatefulInstanceManager {
      * side-car never came up (exit=-1 after ~121s, looping per reconcile).
      */
     public LoadResult pullImage(String envId, String ref, String displayName, Duration timeout) {
-        if (ref == null || ref.isBlank()) {
-            return new LoadResult(ref, null, StatefulStatus.FAILED);
-        }
+        String safeRef = HardeningArgs.requireSafeImageRef(ref);
         if (!cli.available()) {
-            log.warn("[ITEM5] pull-oci-image ref={} — no container runtime available; reporting FAILED", ref);
-            return new LoadResult(ref, null, StatefulStatus.FAILED);
+            log.warn("[ITEM5] pull-oci-image ref={} — no container runtime available; reporting FAILED", safeRef);
+            return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
         try {
             // Anonymous pull — we deliberately pass NO --creds / auth so we never
             // exceed an authenticated quota and never store a Docker Hub credential.
-            OciCli.Result r = cli.run(List.of(cli.cliPath(), "pull", ref), timeout);
+            OciCli.Result r = cli.run(List.of(cli.cliPath(), "pull", "--", safeRef), timeout);
             if (!r.ok()) {
-                log.warn("[ITEM5] pull-oci-image ref={} exit={} err={}", ref, r.exitCode(), r.firstErrLine());
-                return new LoadResult(ref, null, StatefulStatus.FAILED);
+                log.warn("[ITEM5] pull-oci-image ref={} exit={} err={}", safeRef, r.exitCode(), r.firstErrLine());
+                return new LoadResult(safeRef, null, StatefulStatus.FAILED);
             }
             // podman pull prints the resolved digest; fall back to inspecting the ref.
             String digest = parseDigest(r.stdout());
             if (digest == null) {
-                digest = inspectImageDigest(ref);
+                digest = inspectImageDigest(safeRef);
             }
-            log.info("[ITEM5] pull-oci-image ref={} ACTIVE digest={}", ref, digest);
-            return new LoadResult(ref, digest, StatefulStatus.ACTIVE);
+            log.info("[ITEM5] pull-oci-image ref={} ACTIVE digest={}", safeRef, digest);
+            return new LoadResult(safeRef, digest, StatefulStatus.ACTIVE);
         } catch (Exception e) {
-            log.warn("[ITEM5] pull-oci-image ref={} error: {}", ref, e.toString());
-            return new LoadResult(ref, null, StatefulStatus.FAILED);
+            log.warn("[ITEM5] pull-oci-image ref={} error: {}", safeRef, e.toString());
+            return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
     }
 
@@ -359,16 +363,17 @@ public class StatefulInstanceManager {
      * every RUN-time fetch fail with "dns error" while the host itself resolves fine (seen on DGX OS).
      */
     public LoadResult buildImage(String ref, Path containerFile, Duration timeout, boolean hostNetwork) {
-        if (ref == null || ref.isBlank() || containerFile == null) {
-            return new LoadResult(ref, null, StatefulStatus.FAILED);
+        String safeRef = HardeningArgs.requireSafeImageRef(ref);
+        if (containerFile == null) {
+            return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
         if (!cli.available()) {
-            log.warn("[SQ-6] build-image ref={} — no container runtime available; reporting FAILED", ref);
-            return new LoadResult(ref, null, StatefulStatus.FAILED);
+            log.warn("[SQ-6] build-image ref={} — no container runtime available; reporting FAILED", safeRef);
+            return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
         try {
             List<String> argv = new ArrayList<>(List.of(cli.cliPath(), "build", "--pull=missing",
-                    "-t", ref, "-f", containerFile.toString()));
+                    "-t", safeRef, "-f", containerFile.toString()));
             if (hostNetwork) {
                 argv.add("--network=host");
             }
@@ -378,15 +383,15 @@ public class StatefulInstanceManager {
                 // buildah prints progress and warnings first — the REAL error is at the end of
                 // stderr, so log the tail, not the first line.
                 log.warn("[SQ-6] build-image ref={} exit={} — build output tail:\n{}",
-                        ref, r.exitCode(), stderrTail(r.stderr(), 15));
-                return new LoadResult(ref, null, StatefulStatus.FAILED);
+                        safeRef, r.exitCode(), stderrTail(r.stderr(), 15));
+                return new LoadResult(safeRef, null, StatefulStatus.FAILED);
             }
-            String digest = inspectImageDigest(ref);
-            log.info("[SQ-6] build-image ref={} ACTIVE digest={}", ref, digest);
-            return new LoadResult(ref, digest, StatefulStatus.ACTIVE);
+            String digest = inspectImageDigest(safeRef);
+            log.info("[SQ-6] build-image ref={} ACTIVE digest={}", safeRef, digest);
+            return new LoadResult(safeRef, digest, StatefulStatus.ACTIVE);
         } catch (Exception e) {
-            log.warn("[SQ-6] build-image ref={} error: {}", ref, e.toString());
-            return new LoadResult(ref, null, StatefulStatus.FAILED);
+            log.warn("[SQ-6] build-image ref={} error: {}", safeRef, e.toString());
+            return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
     }
 
@@ -404,18 +409,19 @@ public class StatefulInstanceManager {
     }
 
     /**
-     * {@code podman image exists <ref>} — true when the ref is already in the local store. Lets a
+     * {@code podman image exists -- <ref>} — true when the ref is already in the local store. Lets a
      * daemon-managed side-car (Docling) skip the pull entirely on restart and only pay the long-budget
      * pull when the image is genuinely absent.
      */
     public boolean imageExists(String ref) {
-        if (ref == null || ref.isBlank() || !cli.available()) {
+        String safeRef = HardeningArgs.requireSafeImageRef(ref);
+        if (!cli.available()) {
             return false;
         }
         try {
-            return cli.run(List.of(cli.cliPath(), "image", "exists", ref), lifecycleTimeout()).ok();
+            return cli.run(List.of(cli.cliPath(), "image", "exists", "--", safeRef), lifecycleTimeout()).ok();
         } catch (Exception e) {
-            log.debug("[SQ-6] image exists check failed ref={} (treating as absent): {}", ref, e.toString());
+            log.debug("[SQ-6] image exists check failed ref={} (treating as absent): {}", safeRef, e.toString());
             return false;
         }
     }
@@ -425,30 +431,28 @@ public class StatefulInstanceManager {
     /* ------------------------------------------------------------------ */
 
     /**
-     * ITEM 5 — {@code podman rmi <ref>} and purge any legacy uploaded tarball blob for the ref.
-     * Idempotent + never throws: a missing image / absent runtime still reports {@code STOPPED}
+     * ITEM 5 — {@code podman rmi -f -- <ref>} and purge any legacy uploaded tarball blob for the ref.
+     * Idempotent + never throws on missing image: an absent runtime still reports {@code STOPPED}
      * (removed) so the control plane can drop its row cleanly.
      */
     public DeleteResult deleteImage(String envId, String ref) {
-        if (ref == null || ref.isBlank()) {
-            return new DeleteResult(ref, StatefulStatus.FAILED);
-        }
+        String safeRef = HardeningArgs.requireSafeImageRef(ref);
         // Best-effort remove of any legacy blob-store tarball planted by the old upload flow.
         try {
-            Files.deleteIfExists(blobStore.pathFor(ref));
+            Files.deleteIfExists(blobStore.pathFor(safeRef));
         } catch (Exception e) {
-            log.warn("[ITEM5] delete-oci-image ref={} — legacy blob cleanup failed: {}", ref, e.toString());
+            log.warn("[ITEM5] delete-oci-image ref={} — legacy blob cleanup failed: {}", safeRef, e.toString());
         }
         if (cli.available()) {
             try {
                 // -f so a dangling/tagged image is removed without a manual untag step.
-                cli.run(List.of(cli.cliPath(), "rmi", "-f", ref), lifecycleTimeout());
+                cli.run(List.of(cli.cliPath(), "rmi", "-f", "--", safeRef), lifecycleTimeout());
             } catch (Exception e) {
-                log.warn("[ITEM5] delete-oci-image ref={} rmi error (treating as removed): {}", ref, e.toString());
+                log.warn("[ITEM5] delete-oci-image ref={} rmi error (treating as removed): {}", safeRef, e.toString());
             }
         }
-        log.info("[ITEM5] delete-oci-image ref={} removed", ref);
-        return new DeleteResult(ref, StatefulStatus.STOPPED);
+        log.info("[ITEM5] delete-oci-image ref={} removed", safeRef);
+        return new DeleteResult(safeRef, StatefulStatus.STOPPED);
     }
 
     /* ------------------------------------------------------------------ */
@@ -666,13 +670,13 @@ public class StatefulInstanceManager {
             cli.run(List.of(cli.cliPath(), "rm", "-f", inst.containerName()), lifecycleTimeout());
 
             StatefulRunArgs runArgs = buildRunArgs(inst, imageRef, hostPort, containerPort, extraEnv, reversePort);
-            OciCli.Result r = runContainer(runArgs);
+            OciCli.Result r = runContainer(inst, runArgs);
             // `run -d` stderr is the runtime's own: a cgroup controller crun cannot open is
             // dropped and the start retried, at most once per controller.
             while (!r.ok() && CgroupCaps.noteDetachedStartFailure(r.stderr())) {
                 removeFailedStartContainer(inst);
                 runArgs = buildRunArgs(inst, imageRef, hostPort, containerPort, extraEnv, reversePort);
-                r = runContainer(runArgs);
+                r = runContainer(inst, runArgs);
             }
             if (!r.ok()) {
                 log.warn("[SQ-6] start-stateful-instance env={} ref={} exit={} err={}",
@@ -990,7 +994,8 @@ public class StatefulInstanceManager {
                 Integer reversePort = live.publishedReversePort();
                 // Stop first so start() does not hit the already-live refuse path. Volume is KEPT.
                 stop(envId, instanceId);
-                // extraEnv/hostPort/containerPort are Docling-only — we skip those instances.
+                // extraEnv/hostPort/containerPort are platform-managed-only — both docling and
+                // sq-builtin-node-library are skipped by live.isPlatformManaged() above.
                 StartResult started = start(envId, imageRef, stateful, caps, null, null, null, null,
                         reversePort);
                 if (!StatefulStatus.RUNNING.equals(started.status())) {
@@ -1346,6 +1351,11 @@ public class StatefulInstanceManager {
         if (old == null || !old.isRunning() || old.containerId() == null) {
             return new ImageReplaceResult(false, "not running", false);
         }
+        String preLockRefusal = startRefusal(old.envId(), old.imageRef());
+        if (preLockRefusal != null) {
+            return new ImageReplaceResult(false,
+                    preLockRefusal.isEmpty() ? "container runtime unavailable" : preLockRefusal, false);
+        }
         Object lock = startLocks.computeIfAbsent(old.key(), k -> new Object());
         String oldCid;
         StatefulInstance successor;
@@ -1353,6 +1363,11 @@ public class StatefulInstanceManager {
             old = byInstanceId.get(instanceId);
             if (old == null || !old.isRunning() || old.containerId() == null) {
                 return new ImageReplaceResult(false, "not running", false);
+            }
+            String refusal = startRefusal(old.envId(), old.imageRef());
+            if (refusal != null) {
+                return new ImageReplaceResult(false,
+                        refusal.isEmpty() ? "container runtime unavailable" : refusal, false);
             }
             // The drain below runs outside this lock, so a second replace could otherwise
             // `rm -f` the alternate name a predecessor is still draining under.
@@ -1379,7 +1394,7 @@ public class StatefulInstanceManager {
                 });
                 StatefulRunArgs runArgs = buildRunArgs(successor, old.imageRef(), null, null, null,
                         old.publishedReversePort());
-                OciCli.Result r = runContainer(runArgs);
+                OciCli.Result r = runContainer(successor, runArgs);
                 if (!r.ok()) {
                     String reason = r.firstErrLine();
                     if (reason == null || reason.isBlank()) {
@@ -1421,6 +1436,8 @@ public class StatefulInstanceManager {
                 log.warn("[SQ-6] image-replace instanceId={} — successor failed ({}); old keeps serving",
                         instanceId, e.toString());
                 closeBrokerChannel(successorId);
+                // Release successor's network pin (never old's) if assignInstanceNetwork already ran.
+                releaseNetworkPin(successor);
                 cli.run(List.of(cli.cliPath(), "rm", "-f", successorName), lifecycleTimeout());
                 return new ImageReplaceResult(false, e.toString(), false);
             }
@@ -1653,13 +1670,109 @@ public class StatefulInstanceManager {
     }
 
     /**
-     * Argv is name-only; the container env map is applied to the podman child (the {@code systemd-run
-     * --scope} wrapper passes it through to podman unchanged).
+     * Passes all container environment variables exclusively via a temporary {@code 0600}
+     * {@code --env-file} (never in {@code ProcessBuilder.environment()}) and stamps
+     * {@link StatefulCaps#CAPS_LABEL} on launched user stateful containers for restart recovery.
      */
-    private OciCli.Result runContainer(StatefulRunArgs args) {
-        List<String> argv = containerScope().wrap(args.toArgv(), args.containerName(),
-                System.currentTimeMillis());
-        return cli.run(argv, null, lifecycleTimeout(), args.containerEnv());
+    private OciCli.Result runContainer(StatefulInstance inst, StatefulRunArgs args) {
+        Map<String, String> containerEnv = args.containerEnv();
+        List<String> podmanArgv = stripBareEnvFlags(args.toArgv(), containerEnv.keySet());
+        if (inst != null && !inst.isPlatformManaged() && podmanArgv.size() >= 2) {
+            StatefulCaps rawCaps = inst.caps();
+            StatefulCaps stampCaps = (rawCaps == null
+                    || (rawCaps.cpu() <= 0 && rawCaps.ramMb() <= 0 && rawCaps.diskMb() <= 0))
+                    ? StatefulCaps.defaults()
+                    : rawCaps;
+            podmanArgv.add(2, StatefulCaps.CAPS_LABEL + "=" + stampCaps.toLabelValue());
+            podmanArgv.add(2, "--label");
+        }
+        Path envFile = null;
+        try {
+            if (!containerEnv.isEmpty()) {
+                envFile = writeOwnerOnlyEnvFile(containerEnv);
+                if (podmanArgv.size() >= 2) {
+                    podmanArgv.add(2, envFile.toAbsolutePath().toString());
+                    podmanArgv.add(2, "--env-file");
+                } else {
+                    podmanArgv.add("--env-file");
+                    podmanArgv.add(envFile.toAbsolutePath().toString());
+                }
+            }
+            List<String> wrapped = containerScope().wrap(
+                    List.copyOf(podmanArgv), args.containerName(), System.currentTimeMillis());
+            return cli.run(wrapped, null, lifecycleTimeout(), Map.of());
+        } finally {
+            ContainerEnv.deleteQuietly(envFile);
+        }
+    }
+
+    private static List<String> stripBareEnvFlags(List<String> argv, java.util.Set<String> envNames) {
+        List<String> out = new ArrayList<>(argv.size() + 4);
+        for (int i = 0; i < argv.size(); i++) {
+            String token = argv.get(i);
+            if ("-e".equals(token) && i + 1 < argv.size() && envNames.contains(argv.get(i + 1))) {
+                i++;
+                continue;
+            }
+            out.add(token);
+        }
+        return out;
+    }
+
+    private Path writeOwnerOnlyEnvFile(Map<String, String> vars) {
+        StringBuilder body = new StringBuilder();
+        for (Map.Entry<String, String> e : vars.entrySet()) {
+            String key = e.getKey();
+            if (key == null || !ENV_KEY_PATTERN.matcher(key).matches()) {
+                throw new IllegalArgumentException("invalid container env variable name: " + key);
+            }
+            String val = sanitizeEnvValue(e.getValue());
+            body.append(key).append('=').append(val).append('\n');
+        }
+        Path root = (props != null && props.getBlobStore() != null && !props.getBlobStore().isBlank())
+                ? Path.of(props.getBlobStore()).toAbsolutePath().normalize()
+                : ContainerEnv.dataDir().toAbsolutePath().normalize();
+        try {
+            Path dir = root.resolve("container-env");
+            Files.createDirectories(dir);
+            setPosixPermissionsQuietly(dir, "rwx------");
+            Path tmp = dir.resolve("stateful-env-" + UUID.randomUUID() + ".tmp");
+            Files.writeString(tmp, body.toString(), StandardCharsets.UTF_8);
+            setPosixPermissionsQuietly(tmp, "rw-------");
+            Path dest = dir.resolve("stateful-env-" + UUID.randomUUID() + ".env");
+            try {
+                Files.move(tmp, dest, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException ex) {
+                Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING);
+            }
+            setPosixPermissionsQuietly(dest, "rw-------");
+            return dest;
+        } catch (IOException e) {
+            throw new IllegalStateException("could not write stateful container env-file: "
+                    + e.getClass().getSimpleName(), e);
+        }
+    }
+
+    private static String sanitizeEnvValue(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c != '\r' && c != '\n' && c != '\0') {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
+    private static void setPosixPermissionsQuietly(Path path, String mode) {
+        try {
+            Files.setPosixFilePermissions(path, PosixFilePermissions.fromString(mode));
+        } catch (UnsupportedOperationException | IOException ignored) {
+            // non-POSIX filesystem or best-effort chmod
+        }
     }
 
     private volatile ContainerScope containerScope;
@@ -1723,8 +1836,13 @@ public class StatefulInstanceManager {
                 .env("SQ_HELPER_SOCKET", HelperBroker.SOCKET_PATH);
         if (extraEnv != null) {
             for (Map.Entry<String, String> e : extraEnv.entrySet()) {
-                if (e.getKey() != null && !e.getKey().isBlank()) {
-                    b.env(e.getKey(), e.getValue() == null ? "" : e.getValue());
+                String k = e.getKey();
+                if (k != null && !k.isBlank()) {
+                    String trimmedKey = k.trim();
+                    if (!ENV_KEY_PATTERN.matcher(trimmedKey).matches()) {
+                        throw new IllegalArgumentException("invalid stateful extraEnv key: " + trimmedKey);
+                    }
+                    b.env(trimmedKey, sanitizeEnvValue(e.getValue()));
                 }
             }
         }
@@ -1863,9 +1981,12 @@ public class StatefulInstanceManager {
                 if (containerName.isEmpty()) {
                     containerName = props.getContainerNamePrefix() + instanceId;
                 }
+                StatefulCaps restoredCaps = StatefulInstance.isBuiltinNodeLibrary(instanceId)
+                        ? StatefulCaps.uncapped()
+                        : StatefulCaps.fromLabelOrDefaults(labels.path(StatefulCaps.CAPS_LABEL).asText(""));
                 StatefulInstance adopted = new StatefulInstance(instanceId, envId, imageRef,
                         containerName, props.getVolumeNamePrefix() + instanceId,
-                        StatefulCaps.uncapped(), true);
+                        restoredCaps, true);
                 adopted.setContainerId(containerId);
                 adopted.setStatus(StatefulStatus.RUNNING);
                 adopted.setPublishedReversePort(port);
@@ -2106,11 +2227,14 @@ public class StatefulInstanceManager {
             }
 
             // ADOPT: rebuild the registry record from container labels so stop/status/dispatch and
-            // the refuse-second-start guard work again. Caps re-apply on the NEXT start; the live
-            // container keeps whatever it was created with.
+            // the refuse-second-start guard work again. Restore user caps from CAPS_LABEL (or defaults
+            // for legacy unlabeled user containers); uncapped is reserved strictly for sq-builtin-node-library.
+            StatefulCaps restoredCaps = StatefulInstance.isBuiltinNodeLibrary(instanceId)
+                    ? StatefulCaps.uncapped()
+                    : StatefulCaps.fromLabelOrDefaults(labels.path(StatefulCaps.CAPS_LABEL).asText(""));
             StatefulInstance adopted = new StatefulInstance(instanceId, envId, imageRef,
                     containerName.isEmpty() ? props.getContainerNamePrefix() + instanceId : containerName,
-                    props.getVolumeNamePrefix() + instanceId, StatefulCaps.uncapped(), true);
+                    props.getVolumeNamePrefix() + instanceId, restoredCaps, true);
             adopted.setContainerId(containerId);
             adopted.setStatus(StatefulStatus.RUNNING);
             adopted.setDispatchCapable(dispatchCapableFromLabels(labels));
@@ -2522,6 +2646,7 @@ public class StatefulInstanceManager {
     private void removeFailedStartContainer(StatefulInstance inst) {
         closeBrokerChannel(inst.containerId());
         inst.setBrokerReady(false);
+        releaseNetworkPin(inst);
         try {
             cli.run(List.of(cli.cliPath(), "rm", "-f", inst.containerName()), lifecycleTimeout());
         } catch (Exception cleanupError) {
@@ -2531,8 +2656,9 @@ public class StatefulInstanceManager {
 
     private String inspectImageDigest(String ref) {
         try {
+            String safeRef = HardeningArgs.requireSafeImageRef(ref);
             OciCli.Result r = cli.run(List.of(cli.cliPath(), "image", "inspect",
-                    "--format", "{{.Id}}", ref), lifecycleTimeout());
+                    "--format", "{{.Id}}", "--", safeRef), lifecycleTimeout());
             String id = r.ok() ? r.out() : "";
             return id.isEmpty() ? null : id;
         } catch (Exception e) {
@@ -2546,8 +2672,9 @@ public class StatefulInstanceManager {
      */
     private boolean inspectImageDispatchCapable(String ref) {
         try {
+            String safeRef = HardeningArgs.requireSafeImageRef(ref);
             OciCli.Result r = cli.run(List.of(cli.cliPath(), "image", "inspect",
-                    "--format", "{{json .Config.Labels}}", ref), lifecycleTimeout());
+                    "--format", "{{json .Config.Labels}}", "--", safeRef), lifecycleTimeout());
             if (!r.ok()) {
                 return false;
             }

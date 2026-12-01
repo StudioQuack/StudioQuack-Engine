@@ -5,10 +5,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studioquack.sqs.channel.command.DaemonCommand;
 import com.studioquack.sqs.channel.command.DaemonCommandHandler;
 import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
+import com.studioquack.sqs.channel.config.SqsChannelProperties;
 import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager;
 import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager.StatusResult;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
@@ -30,6 +32,13 @@ public class StatusStatefulInstanceCommandHandler implements DaemonCommandHandle
     private final ObjectMapper objectMapper;
     private final StatefulInstanceManager manager;
 
+    private SqsChannelProperties channel;
+
+    @Autowired(required = false)
+    public void setChannelProperties(SqsChannelProperties channel) {
+        this.channel = channel;
+    }
+
     @Override
     public String type() {
         return TYPE;
@@ -43,7 +52,13 @@ public class StatusStatefulInstanceCommandHandler implements DaemonCommandHandle
         } catch (Exception parse) {
             return DaemonCommandOutcome.failed("status-stateful-instance: malformed payload: " + message(parse));
         }
-        String envId = text(payload, "envId");
+        final String envId;
+        try {
+            envId = CommandEnvGuard.resolveAndVerifyEnvId(
+                    text(payload, "envId"), channel == null ? null : channel.getEnvId());
+        } catch (IllegalArgumentException mismatch) {
+            return DaemonCommandOutcome.failed("status-stateful-instance: " + mismatch.getMessage());
+        }
         String instanceId = text(payload, "instanceId");
         if (instanceId == null || instanceId.isBlank()) {
             return DaemonCommandOutcome.failed("status-stateful-instance: payload missing 'instanceId'");

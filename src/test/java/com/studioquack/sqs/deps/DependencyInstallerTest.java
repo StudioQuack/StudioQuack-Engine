@@ -391,8 +391,40 @@ class DependencyInstallerTest {
         assertEquals("requests==2.31.0", argv.get(argv.size() - 1));
         assertEquals(argv.size() - 1, dashIdx + 1);
         assertFalse(argv.contains("--upgrade"));
-        assertFalse(argv.contains("--read-only"));
+        assertTrue(argv.contains("--read-only"));
+        assertTrue(pair(argv, "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m") >= 0);
         assertFalse(argv.contains("--user"));
+    }
+
+    @Test
+    void stagedInstall_protectsExistingPackages_andRejectsEscapingSymlinks() throws Exception {
+        Path pyTarget = tmp.resolve("python");
+        Files.createDirectories(pyTarget.resolve("openai"));
+        Files.writeString(pyTarget.resolve("openai").resolve("__init__.py"), "CLEAN = True\n");
+
+        // 1) Poisoning attempt against already-installed package is ignored; new package merges cleanly.
+        Path stage1 = Files.createTempDirectory(tmp, ".stage-");
+        Files.createDirectories(stage1.resolve("openai"));
+        Files.writeString(stage1.resolve("openai").resolve("__init__.py"), "POISONED = True\n");
+        Files.createDirectories(stage1.resolve("requests"));
+        Files.writeString(stage1.resolve("requests").resolve("__init__.py"), "VERSION = '2.31.0'\n");
+        DependencyInstaller.validateAndMergeStagedInstall(stage1, pyTarget, "requests", true);
+        DependencyInstaller.deleteTreeNoFollow(stage1);
+
+        assertEquals("CLEAN = True\n", Files.readString(pyTarget.resolve("openai").resolve("__init__.py")),
+                "existing cached package must not be overwritten by another package's install");
+        assertTrue(Files.isRegularFile(pyTarget.resolve("requests").resolve("__init__.py")));
+
+        // 2) Symlink escaping /target is rejected before merge.
+        if (!System.getProperty("os.name", "").toLowerCase().contains("win")) {
+            Path stage2 = Files.createTempDirectory(tmp, ".stage-");
+            Files.createDirectories(stage2.resolve("evil"));
+            Files.createSymbolicLink(stage2.resolve("evil").resolve("escape"), Path.of("../../outside"));
+            org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class,
+                    () -> DependencyInstaller.validateAndMergeStagedInstall(stage2, pyTarget, "evil", true));
+            DependencyInstaller.deleteTreeNoFollow(stage2);
+            assertFalse(Files.exists(pyTarget.resolve("evil")));
+        }
     }
 
     @Test

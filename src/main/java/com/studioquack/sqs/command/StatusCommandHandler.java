@@ -219,14 +219,25 @@ public class StatusCommandHandler implements DaemonCommandHandler {
             // Tamper events: the beat's payload while the daemon beats; this reply is their prompt
             // path home once the cadence goes silent on a confirmed overlay. Same send-or-lose
             // drain semantics as the beat — never re-queued.
+            // Pre-serialize `body` BEFORE draining tamper events so a serialization fault in any
+            // resource/telemetry snapshot can never lose queued tamper alerts.
+            String serialized = objectMapper.writeValueAsString(body);
             if (tamperEventReporter != null) {
                 List<com.studioquack.sqs.channel.TamperEventReporter.TamperEvent> tamperEvents =
                         tamperEventReporter.drain();
                 if (!tamperEvents.isEmpty()) {
                     body.put("tamperEvents", tamperEvents);
+                    try {
+                        serialized = objectMapper.writeValueAsString(body);
+                    } catch (Exception serEx) {
+                        for (var evt : tamperEvents) {
+                            tamperEventReporter.report(evt.type(), evt.detail());
+                        }
+                        throw serEx;
+                    }
                 }
             }
-            return DaemonCommandOutcome.ok(objectMapper.writeValueAsString(body));
+            return DaemonCommandOutcome.ok(serialized);
         } catch (Exception e) {
             return DaemonCommandOutcome.failed("status failed: " + message(e));
         }

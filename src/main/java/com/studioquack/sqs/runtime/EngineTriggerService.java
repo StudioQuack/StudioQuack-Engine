@@ -3,9 +3,10 @@ package com.studioquack.sqs.runtime;
 import com.studioquack.sqs.engine.SqsEngine;
 import com.studioquack.sqs.engine.runtime.EngineVariableNames;
 import com.studioquack.sqs.execution.runtime.RefOnlyVariableGuard;
-import lombok.RequiredArgsConstructor;
+import com.studioquack.sqs.sandbox.redactor.Redactor;
 import lombok.extern.slf4j.Slf4j;
 import org.activiti.engine.ActivitiObjectNotFoundException;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.HashMap;
@@ -17,10 +18,22 @@ import java.util.Map;
  */
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class EngineTriggerService {
 
+    public static final int MAX_ERROR_MESSAGE_LENGTH = 512;
+
     private final SqsEngine sqsEngine;
+    private final Redactor redactor;
+
+    public EngineTriggerService(SqsEngine sqsEngine) {
+        this(sqsEngine, new Redactor());
+    }
+
+    @Autowired
+    public EngineTriggerService(SqsEngine sqsEngine, Redactor redactor) {
+        this.sqsEngine = sqsEngine;
+        this.redactor = redactor != null ? redactor : new Redactor();
+    }
 
     /**
      * Resumes the ReceiveTask identified by {@code executionId} with a successful result. The
@@ -47,6 +60,11 @@ public class EngineTriggerService {
         Map<String, Object> vars = refOnlyVariables == null ? Map.of() : refOnlyVariables;
         RefOnlyVariableGuard.assertRefOnly(vars);
         if (routeTokens != null && !routeTokens.isEmpty()) {
+            Map<String, Object> routeCheck = new HashMap<>(routeTokens.size());
+            for (Map.Entry<String, Object> token : routeTokens.entrySet()) {
+                routeCheck.put(EngineVariableNames.routeTokenVariableName(token.getKey()), token.getValue());
+            }
+            RefOnlyVariableGuard.assertRefOnly(routeCheck);
             try {
                 for (Map.Entry<String, Object> token : routeTokens.entrySet()) {
                     sqsEngine.setRouteToken(executionId, token.getKey(), token.getValue());
@@ -96,7 +114,13 @@ public class EngineTriggerService {
         Map<String, Object> vars = new HashMap<>(4);
         vars.put(EngineVariableNames.ERROR_CODE, code);
         if (errorMessage != null && !errorMessage.isBlank()) {
-            vars.put(EngineVariableNames.ERROR_MESSAGE, errorMessage);
+            String redacted = redactor.redact(errorMessage);
+            if (redacted != null && !redacted.isBlank()) {
+                if (redacted.length() > MAX_ERROR_MESSAGE_LENGTH) {
+                    redacted = redacted.substring(0, MAX_ERROR_MESSAGE_LENGTH);
+                }
+                vars.put(EngineVariableNames.ERROR_MESSAGE, redacted);
+            }
         }
         if (kind != null && !kind.isBlank()) {
             vars.put(EngineVariableNames.ERROR_KIND, kind);

@@ -12,10 +12,15 @@ import lombok.extern.slf4j.Slf4j;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 /**
@@ -78,8 +83,17 @@ public class HeartbeatClient {
      */
     private volatile com.studioquack.sqs.engine.update.WorkIntakeGate workIntakeGate;
 
+    private static final int MAX_PENDING_RESULTS = 1024;
+    private static final int MAX_PENDING_ACKS = 1024;
+    private static final int MAX_PENDING_TAMPER_EVENTS = 100;
+
     private final ConcurrentLinkedQueue<DaemonCommandResult> pendingResults = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<Ack> pendingAcks = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<TamperEventReporter.TamperEvent> pendingTamperEvents =
+            new ConcurrentLinkedQueue<>();
+    private final ConcurrentHashMap<String, AtomicLong> pendingSecurityTelemetry = new ConcurrentHashMap<>();
+    private volatile SecurityTelemetryAccumulator securityTelemetryAccumulator;
+    private final Semaphore sleepWakeup = new Semaphore(0);
     private final long startedAtMs = System.currentTimeMillis();
 
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -142,13 +156,28 @@ public class HeartbeatClient {
 
 
 
+        if (resources instanceof DefaultHeartbeatResourceProvider dhrp) {
+            this.securityTelemetryAccumulator = dhrp.detachSecurityTelemetryAccumulator();
+        }
         HeartbeatResourceProvider wrapped = HeartbeatResourceCache.wrap(resources);
         this.resources = wrapped;
         this.resourceCache = wrapped instanceof HeartbeatResourceCache cache ? cache : null;
-        this.commandDispatcher = new CommandLaneDispatcher(registry, pendingResults::add,
+        this.commandDispatcher = new CommandLaneDispatcher(registry, this::enqueueResult,
                 () -> beatNow("command-result-ready"));
         this.wgLiveness = wgLiveness;
         this.tamperEventReporter = tamperEventReporter;
+    }
+
+    public void setSecurityTelemetryAccumulator(SecurityTelemetryAccumulator accumulator) {
+        this.securityTelemetryAccumulator = accumulator;
+    }
+
+    private void enqueueResult(DaemonCommandResult r) {
+        if (r == null) {
+            return;
+        }
+        pendingResults.offer(r);
+        trimQueue(pendingResults, MAX_PENDING_RESULTS);
     }
 
     private com.studioquack.sqs.engine.quota.NodeExecutionMeter nodeExecutionMeter;
@@ -189,13 +218,22 @@ public class HeartbeatClient {
     public HeartbeatResponse beat() throws Exception {
         List<DaemonCommandResult> results = drain(pendingResults);
         List<Ack> acks = drain(pendingAcks);
+        List<TamperEventReporter.TamperEvent> tamperEvents = drainTamperEvents();
+        Map<String, Integer> secCounts = drainSecurityTelemetry();
 
-        // transferBytesTotal rides INSIDE the resources map: the backend folds it into the
+        // transferBytesTotal rides INSIDE the resources map: the control plane folds it into the
         // monthly bandwidth ledger via ingestFromResources(body.resources()). A top-level
-        // sibling field would be silently dropped by the BE heartbeat reader.
+        // sibling field would be silently dropped by the heartbeat reader.
         Map<String, Object> res = new java.util.HashMap<>(resources == null ? Map.of() : resources.resources());
+        if (!secCounts.isEmpty()) {
+            Map<String, Object> secBlock = new LinkedHashMap<>();
+            secBlock.put("schema", SecurityTelemetryAccumulator.SCHEMA);
+            secBlock.put("source", SecurityTelemetryAccumulator.SOURCE);
+            secBlock.put("counts", secCounts);
+            res.put("securityTelemetry", secBlock);
+        }
         res.put("transferBytesTotal", com.studioquack.sqs.transport.TransferByteMeter.snapshotTotal());
-        // The backend stores resources verbatim and judges this engine's silence against it.
+        // The control plane stores resources verbatim and judges this engine's silence against it.
         res.put("beatCadenceSeconds", cadence.maxBeatGapSeconds());
         res.put("daemonBuild", com.studioquack.sqs.engine.update.DaemonBuild.snapshot());
         res.put("diskGuard", com.studioquack.sqs.maintenance.DiskFullGuard.snapshot());
@@ -212,8 +250,6 @@ public class HeartbeatClient {
         }
         WgLivenessProvider.WgLiveness wg = wgLiveness == null
                 ? WgLivenessProvider.WgLiveness.down() : wgLiveness.liveness();
-        List<TamperEventReporter.TamperEvent> tamperEvents = tamperEventReporter == null
-                ? List.of() : tamperEventReporter.drain();
 
         HeartbeatRequestBody body = new HeartbeatRequestBody(
                 PROTOCOL_VERSION,
@@ -238,14 +274,18 @@ public class HeartbeatClient {
         }
         Duration timeout = Duration.ofMillis(waitMs > 0 ? waitMs + 15_000L : 30_000L);
 
-        String payload = mapper.writeValueAsString(body);
+        String payload;
+        try {
+            payload = mapper.writeValueAsString(body);
+        } catch (Exception serializeEx) {
+            restoreDrainedBeatItems(results, acks, tamperEvents, secCounts, nodeDelta);
+            throw serializeEx;
+        }
         HttpResponse<String> resp;
         try {
             resp = ChannelHttp.postJson(httpClients.get(), url, bearer, payload, timeout);
         } catch (Exception ex) {
-            if (nodeExecutionMeter != null && nodeDelta > 0L) {
-                nodeExecutionMeter.restoreDelta(nodeDelta);
-            }
+            restoreDrainedBeatItems(results, acks, tamperEvents, secCounts, nodeDelta);
             // A transport failure on the overlay base counts toward the fallback; a completed
             // round-trip is classified by its status below (gateway errors count too).
             if (resolver != null && ChannelHttp.isConnectionFailure(ex)) {
@@ -257,9 +297,7 @@ public class HeartbeatClient {
             resolver.reportResponse(resp.statusCode());
         }
         if (!ChannelHttp.isOk(resp.statusCode())) {
-            if (nodeExecutionMeter != null && nodeDelta > 0L) {
-                nodeExecutionMeter.restoreDelta(nodeDelta);
-            }
+            restoreDrainedBeatItems(results, acks, tamperEvents, secCounts, nodeDelta);
             throw new HeartbeatException("heartbeat: status " + resp.statusCode()
                     + " body=" + ChannelHttp.trim(resp.body()), resp.statusCode(), resp.body());
         }
@@ -267,16 +305,23 @@ public class HeartbeatClient {
         com.studioquack.sqs.engine.update.UpdateProbation.confirmControlPlaneContact();
         String rawBody = resp.body();
         if (rawBody == null || rawBody.isBlank()) {
+            restoreDrainedBeatItems(results, acks, tamperEvents, secCounts, nodeDelta);
             if (executionHaltGuard != null) {
                 executionHaltGuard.onControlPlaneContact();
             }
             return new HeartbeatResponse(null, List.of(), null, null);
         }
-        HeartbeatResponse parsed = mapper.readValue(rawBody, HeartbeatResponse.class);
+        HeartbeatResponse parsed;
+        try {
+            parsed = mapper.readValue(rawBody, HeartbeatResponse.class);
+        } catch (Exception parseEx) {
+            restoreDrainedBeatItems(results, acks, tamperEvents, secCounts, nodeDelta);
+            throw parseEx;
+        }
         com.studioquack.sqs.engine.halt.ExecutionHaltGuard.Mode modeBefore =
                 executionHaltGuard == null ? null : executionHaltGuard.mode();
         if (nodeExecutionMeter != null) {
-            nodeExecutionMeter.applySnapshot(parsed.nodeQuota());
+            nodeExecutionMeter.applySnapshot(parsed.nodeQuota(), nodeDelta);
         }
         // After the snapshot: the guard reads the fresh allowance when it re-evaluates the mode.
         if (executionHaltGuard != null) {
@@ -360,10 +405,8 @@ public class HeartbeatClient {
      */
     public void beatNow(String reason) {
         cadence.sendNow(reason);
-        Thread t = loopThread;
-        if (t != null) {
-            t.interrupt();
-        }
+        // Wake only the inter-beat sleep semaphore — never interrupt an in-flight HTTP postJson!
+        sleepWakeup.release();
     }
 
     /**
@@ -371,6 +414,7 @@ public class HeartbeatClient {
      */
     public void stop() {
         running.set(false);
+        sleepWakeup.release();
         Thread t = loopThread;
         if (t != null) {
             t.interrupt();
@@ -427,6 +471,7 @@ public class HeartbeatClient {
                     }
                 }
                 boolean longPolling = cadence.beginBeat() > 0;
+                sleepWakeup.drainPermits();
                 beat();
                 consecutiveAuthFailures = 0;
                 next = cadence.nextDelayMs();
@@ -503,14 +548,91 @@ public class HeartbeatClient {
             return;
         }
         try {
-            Thread.sleep(ms);
+            if (sleepWakeup.tryAcquire(ms, TimeUnit.MILLISECONDS)) {
+                sleepWakeup.drainPermits();
+            }
         } catch (InterruptedException ie) {
-            // Two callers interrupt this thread: stop() to end the loop, and beatNow() to shorten a
-            // long cadence sleep. Restoring the flag in the second case would make the very next
-            // HTTP call fail, so it is restored only when the loop is genuinely being torn down.
             if (!running.get()) {
                 Thread.currentThread().interrupt();
             }
+        }
+    }
+
+    private List<TamperEventReporter.TamperEvent> drainTamperEvents() {
+        List<TamperEventReporter.TamperEvent> out = drain(pendingTamperEvents);
+        if (tamperEventReporter != null) {
+            out.addAll(tamperEventReporter.drain());
+        }
+        if (out.size() > MAX_PENDING_TAMPER_EVENTS) {
+            return new ArrayList<>(out.subList(out.size() - MAX_PENDING_TAMPER_EVENTS, out.size()));
+        }
+        return out;
+    }
+
+    private Map<String, Integer> drainSecurityTelemetry() {
+        Map<String, Integer> fresh = securityTelemetryAccumulator == null
+                ? Map.of() : securityTelemetryAccumulator.drain();
+        if (fresh.isEmpty() && pendingSecurityTelemetry.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Integer> merged = new LinkedHashMap<>();
+        for (String cls : SecurityTelemetryAccumulator.ALLOWED_CLASSES) {
+            long total = 0L;
+            AtomicLong prev = pendingSecurityTelemetry.get(cls);
+            if (prev != null) {
+                total += prev.getAndSet(0L);
+            }
+            Integer add = fresh.get(cls);
+            if (add != null && add > 0) {
+                total += add;
+            }
+            if (total > 0L) {
+                merged.put(cls, (int) Math.min(total, Integer.MAX_VALUE));
+            }
+        }
+        return merged;
+    }
+
+    private void restoreDrainedBeatItems(List<DaemonCommandResult> results,
+                                         List<Ack> acks,
+                                         List<TamperEventReporter.TamperEvent> tamperEvents,
+                                         Map<String, Integer> secCounts,
+                                         long nodeDelta) {
+        if (nodeExecutionMeter != null && nodeDelta > 0L) {
+            nodeExecutionMeter.restoreDelta(nodeDelta);
+        }
+        if (results != null && !results.isEmpty()) {
+            for (DaemonCommandResult r : results) {
+                pendingResults.offer(r);
+            }
+            trimQueue(pendingResults, MAX_PENDING_RESULTS);
+        }
+        if (acks != null && !acks.isEmpty()) {
+            for (Ack a : acks) {
+                pendingAcks.offer(a);
+            }
+            trimQueue(pendingAcks, MAX_PENDING_ACKS);
+        }
+        if (tamperEvents != null && !tamperEvents.isEmpty()) {
+            for (TamperEventReporter.TamperEvent te : tamperEvents) {
+                pendingTamperEvents.offer(te);
+            }
+            trimQueue(pendingTamperEvents, MAX_PENDING_TAMPER_EVENTS);
+        }
+        if (secCounts != null && !secCounts.isEmpty()) {
+            for (Map.Entry<String, Integer> e : secCounts.entrySet()) {
+                if (e.getValue() != null && e.getValue() > 0
+                        && SecurityTelemetryAccumulator.ALLOWED_CLASSES.contains(e.getKey())) {
+                    pendingSecurityTelemetry.computeIfAbsent(e.getKey(), ignored -> new AtomicLong())
+                            .updateAndGet(v -> Math.min((long) Integer.MAX_VALUE, v + e.getValue()));
+                }
+            }
+        }
+    }
+
+    private static <T> void trimQueue(ConcurrentLinkedQueue<T> queue, int max) {
+        while (queue.size() > max) {
+            queue.poll();
         }
     }
 

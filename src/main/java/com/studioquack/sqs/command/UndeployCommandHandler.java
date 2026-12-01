@@ -39,9 +39,17 @@ public class UndeployCommandHandler implements DaemonCommandHandler {
     /** Null in slice tests that construct this handler by hand. */
     private com.studioquack.sqs.webhook.DeployedWebhookBindingStore webhookBindingStore;
 
+    /** Null in slice tests that construct this handler by hand. */
+    private com.studioquack.sqs.sandbox.helperchan.StreamEdgeRouter streamEdgeRouter;
+
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setWebhookBindingStore(com.studioquack.sqs.webhook.DeployedWebhookBindingStore webhookBindingStore) {
         this.webhookBindingStore = webhookBindingStore;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setStreamEdgeRouter(com.studioquack.sqs.sandbox.helperchan.StreamEdgeRouter streamEdgeRouter) {
+        this.streamEdgeRouter = streamEdgeRouter;
     }
 
     @Override
@@ -79,6 +87,9 @@ public class UndeployCommandHandler implements DaemonCommandHandler {
             }
 
             long[] removed = artifactStore.deleteArtifacts(workflowId);
+            if (streamEdgeRouter != null) {
+                streamEdgeRouter.invalidateWorkflow(workflowId);
+            }
             long files = clientFileStore.deleteScope(ClientFileStore.SCOPE_DEPLOY, workflowId);
             if (webhookBindingStore != null) {
                 webhookBindingStore.deleteForWorkflow(workflowId);

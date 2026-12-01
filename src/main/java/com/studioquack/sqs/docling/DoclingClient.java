@@ -10,6 +10,7 @@ import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.InvalidMediaTypeException;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
@@ -18,10 +19,13 @@ import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestTemplate;
+import org.springframework.web.util.UriComponentsBuilder;
 
+import java.net.URI;
 import java.time.Duration;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 /**
  * The sync {@code /v1/convert/file} endpoint is. The poll payload carries the server's sanitised
@@ -64,6 +68,8 @@ public class DoclingClient {
 
     /** Result-fetch retries against a not-yet-stored result (defensive; see {@link #fetchResult}). */
     private static final int RESULT_FETCH_ATTEMPTS = 3;
+
+    private static final Pattern SAFE_TASK_ID = Pattern.compile("^[A-Za-z0-9_-]{1,128}$");
 
     private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -149,14 +155,19 @@ public class DoclingClient {
         headers.setContentType(MediaType.MULTIPART_FORM_DATA);
         HttpEntity<MultiValueMap<String, Object>> request = new HttpEntity<>(body, headers);
 
-        ResponseEntity<String> response = restTemplate.postForEntity(submitUrl, request, String.class);
+        URI submitUri = UriComponentsBuilder.fromUriString(baseUrl)
+                .pathSegment("v1", "convert", "file", "async")
+                .build()
+                .toUri();
+        ResponseEntity<String> response = restTemplate.postForEntity(submitUri, request, String.class);
         String taskId = parseTextField(response.getBody(), "task_id");
         if (StringUtils.isBlank(taskId)) {
             throw new IllegalStateException("docling-serve accepted the conversion but returned no "
                     + "task id — cannot track it (is the serving engine a compatible docling-serve?)");
         }
-        log.debug("docling: conversion submitted taskId={}", taskId);
-        return taskId;
+        String validatedTaskId = requireSafeTaskId(taskId);
+        log.debug("docling: conversion submitted taskId={}", validatedTaskId);
+        return validatedTaskId;
     }
 
     /**
@@ -165,13 +176,17 @@ public class DoclingClient {
      * whole point of the async API — surfaced verbatim in a {@link DoclingConversionException}.
      */
     private void awaitCompletion(String taskId) {
-        String pollUrl = baseUrl + STATUS_POLL_PATH + taskId;
+        String safeTaskId = requireSafeTaskId(taskId);
+        URI pollUri = UriComponentsBuilder.fromUriString(baseUrl)
+                .pathSegment("v1", "status", "poll", safeTaskId)
+                .build()
+                .toUri();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(convertTimeoutSeconds);
         while (true) {
-            JsonNode status = getJson(pollUrl, "status poll");
+            JsonNode status = getJson(pollUri, "status poll");
             if (status == null) {
                 throw new IllegalStateException("docling-serve returned an empty status for task "
-                        + taskId + " — cannot tell whether the conversion is still running");
+                        + safeTaskId + " — cannot tell whether the conversion is still running");
             }
             String state = status.path("task_status").asText("").toLowerCase(Locale.ROOT);
             switch (state) {
@@ -184,7 +199,7 @@ public class DoclingClient {
                 }
             }
             if (System.nanoTime() >= deadline) {
-                throw new IllegalStateException("docling conversion task " + taskId + " did not finish "
+                throw new IllegalStateException("docling conversion task " + safeTaskId + " did not finish "
                         + "within the convert budget of " + convertTimeoutSeconds
                         + "s (sqs.docling.convert-timeout-seconds) — the side-car is probably still "
                         + "busy; raise that property if documents need longer");
@@ -199,23 +214,34 @@ public class DoclingClient {
      * promise, so a "Task result not found" 404 gets a couple of short retries before failing.
      */
     private String fetchResult(String taskId) {
-        String resultUrl = baseUrl + RESULT_PATH + taskId;
+        String safeTaskId = requireSafeTaskId(taskId);
+        URI resultUri = UriComponentsBuilder.fromUriString(baseUrl)
+                .pathSegment("v1", "result", safeTaskId)
+                .build()
+                .toUri();
         for (int attempt = 1; attempt <= RESULT_FETCH_ATTEMPTS; attempt++) {
             try {
-                ResponseEntity<String> response = restTemplate.getForEntity(resultUrl, String.class);
+                ResponseEntity<String> response = restTemplate.getForEntity(resultUri, String.class);
                 return requireDocumentSucceeded(response.getBody());
             } catch (HttpClientErrorException.NotFound notFound) {
                 if (attempt == RESULT_FETCH_ATTEMPTS) {
-                    throw new IllegalStateException("docling-serve reported task " + taskId
+                    throw new IllegalStateException("docling-serve reported task " + safeTaskId
                             + " successful but its result is not retrievable (404 on " + RESULT_PATH
                             + "{taskId}) — the serving engine may have evicted it", notFound);
                 }
                 log.debug("docling: result for task {} not stored yet (attempt {}/{})",
-                        taskId, attempt, RESULT_FETCH_ATTEMPTS);
+                        safeTaskId, attempt, RESULT_FETCH_ATTEMPTS);
                 sleep(1);
             }
         }
         throw new IllegalStateException("unreachable"); // the loop always returns or throws
+    }
+
+    private static String requireSafeTaskId(String taskId) {
+        if (taskId == null || !SAFE_TASK_ID.matcher(taskId).matches()) {
+            throw new IllegalStateException("docling-serve returned an invalid task id");
+        }
+        return taskId;
     }
 
     /**
@@ -257,10 +283,10 @@ public class DoclingClient {
     }
 
     /** One GET expecting a JSON body; {@code null} when the body is empty. 404 → task gone. */
-    private JsonNode getJson(String url, String what) {
+    private JsonNode getJson(URI uri, String what) {
         ResponseEntity<String> response;
         try {
-            response = restTemplate.getForEntity(url, String.class);
+            response = restTemplate.getForEntity(uri, String.class);
         } catch (HttpClientErrorException.NotFound notFound) {
             throw new IllegalStateException("docling-serve no longer knows the conversion task (404 on "
                     + what + ") — it was evicted or the side-car restarted mid-conversion", notFound);
@@ -335,11 +361,19 @@ public class DoclingClient {
      */
     MultiValueMap<String, Object> buildConvertBody(byte[] bytes, String filename, String mimeType,
                                                    String toFormatsOverride) {
-        String safeFilename = StringUtils.isBlank(filename) ? "document" : filename;
+        String safeFilename = sanitizeFilename(filename);
 
         HttpHeaders fileHeaders = new HttpHeaders();
-        fileHeaders.setContentType(StringUtils.isBlank(mimeType)
-                ? MediaType.APPLICATION_OCTET_STREAM : MediaType.parseMediaType(mimeType));
+        MediaType contentType = MediaType.APPLICATION_OCTET_STREAM;
+        if (StringUtils.isNotBlank(mimeType)) {
+            try {
+                contentType = MediaType.parseMediaType(
+                        mimeType.replace("\r", "").replace("\n", "").trim());
+            } catch (IllegalArgumentException invalidMime) {
+                contentType = MediaType.APPLICATION_OCTET_STREAM;
+            }
+        }
+        fileHeaders.setContentType(contentType);
         fileHeaders.setContentDispositionFormData(FILE_PART, safeFilename);
 
         Resource fileResource = new ByteArrayResource(bytes == null ? new byte[0] : bytes) {
@@ -398,6 +432,23 @@ public class DoclingClient {
         factory.setConnectTimeout(Duration.ofSeconds(connectTimeoutSeconds));
         factory.setReadTimeout(Duration.ofSeconds(REQUEST_READ_TIMEOUT_SECONDS));
         return new RestTemplate(factory);
+    }
+
+    static String sanitizeFilename(String raw) {
+        if (StringUtils.isBlank(raw)) {
+            return "document";
+        }
+        String cleaned = raw.replace("\r", "")
+                .replace("\n", "")
+                .replace("\"", "")
+                .replace("\u0000", "")
+                .replace('\\', '/');
+        int slash = cleaned.lastIndexOf('/');
+        if (slash >= 0) {
+            cleaned = cleaned.substring(slash + 1);
+        }
+        cleaned = cleaned.trim();
+        return cleaned.isEmpty() ? "document" : cleaned;
     }
 
     private static String normalizeBaseUrl(String baseUrl) {

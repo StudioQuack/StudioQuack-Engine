@@ -92,18 +92,30 @@ public class MessageCorrelationService {
      * Null in slice tests that construct this service by hand.
      */
     private com.studioquack.sqs.engine.halt.ExecutionHaltGuard executionHaltGuard;
+    private com.studioquack.sqs.engine.quota.NodeExecutionMeter nodeExecutionMeter;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setExecutionHaltGuard(com.studioquack.sqs.engine.halt.ExecutionHaltGuard executionHaltGuard) {
         this.executionHaltGuard = executionHaltGuard;
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setNodeExecutionMeter(com.studioquack.sqs.engine.quota.NodeExecutionMeter nodeExecutionMeter) {
+        this.nodeExecutionMeter = nodeExecutionMeter;
+    }
+
     /**
-     * Every start path (BE relay, mesh, intra-engine) refuses a new instance while the engine is halted.
+     * Every start path (BE relay, mesh, intra-engine) refuses a new instance while the engine is
+     * halted or monthly node quota is exhausted.
      */
     private void refuseNewRunWhenHalted() {
         if (executionHaltGuard != null) {
             executionHaltGuard.requireActive();
+        }
+        if (nodeExecutionMeter != null && !nodeExecutionMeter.admitNewRun()) {
+            throw new IllegalStateException(
+                    com.studioquack.sqs.engine.quota.NodeExecutionMeter.ERROR_CODE + ": "
+                            + com.studioquack.sqs.engine.quota.NodeExecutionMeter.EXHAUSTED_MESSAGE);
         }
     }
 
@@ -678,7 +690,8 @@ public class MessageCorrelationService {
             String expression = receiverCfg.get(ActivitiMessageReceiverConfigurator.ATTR_BUSINESS_KEY_EXPRESSION);
             String staticKey = receiverCfg.get(ActivitiMessageReceiverConfigurator.ATTR_CORRELATION_KEY);
             if (StringUtils.isNotBlank(expression)) {
-                startCorrelationKey = resolveBusinessKeyExpression(expression, req.msg());
+                DeployedArtifactStore.VariableScopes deployScopes = resolveDeployVariableScopes(req);
+                startCorrelationKey = resolveBusinessKeyExpression(expression, req.msg(), deployScopes);
                 if (StringUtils.isBlank(startCorrelationKey)) {
                     log.warn("webhook.message-start.rejected name={} — businessKeyExpression evaluated blank "
                             + "(the authored key derivation must resolve, or the run is unaddressable)", req.name());
@@ -745,11 +758,11 @@ public class MessageCorrelationService {
 
 
     /**
-     * {@code ${msg}} / {@code ${msg.field}} / {@code ${msg.field.nested}} — the supported business-key expression
-     * shape (dot-path into the inbound payload).
+     * {@code ${msg.<path>}} / {@code ${wf.<path>}} / {@code ${project.<path>}} — supported
+     * business-key expression shapes (dot-path into inbound payload or deploy variable scopes).
      */
-    private static final Pattern MSG_KEY_EXPR =
-            Pattern.compile("^\\$\\{\\s*msg((?:\\.[A-Za-z0-9_]+)*)\\s*}$");
+    private static final Pattern KEY_EXPR =
+            Pattern.compile("^\\$\\{\\s*(msg|wf|project)((?:\\.[A-Za-z0-9_]+)*)\\s*}$");
 
     /**
      * Reads the start element's {@code sq:receiverConfig} extension attributes into a plain map (empty when the
@@ -776,22 +789,56 @@ public class MessageCorrelationService {
         return cfg;
     }
 
+    private DeployedArtifactStore.VariableScopes resolveDeployVariableScopes(WebhookEventRequest req) {
+        if (artifactStore == null) {
+            return null;
+        }
+        String artifactKey = null;
+        if (sqsEngine != null && StringUtils.isNotBlank(req.name())) {
+            ProcessDefinition def = sqsEngine.findMessageStartDefinition(req.name());
+            if (def != null && StringUtils.isNotBlank(def.getKey())) {
+                String wfId = WorkflowGraph.workflowIdOf(def.getKey());
+                if (wfId != null) {
+                    artifactKey = wfId + WorkflowGraph.namespaceSuffixOf(def.getKey());
+                }
+            }
+        }
+        if (StringUtils.isBlank(artifactKey)) {
+            artifactKey = req.workflowId();
+        }
+        if (StringUtils.isBlank(artifactKey)) {
+            return null;
+        }
+        return artifactStore.loadDeployVariables(artifactKey).orElse(null);
+    }
+
+    static String resolveBusinessKeyExpression(String expression, Map<String, Object> msg) {
+        return resolveBusinessKeyExpression(expression, msg, null);
+    }
+
     /**
-     * Evaluates the authored {@code businessKeyExpression} against the inbound payload. Supports the
-     * {@code ${msg.<path>}} dot-path shape; a value without the expression wrapper is used as a literal key
-     * (lenient read, same convention as the sender side's correlationKey).
+     * Evaluates the authored {@code businessKeyExpression} against {@code msg}, {@code wf}
+     * ({@code globalParams}), or {@code project} ({@code projectVariables}). Literal strings
+     * without {@code ${...}} wrapper return as-is.
      */
-    private static String resolveBusinessKeyExpression(String expression, Map<String, Object> msg) {
+    static String resolveBusinessKeyExpression(String expression,
+                                               Map<String, Object> msg,
+                                               DeployedArtifactStore.VariableScopes deployScopes) {
         String expr = expression.trim();
-        var matcher = MSG_KEY_EXPR.matcher(expr);
+        var matcher = KEY_EXPR.matcher(expr);
         if (!matcher.matches()) {
             return expr;
         }
-        String path = matcher.group(1);
+        String rootName = matcher.group(1);
+        String path = matcher.group(2);
         if (path.isEmpty()) {
-            return null; // ${msg} alone cannot key a run
+            return null; // ${msg} / ${wf} / ${project} alone cannot key a run
         }
-        Object current = msg;
+        Object current = switch (rootName) {
+            case "wf" -> deployScopes == null ? null : deployScopes.globalParams();
+            case "project" -> deployScopes == null ? null : deployScopes.projectVariables();
+            default -> msg;
+        };
         for (String segment : path.substring(1).split("\\.")) {
             if (!(current instanceof Map<?, ?> map)) {
                 return null;
@@ -1093,6 +1140,14 @@ public class MessageCorrelationService {
             seedCtx.setEdges(graph.edges());
         }, () -> log.warn("webhook.message-start.seed-no-graph workflowId={} — the deploy graph row "
                 + "is missing; the run's first dispatchable node will park", workflowId));
+        artifactStore.loadDeployVariables(artifactKey).ifPresent(scopes -> {
+            if (scopes.globalParams() != null && !scopes.globalParams().isEmpty()) {
+                seedCtx.setWorkflowVariables(scopes.globalParams());
+            }
+            if (scopes.projectVariables() != null && !scopes.projectVariables().isEmpty()) {
+                seedCtx.setProjectVariables(scopes.projectVariables());
+            }
+        });
         ProcessContextRef ref = executionContextStore.snapshot(seedCtx, null);
         log.info("webhook.message-start.seeded workflowId={} businessKey={} nodes={}",
                 workflowId, businessKey,

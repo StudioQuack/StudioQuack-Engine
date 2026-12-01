@@ -5,11 +5,14 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studioquack.sqs.channel.command.DaemonCommand;
 import com.studioquack.sqs.channel.command.DaemonCommandHandler;
 import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
+import com.studioquack.sqs.channel.config.SqsChannelProperties;
+import com.studioquack.sqs.sandbox.stateful.StatefulInstance;
 import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager;
 import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager.StopResult;
 import com.studioquack.sqs.sandbox.stateful.shell.StatefulShellSessionManager;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
@@ -32,6 +35,13 @@ public class StopStatefulInstanceCommandHandler implements DaemonCommandHandler 
     private final StatefulInstanceManager manager;
     private final StatefulShellSessionManager shellSessions;
 
+    private SqsChannelProperties channel;
+
+    @Autowired(required = false)
+    public void setChannelProperties(SqsChannelProperties channel) {
+        this.channel = channel;
+    }
+
     @Override
     public String type() {
         return TYPE;
@@ -45,10 +55,25 @@ public class StopStatefulInstanceCommandHandler implements DaemonCommandHandler 
         } catch (Exception parse) {
             return DaemonCommandOutcome.failed("stop-stateful-instance: malformed payload: " + message(parse));
         }
-        String envId = text(payload, "envId");
+        final String envId;
+        try {
+            envId = CommandEnvGuard.resolveAndVerifyEnvId(
+                    text(payload, "envId"), channel == null ? null : channel.getEnvId());
+        } catch (IllegalArgumentException mismatch) {
+            return DaemonCommandOutcome.failed("stop-stateful-instance: " + mismatch.getMessage());
+        }
         String instanceId = text(payload, "instanceId");
+        String imageRef = text(payload, "imageRef");
         if (instanceId == null || instanceId.isBlank()) {
             return DaemonCommandOutcome.failed("stop-stateful-instance: payload missing 'instanceId'");
+        }
+        // Refuse platform-managed instances before manager.stop so untracked deterministic-name
+        // reaping cannot kill docling or sq-builtin-node-library either.
+        StatefulInstance tracked = manager.byInstanceId(instanceId).orElse(null);
+        if (StatefulInstance.isPlatformManagedInstance(instanceId, imageRef)
+                || (tracked != null && tracked.isPlatformManaged())) {
+            return DaemonCommandOutcome.failed(
+                    "stop-stateful-instance: platform-managed instance refused");
         }
         try {
             StopResult result = manager.stop(envId, instanceId);

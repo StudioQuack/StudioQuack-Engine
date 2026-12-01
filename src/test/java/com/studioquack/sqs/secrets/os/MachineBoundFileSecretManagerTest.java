@@ -17,6 +17,7 @@ import java.util.Properties;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -161,5 +162,49 @@ class MachineBoundFileSecretManagerTest {
                 "salt".getBytes(StandardCharsets.UTF_8),
                 "com.studioquack.sqs.other".getBytes(StandardCharsets.UTF_8), 32);
         assertNotEquals(Base64.getEncoder().encodeToString(a), Base64.getEncoder().encodeToString(b));
+    }
+
+    @Test
+    void dual_version_lazy_migration_reads_legacy_v1_and_upgrades_to_mb2_on_write() throws Exception {
+        byte[] v1Raw = new byte[32];
+        byte[] v2Raw = new byte[32];
+        RANDOM.nextBytes(v1Raw);
+        RANDOM.nextBytes(v2Raw);
+        SecretKeySpec v1Key = new SecretKeySpec(v1Raw, "AES");
+        SecretKeySpec v2Key = new SecretKeySpec(v2Raw, "AES");
+
+        // Pre-upgrade daemon writes v1 (unprefixed) ciphertext because v2Key is null.
+        MachineBoundFileSecretManager legacy = new MachineBoundFileSecretManager(null, v1Key, storeFile);
+        legacy.put("svc", "h2-pw", "legacy-h2-secret");
+        Properties beforeUpgrade = new Properties();
+        beforeUpgrade.load(new ByteArrayInputStream(Files.readAllBytes(storeFile)));
+        assertFalse(beforeUpgrade.getProperty("svc|h2-pw").startsWith("mb2:"),
+                "precondition: legacy entry has no mb2: prefix");
+
+        // Upgraded daemon has both v2Key and v1Key: reads v1 seamlessly, and upgrades to mb2: on write.
+        MachineBoundFileSecretManager upgraded = new MachineBoundFileSecretManager(v2Key, v1Key, storeFile);
+        assertEquals(Optional.of("legacy-h2-secret"), upgraded.get("svc", "h2-pw"));
+        upgraded.put("svc", "new-key", "v2-secret");
+
+        Properties afterWrite = new Properties();
+        afterWrite.load(new ByteArrayInputStream(Files.readAllBytes(storeFile)));
+        assertTrue(afterWrite.getProperty("svc|new-key").startsWith("mb2:"));
+        assertTrue(afterWrite.getProperty("svc|h2-pw").startsWith("mb2:"),
+                "legacy v1 entry opportunistically migrated to mb2: on write");
+        assertEquals(Optional.of("legacy-h2-secret"), upgraded.get("svc", "h2-pw"));
+        assertEquals(Optional.of("v2-secret"), upgraded.get("svc", "new-key"));
+    }
+
+    @Test
+    void corrupt_existing_properties_escape_rethrows_instead_of_wiping_store_on_put_or_delete() throws Exception {
+        Files.createDirectories(storeFile.getParent());
+        String rawExisting = "svc|keep=important\\uZZZZmalformed\n";
+        Files.writeString(storeFile, rawExisting, StandardCharsets.UTF_8);
+
+        MachineBoundFileSecretManager m = mgr();
+        assertThrows(SecretStoreUnavailableException.class, () -> m.put("svc", "other", "val"));
+        assertThrows(SecretStoreUnavailableException.class, () -> m.delete("svc", "other"));
+        assertEquals(rawExisting, Files.readString(storeFile, StandardCharsets.UTF_8),
+                "existing store file must never be overwritten with empty Properties on load failure");
     }
 }

@@ -20,9 +20,9 @@ import java.time.OffsetDateTime;
 @Entity
 @Table(name = "sandbox_log", indexes = {
         // Retention candidate selection: distinct runs with any row older than the cutoff.
-        @Index(name = "idx_sandbox_log_run_cdate", columnList = "workflowExecutionId, cdate"),
+        @Index(name = "idx_sandbox_log_run_cdate", columnList = "workflow_execution_id, cdate"),
         // Per-node read (local diagnostics / archive export ordering).
-        @Index(name = "idx_sandbox_log_run_node", columnList = "workflowExecutionId, nodeId"),
+        @Index(name = "idx_sandbox_log_run_node", columnList = "workflow_execution_id, node_id"),
         // Time-windowed retention / archive export scans without full-table reads.
         @Index(name = "idx_sandbox_log_cdate", columnList = "cdate")
 })

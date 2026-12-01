@@ -33,6 +33,12 @@ public final class HelperPipeChannel implements AutoCloseable {
      * so the child process's stderr pipe never fills and blocks it. */
     private static final int MAX_STDERR_LOG_LINES = 200;
 
+    /** Chunked frame reassembly bounds per pipe channel. */
+    static final int MAX_CONCURRENT_CHUNKED = 32;
+    static final int MAX_BODY_CHUNKS = 1500;
+    static final int MAX_CHUNKED_B64_CHARS = 24 * 1024 * 1024;
+    static final long CHUNKED_TTL_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(60);
+
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     /** {@code accept} is optional (absent on old brokers / buffered callers). */
@@ -159,6 +165,8 @@ public final class HelperPipeChannel implements AutoCloseable {
      * short-writes through the conmon relay and loses the frame tail + newline.
      */
     private void handleChunkedFrame(String line) {
+        long nowNanos = System.nanoTime();
+        evictExpiredChunkedRequests(nowNanos);
         JsonNode node;
         try {
             node = MAPPER.readTree(line);
@@ -172,10 +180,23 @@ public final class HelperPipeChannel implements AutoCloseable {
             return;
         }
         if (node.has("body_chunks")) {
+            int expectedChunks = node.path("body_chunks").asInt(0);
+            if (expectedChunks <= 0 || expectedChunks > MAX_BODY_CHUNKS) {
+                chunkedRequests.remove(id);
+                log.warn("helper-pipe: rejected chunked header id={} body_chunks={}", id, expectedChunks);
+                writeResponse(id, 413, "{\"error\":\"payload_too_large\"}".getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            if (!chunkedRequests.containsKey(id) && chunkedRequests.size() >= MAX_CONCURRENT_CHUNKED) {
+                log.warn("helper-pipe: rejected chunked header id={} — concurrent cap ({}) reached",
+                        id, MAX_CONCURRENT_CHUNKED);
+                writeResponse(id, 429, "{\"error\":\"too_many_chunked_requests\"}".getBytes(StandardCharsets.UTF_8));
+                return;
+            }
             chunkedRequests.put(id, new ChunkedRequest(id,
                     node.path("method").asText(""), node.path("path").asText(""),
                     node.path("bearer").asText(""), node.path("accept").asText(null),
-                    node.path("body_chunks").asInt(0)));
+                    expectedChunks, nowNanos));
             return;
         }
         ChunkedRequest pending = chunkedRequests.get(id);
@@ -183,15 +204,37 @@ public final class HelperPipeChannel implements AutoCloseable {
             log.warn("helper-pipe: body_part for unknown id={} — dropped", id);
             return;
         }
-        pending.bodyB64.append(node.path("body_part").asText(""));
+        String part = node.path("body_part").asText("");
+        if ((long) pending.bodyB64.length() + part.length() > MAX_CHUNKED_B64_CHARS) {
+            chunkedRequests.remove(id);
+            log.warn("helper-pipe: chunked request id={} exceeded {} base64 chars — rejected",
+                    id, MAX_CHUNKED_B64_CHARS);
+            writeResponse(id, 413, "{\"error\":\"payload_too_large\"}".getBytes(StandardCharsets.UTF_8));
+            return;
+        }
+        pending.bodyB64.append(part);
+        pending.lastActivityNanos = nowNanos;
         pending.receivedChunks++;
-        if (pending.expectedChunks > 0 && pending.receivedChunks >= pending.expectedChunks) {
+        if (pending.receivedChunks >= pending.expectedChunks) {
             chunkedRequests.remove(id);
             log.info("helper-pipe: reassembled chunked request id={} path={} chunks={} bodyB64Chars={}",
                     id, pathWithoutQuery(pending.path), pending.expectedChunks, pending.bodyB64.length());
             dispatchAssembled(new RequestFrame(pending.id, pending.method, pending.path,
                     pending.bearer, pending.bodyB64.toString(), pending.accept));
         }
+    }
+
+    private void evictExpiredChunkedRequests(long nowNanos) {
+        if (chunkedRequests.isEmpty()) {
+            return;
+        }
+        chunkedRequests.entrySet().removeIf(entry -> {
+            boolean expired = nowNanos - entry.getValue().lastActivityNanos > CHUNKED_TTL_NANOS;
+            if (expired) {
+                log.warn("helper-pipe: evicting stale chunked request id={}", entry.getKey());
+            }
+            return expired;
+        });
     }
 
     /** Hands a fully reassembled chunked request to a fresh virtual thread (same as a normal frame). */
@@ -255,15 +298,17 @@ public final class HelperPipeChannel implements AutoCloseable {
         private final int expectedChunks;
         private final StringBuilder bodyB64 = new StringBuilder();
         private int receivedChunks;
+        private long lastActivityNanos;
 
         private ChunkedRequest(String id, String method, String path, String bearer, String accept,
-                               int expectedChunks) {
+                               int expectedChunks, long nowNanos) {
             this.id = id;
             this.method = method;
             this.path = path;
             this.bearer = bearer;
             this.accept = accept;
             this.expectedChunks = expectedChunks;
+            this.lastActivityNanos = nowNanos;
         }
     }
 
@@ -399,6 +444,7 @@ public final class HelperPipeChannel implements AutoCloseable {
             return;
         }
         closed = true;
+        chunkedRequests.clear();
         dispatchPool.shutdown();
         try {
             stdin.close();

@@ -61,6 +61,8 @@ public class EdgeTransformPreStep {
     public static final String ERROR_EMPTY = "EDGE_TRANSFORM_EMPTY";
     public static final String RESULT_PORT = "__sq_edge_transform__";
     public static final String RESULT_STDOUT_PREFIX = "SQ_EDGE_TRANSFORM_RESULT:";
+    private static final String RESULT_STDOUT_NONCE_PREFIX = "SQ_EDGE_TRANSFORM_RESULT_";
+    private static final String EDGE_INDEX_SLOT_PREFIX = "__sq_edge_idx_";
     public static final String SYNTHETIC_NODE_PREFIX = "edge-transform ";
     public static final String SYNTHETIC_IN_PORT = "transform_in";
     public static final String SYNTHETIC_OUT_PORT = "transform_out";
@@ -164,50 +166,46 @@ public class EdgeTransformPreStep {
             byLang.computeIfAbsent(pending.language(), k -> new ArrayList<>()).add(pending);
         }
 
-        List<EdgeTransformBake> matchedBakes = new ArrayList<>();
+        // Isolate EVERY script edge transform (same-language and cross-language alike) inside its
+        // own air-gapped transform sandbox (EgressPolicy.NONE, jobMode="transform", zero Node B
+        // secrets) so an edge transform script can never read Node B's secrets or egress policy.
         Set<TransformationSpecDto> consumed = Collections.newSetFromMap(new IdentityHashMap<>());
         Map<String, Object> mergedPortValues = new LinkedHashMap<>();
 
         for (Map.Entry<String, List<PendingEdge>> entry : byLang.entrySet()) {
             String transformLang = entry.getKey();
             List<PendingEdge> edges = entry.getValue();
-            boolean match = !transformLang.isEmpty() && transformLang.equals(nodeLangWire);
-            if (match) {
-                for (PendingEdge e : edges) {
-                    matchedBakes.add(new EdgeTransformBake(
-                            e.sanitizedInbound(), e.userScript(),
-                            e.sourceNodeId(), e.targetNodeId(), e.targetPortKey()));
-                    consumed.add(e.spec());
-                }
-                continue;
-            }
 
-            // Language mismatch — one hop per distinct language (coalesced).
             Result hop = runMismatchHop(ctx, dispatchId, transformLang, edges, nodeWallMs);
             if (hop.failed()) {
                 return hop;
             }
-            for (PendingEdge e : edges) {
-                Object value = hop.prepared().inputVariables().get(e.targetPortKey());
+            Map<String, Object> hopVars = hop.prepared().inputVariables();
+            for (int i = 0; i < edges.size(); i++) {
+                PendingEdge e = edges.get(i);
+                String indexedKey = EDGE_INDEX_SLOT_PREFIX + i;
+                Object value = hopVars.containsKey(indexedKey)
+                        ? hopVars.get(indexedKey)
+                        : hopVars.get(e.targetPortKey());
                 if (isEmptyResult(value)) {
                     log.warn("edge-transform {}→{}: empty result", e.sourceNodeId(), e.targetNodeId());
                     return Result.fail(prepared, ERROR_EMPTY,
                             "edge-transform " + e.sourceNodeId() + "→" + e.targetNodeId()
                                     + ": empty result");
                 }
-                mergedPortValues.put(e.targetPortKey(), value);
+                mergePortValue(mergedPortValues, e.targetPortKey(), value);
                 applyMergedValue(ctx, e, value);
                 consumed.add(e.spec());
             }
         }
 
         PreparedInbound next = stripConsumedScripts(prepared, consumed, mergedPortValues);
-        return Result.ok(next, matchedBakes);
+        return Result.ok(next, List.of());
     }
 
     /**
-     * Maps a combined-bake (language-match) B-job failure onto edge-transform codes when the
-     * failure originated in the transform prelude.
+     * Maps a combined-bake B-job failure onto edge-transform codes only when explicit transform
+     * failure markers are present (never misattributing ordinary Node B script failures).
      */
     public String mapCombinedFailureCode(SandboxJobResponse response) {
         if (response == null || response.ok()) {
@@ -222,14 +220,15 @@ public class EdgeTransformPreStep {
         if (detail.contains(ERROR_EMPTY) || detail.contains("transform target was never written")) {
             return ERROR_EMPTY;
         }
-        if (detail.contains("TransformMissingPathError") || detail.contains("missing path")) {
+        if (detail.contains("TransformMissingPathError") || detail.contains("missing path")
+                || detail.contains("TransformDeniedError") || detail.contains("TRANSFORM_FAILED")
+                || detail.contains(ERROR_FAILED)) {
             return ERROR_FAILED;
         }
-        // Transform prelude hard-fail — treat non-zero / typed sandbox failure as edge-transform.
-        return ERROR_FAILED;
+        return null;
     }
 
-    /* ---- mismatch hop ---- */
+    /* ---- isolated transform hop ---- */
 
     private Result runMismatchHop(ExecutionContext ctx,
                                   String dispatchId,
@@ -250,15 +249,17 @@ public class EdgeTransformPreStep {
                 : edgeTransformWallMs;
         String jobId = (dispatchId == null ? "et" : dispatchId) + "-et-"
                 + transformLang + "-" + UUID.randomUUID().toString().substring(0, 8);
+        String resultNonce = UUID.randomUUID().toString();
+        boolean duplicateTargetPorts = hasDuplicateTargetPorts(edges);
 
         GenerateScriptService.BuildSourceResult built;
         try {
             if (edges.size() == 1) {
                 PendingEdge e = edges.get(0);
                 built = generateScriptService.buildEdgeTransformSource(
-                        e.sanitizedInbound(), transformLang, e.userScript());
+                        e.sanitizedInbound(), transformLang, e.userScript(), resultNonce);
             } else {
-                built = buildCoalescedMismatchSource(transformLang, edges);
+                built = buildCoalescedMismatchSource(transformLang, edges, resultNonce, duplicateTargetPorts);
             }
         } catch (Exception ex) {
             PendingEdge first = edges.get(0);
@@ -270,7 +271,7 @@ public class EdgeTransformPreStep {
         }
 
         // Synthetic standard node — one representative identity for the hop (first edge); per-edge
-        // Duck Tales rows are mirrored after the hop with each wire's IO.
+        // log rows are mirrored after the hop with each wire's IO.
         PendingEdge firstEdge = edges.get(0);
         NodeDto synthetic = buildSyntheticTransformNode(ctx, firstEdge, transformLang);
         Map<String, Object> syntheticCtx = syntheticExecutionContext(ctx, synthetic);
@@ -284,7 +285,7 @@ public class EdgeTransformPreStep {
                 .currentNodeId(synthetic.getId())
                 .executionContext(syntheticCtx)
                 .inputVariables(syntheticInputs)
-                .jobMode("system")
+                .jobMode("transform")
                 .build();
 
         reportSyntheticStarted(ctx, synthetic, transformLang);
@@ -315,10 +316,13 @@ public class EdgeTransformPreStep {
 
         Map<String, Object> portHits = new LinkedHashMap<>();
         if (edges.size() == 1) {
-            Object value = extractResult(response);
+            Object value = extractResult(response, resultNonce);
             if (isEmptyResult(value)) {
                 PendingEdge e = edges.get(0);
                 log.warn("edge-transform {}→{}: empty result", e.sourceNodeId(), e.targetNodeId());
+                reportSyntheticLog(ctx, e, transformLang, response,
+                        e.sanitizedInbound(), null, false,
+                        response.exitCode(), response.wallMs(), response.containerId(), "empty result");
                 return Result.fail(PreparedInbound.empty(), ERROR_EMPTY,
                         "edge-transform " + e.sourceNodeId() + "→" + e.targetNodeId()
                                 + ": empty result");
@@ -328,7 +332,7 @@ public class EdgeTransformPreStep {
                     edges.get(0).sanitizedInbound(), value, true,
                     response.exitCode(), response.wallMs(), response.containerId(), null);
         } else {
-            Object coalesced = extractResult(response);
+            Object coalesced = extractResult(response, resultNonce);
             if (!(coalesced instanceof Map<?, ?> map) || map.isEmpty()) {
                 PendingEdge e = edges.get(0);
                 log.warn("edge-transform {}→{}: empty result", e.sourceNodeId(), e.targetNodeId());
@@ -339,8 +343,12 @@ public class EdgeTransformPreStep {
                         "edge-transform " + e.sourceNodeId() + "→" + e.targetNodeId()
                                 + ": empty result");
             }
-            for (PendingEdge e : edges) {
-                Object value = map.get(e.targetPortKey());
+            for (int i = 0; i < edges.size(); i++) {
+                PendingEdge e = edges.get(i);
+                String indexedKey = EDGE_INDEX_SLOT_PREFIX + i;
+                Object value = map.containsKey(indexedKey)
+                        ? map.get(indexedKey)
+                        : map.get(e.targetPortKey());
                 if (isEmptyResult(value)) {
                     log.warn("edge-transform {}→{}: empty result", e.sourceNodeId(), e.targetNodeId());
                     reportSyntheticLog(ctx, e, transformLang, response,
@@ -350,7 +358,10 @@ public class EdgeTransformPreStep {
                             "edge-transform " + e.sourceNodeId() + "→" + e.targetNodeId()
                                     + ": empty result");
                 }
-                portHits.put(e.targetPortKey(), value);
+                if (duplicateTargetPorts) {
+                    portHits.put(indexedKey, value);
+                }
+                mergePortValue(portHits, e.targetPortKey(), value);
                 reportSyntheticLog(ctx, e, transformLang, response,
                         e.sanitizedInbound(), value, true,
                         response.exitCode(), response.wallMs(), response.containerId(), null);
@@ -417,16 +428,16 @@ public class EdgeTransformPreStep {
     }
 
     /**
-     * Multi-edge same-language mismatch: one acquire, sequential transforms, one result map
-     * posted on {@link #RESULT_PORT} / stdout marker.
+     * Multi-edge same-language hop: one acquire, sequential transforms, one result map
+     * posted on {@link #RESULT_PORT} / nonced stdout marker.
      */
     private GenerateScriptService.BuildSourceResult buildCoalescedMismatchSource(
-            String language, List<PendingEdge> edges) {
+            String language, List<PendingEdge> edges, String resultNonce, boolean duplicateTargetPorts) {
         // Reuse single-edge bake for the first edge's helper shell, then replace the user-script
         // slot with a multi-edge runner that rebinds source/target per edge.
         PendingEdge first = edges.get(0);
         String helper = generateScriptService.buildEdgeTransformSource(
-                first.sanitizedInbound(), language, "#placeholder").source();
+                first.sanitizedInbound(), language, "#placeholder", resultNonce).source();
         // Placeholder already interpolated away — find user-script region markers.
         String startMark = "# === user script injected below (GenerateScriptService) ===";
         String endMark = "# === end user script ===";
@@ -440,47 +451,86 @@ public class EdgeTransformPreStep {
             end = helper.indexOf(endMark);
         }
         if (start < 0 || end < 0 || end <= start) {
-            // Fall back: one bake (first edge only) — still better than N acquires for the rest.
             return generateScriptService.buildEdgeTransformSource(
-                    first.sanitizedInbound(), language, first.userScript());
+                    first.sanitizedInbound(), language, first.userScript(), resultNonce);
         }
         boolean python = isPython(language);
         StringBuilder multi = new StringBuilder();
         if (python) {
             multi.append("_sq_coalesced = {}\n");
-            for (PendingEdge e : edges) {
+            for (int i = 0; i < edges.size(); i++) {
+                PendingEdge e = edges.get(i);
+                String slotKey = duplicateTargetPorts ? (EDGE_INDEX_SLOT_PREFIX + i) : e.targetPortKey();
                 String b64 = generateScriptService.bakeJsonBase64(e.sanitizedInbound());
                 multi.append("\n_sq_inbound = _sq_json.loads(_sq_b64.b64decode('")
                         .append(b64).append("').decode('utf-8'))\n");
                 multi.append("source = _TransformSource(_sq_inbound)\n");
                 multi.append("target = _TransformTarget()\n");
                 multi.append(e.userScript()).append('\n');
-                multi.append("_sq_coalesced[").append(jsonString(e.targetPortKey()))
+                multi.append("_sq_coalesced[").append(jsonString(slotKey))
                         .append("] = target._result_or_empty()\n");
             }
-            multi.append("_sq_post_transform_result(_sq_coalesced)\n");
-            // Prevent the template footer from posting again / raising EMPTY.
+            // Leave coalesced map on target so the template footer posts once cleanly.
+            multi.append("target = _TransformTarget()\n");
             multi.append("target.replace(_sq_coalesced)\n");
         } else {
             multi.append("var _sqCoalesced = {};\n");
-            for (PendingEdge e : edges) {
+            for (int i = 0; i < edges.size(); i++) {
+                PendingEdge e = edges.get(i);
+                String slotKey = duplicateTargetPorts ? (EDGE_INDEX_SLOT_PREFIX + i) : e.targetPortKey();
                 String b64 = generateScriptService.bakeJsonBase64(e.sanitizedInbound());
-                multi.append("\n_sqInbound = JSON.parse(Buffer.from('")
+                multi.append("{\n");
+                multi.append("  _sqInbound = JSON.parse(Buffer.from('")
                         .append(b64).append("', 'base64').toString('utf-8'));\n");
-                multi.append("var source = _sqMakeSource(_sqInbound);\n");
-                multi.append("var target = _sqMakeTarget();\n");
+                multi.append("  const source = _sqMakeSource(_sqInbound);\n");
+                multi.append("  const target = _sqMakeTarget();\n");
                 multi.append(e.userScript()).append('\n');
-                multi.append("_sqCoalesced[").append(jsonString(e.targetPortKey()))
+                multi.append("  _sqCoalesced[").append(jsonString(slotKey))
                         .append("] = target._resultOrEmpty();\n");
+                multi.append("}\n");
             }
-            multi.append("_sqPostTransformResult(_sqCoalesced);\n");
+            multi.append("target = _sqMakeTarget();\n");
             multi.append("target.replace(_sqCoalesced);\n");
         }
         String source = helper.substring(0, start + startMark.length())
                 + "\n" + multi + helper.substring(end);
-        // Suppress duplicate footer post by leaving target written (footer still posts — ok,
-        // same coalesced object). Return with empty contextBase64 marker.
         return new GenerateScriptService.BuildSourceResult(source, "");
+    }
+
+    private static boolean hasDuplicateTargetPorts(List<PendingEdge> edges) {
+        if (edges == null || edges.size() <= 1) {
+            return false;
+        }
+        Set<String> seen = new HashSet<>();
+        for (PendingEdge e : edges) {
+            if (!seen.add(e.targetPortKey())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void mergePortValue(Map<String, Object> targetMap, String portKey, Object newValue) {
+        Object existing = targetMap.get(portKey);
+        if (existing instanceof Map<?, ?> existingMap && newValue instanceof Map<?, ?> incomingMap) {
+            Map<String, Object> merged = new LinkedHashMap<>();
+            existingMap.forEach((k, v) -> merged.put(String.valueOf(k), v));
+            incomingMap.forEach((k, v) -> merged.put(String.valueOf(k), deepMergeValues(merged.get(String.valueOf(k)), v)));
+            targetMap.put(portKey, merged);
+        } else {
+            targetMap.put(portKey, newValue);
+        }
+    }
+
+    private static Object deepMergeValues(Object existing, Object incoming) {
+        if (existing instanceof Map<?, ?> em && incoming instanceof Map<?, ?> im) {
+            Map<String, Object> merged = new LinkedHashMap<>();
+            em.forEach((k, v) -> merged.put(String.valueOf(k), v));
+            im.forEach((k, v) -> merged.put(String.valueOf(k), deepMergeValues(merged.get(String.valueOf(k)), v)));
+            return merged;
+        }
+        return incoming;
     }
 
     /* ---- collect / merge helpers ---- */
@@ -622,26 +672,35 @@ public class EdgeTransformPreStep {
     }
 
     Object extractResult(SandboxJobResponse response) {
+        return extractResult(response, null);
+    }
+
+    Object extractResult(SandboxJobResponse response, String nonce) {
         if (response == null) {
             return null;
         }
-        Object fromPort = response.outputVariables() == null
-                ? null : response.outputVariables().get(RESULT_PORT);
-        if (fromPort != null) {
-            // Helper-channel may leave stringified JSON.
-            return coerceJson(fromPort);
+        if (response.outputVariables() != null && response.outputVariables().containsKey(RESULT_PORT)) {
+            Object fromPort = response.outputVariables().get(RESULT_PORT);
+            if (fromPort != null) {
+                // Helper-channel may leave stringified JSON.
+                return coerceJson(fromPort);
+            }
+            return null;
         }
         String stdout = response.stdout();
         if (stdout == null || stdout.isEmpty()) {
             return null;
         }
+        String expectedPrefix = StringUtils.isNotBlank(nonce)
+                ? RESULT_STDOUT_NONCE_PREFIX + nonce + ":"
+                : RESULT_STDOUT_PREFIX;
         Object last = null;
         for (String rawLine : stdout.split("\n", -1)) {
             String line = rawLine.endsWith("\r") ? rawLine.substring(0, rawLine.length() - 1) : rawLine;
-            if (!line.startsWith(RESULT_STDOUT_PREFIX)) {
+            if (!line.startsWith(expectedPrefix)) {
                 continue;
             }
-            String json = line.substring(RESULT_STDOUT_PREFIX.length()).trim();
+            String json = line.substring(expectedPrefix.length()).trim();
             try {
                 last = objectMapper.readValue(json, Object.class);
             } catch (Exception ignore) {
@@ -654,8 +713,14 @@ public class EdgeTransformPreStep {
     private Object coerceJson(Object value) {
         if (value instanceof String s) {
             String t = s.trim();
-            if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))
-                    || (t.startsWith("\"") && t.endsWith("\""))) {
+            if ("null".equals(t)) {
+                return null;
+            }
+            if ((t.startsWith("{") && t.endsWith("}"))
+                    || (t.startsWith("[") && t.endsWith("]"))
+                    || (t.startsWith("\"") && t.endsWith("\""))
+                    || "true".equals(t) || "false".equals(t)
+                    || isJsonNumberLiteral(t)) {
                 try {
                     return objectMapper.readValue(t, Object.class);
                 } catch (Exception ignore) {
@@ -664,6 +729,14 @@ public class EdgeTransformPreStep {
             }
         }
         return value;
+    }
+
+    private static boolean isJsonNumberLiteral(String s) {
+        if (s == null || s.isEmpty()) {
+            return false;
+        }
+        char first = s.charAt(0);
+        return first == '-' || (first >= '0' && first <= '9');
     }
 
     private static boolean isEmptyResult(Object value) {

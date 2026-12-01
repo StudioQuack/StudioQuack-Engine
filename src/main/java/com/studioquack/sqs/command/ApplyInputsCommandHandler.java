@@ -78,12 +78,6 @@ public class ApplyInputsCommandHandler implements DaemonCommandHandler {
             }
             String nodeId = heldNodeOf(pid);
             if (nodeId == null) {
-                nodeId = singleTargetNodeId(payload.inputs());
-            }
-            if (nodeId == null) {
-                nodeId = singleTargetNodeId(payload.outputs());
-            }
-            if (nodeId == null) {
                 return DaemonCommandOutcome.failed(
                         "apply-inputs: no failed step is held on run " + pid);
             }
@@ -125,29 +119,6 @@ public class ApplyInputsCommandHandler implements DaemonCommandHandler {
             }
         }
         return null;
-    }
-
-    /**
-     * Fallback node resolution: the {@code targetNodeId} shared by EVERY addressed input row, or {@code null} when
-     * rows name different nodes (ambiguous — the caller must hold a failed step instead). Unaddressed rows carry
-     * no vote.
-     */
-    private static String singleTargetNodeId(List<InOutValueDto> inputs) {
-        String target = null;
-        if (inputs == null) {
-            return null;
-        }
-        for (InOutValueDto in : inputs) {
-            if (in == null || StringUtils.isBlank(in.getTargetNodeId())) {
-                continue;
-            }
-            if (target == null) {
-                target = in.getTargetNodeId();
-            } else if (!target.equals(in.getTargetNodeId())) {
-                return null;
-            }
-        }
-        return target;
     }
 
     private static String message(Throwable t) {

@@ -42,6 +42,7 @@ public class OrphanExecutionSweeper {
     private final DispatchExecutionRegistry dispatchRegistry;
     private final SubPiPendingRepository subPiRepo;
     private final SubPiPendingTxService subPiTx;
+    private final SubProcessCompletionRegistry subProcessCompletionRegistry;
     private final EngineTriggerService engineTriggerService;
     private final SqsEngine sqsEngine;
     private final MeterRegistry meterRegistry;
@@ -57,6 +58,24 @@ public class OrphanExecutionSweeper {
                                   EngineTriggerService engineTriggerService,
                                   SqsEngine sqsEngine,
                                   MeterRegistry meterRegistry,
+                                  boolean enabled,
+                                  long staleThresholdMs,
+                                  long retentionMs) {
+        this(dispatchRepo, dispatchTx, dispatchRegistry, subPiRepo, subPiTx, null,
+                engineTriggerService, sqsEngine, meterRegistry, enabled, staleThresholdMs, retentionMs);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public OrphanExecutionSweeper(DispatchWaitStateRepository dispatchRepo,
+                                  DispatchWaitStateTxService dispatchTx,
+                                  DispatchExecutionRegistry dispatchRegistry,
+                                  SubPiPendingRepository subPiRepo,
+                                  SubPiPendingTxService subPiTx,
+                                  @org.springframework.beans.factory.annotation.Autowired(required = false)
+                                  SubProcessCompletionRegistry subProcessCompletionRegistry,
+                                  EngineTriggerService engineTriggerService,
+                                  SqsEngine sqsEngine,
+                                  MeterRegistry meterRegistry,
                                   @Value("${sqs.orphan-sweeper.enabled:true}") boolean enabled,
                                   @Value("${sqs.orphan-sweeper.stale-threshold-ms:900000}") long staleThresholdMs,
                                   @Value("${sqs.orphan-sweeper.retention-ms:604800000}") long retentionMs) {
@@ -65,6 +84,7 @@ public class OrphanExecutionSweeper {
         this.dispatchRegistry = dispatchRegistry;
         this.subPiRepo = subPiRepo;
         this.subPiTx = subPiTx;
+        this.subProcessCompletionRegistry = subProcessCompletionRegistry;
         this.engineTriggerService = engineTriggerService;
         this.sqsEngine = sqsEngine;
         this.meterRegistry = meterRegistry;
@@ -102,6 +122,7 @@ public class OrphanExecutionSweeper {
         try {
             reconciled += reconcileDispatchWaitStates(reason);
             reconciled += reconcileSubPiPending(reason);
+            purgeTerminalDispatchWaitStates();
             purgeTerminalSubPi();
         } catch (RuntimeException e) {
             log.warn("orphan-sweeper pass failed (reason={}): {}", reason, e.toString());
@@ -150,8 +171,12 @@ public class OrphanExecutionSweeper {
             if (childActive) {
                 continue; // child still running — not an orphan
             }
-            subPiTx.markFailed(row.getChildWorkflowExecutionId(),
-                    "reconciled by OrphanExecutionSweeper (" + reason + "): child gone");
+            String failMsg = "reconciled by OrphanExecutionSweeper (" + reason + "): child gone";
+            if (subProcessCompletionRegistry != null) {
+                subProcessCompletionRegistry.fail(row.getChildWorkflowExecutionId(), failMsg);
+            } else {
+                subPiTx.markFailed(row.getChildWorkflowExecutionId(), failMsg);
+            }
             if (parentActive) {
                 try {
                     engineTriggerService.fail(parentExec, SubProcessCompletionRegistry.ORPHAN_ERROR_CODE,
@@ -166,6 +191,18 @@ public class OrphanExecutionSweeper {
                     row.getChildWorkflowExecutionId(), parentExec, reason);
         }
         return n;
+    }
+
+    /** Deletes terminal {@code dispatch_wait_state} rows past the 7-day retention window. */
+    private void purgeTerminalDispatchWaitStates() {
+        OffsetDateTime cutoff = OffsetDateTime.now().minusNanos(retentionMs * 1_000_000L);
+        List<DispatchWaitStateEntity> expired = dispatchRepo.findTerminalExpired(
+                List.of(DispatchStatus.RESOLVED.name(), DispatchStatus.DISCARDED.name()),
+                cutoff);
+        if (!expired.isEmpty()) {
+            dispatchRepo.deleteAll(expired);
+            log.info("orphan-sweeper retention: purged {} terminal dispatch_wait_state row(s)", expired.size());
+        }
     }
 
     /** Deletes terminal {@code sub_pi_pending} rows past the 7-day retention window. */

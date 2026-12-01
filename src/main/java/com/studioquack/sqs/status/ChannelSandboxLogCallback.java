@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studioquack.sqs.channel.ChannelHttp;
 import com.studioquack.sqs.channel.ChannelHttpClients;
 import com.studioquack.sqs.channel.config.SqsChannelProperties;
+import com.studioquack.sqs.files.FileAccessScope;
 import com.studioquack.sqs.runtime.SubProcessCompletionRegistry;
 import com.studioquack.sqs.status.log.SandboxLogFileHydrator;
 import lombok.extern.slf4j.Slf4j;
@@ -18,6 +19,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * {@link SandboxLogCallback} that pushes one node's sandbox result to the control plane over the
@@ -113,8 +115,12 @@ public class ChannelSandboxLogCallback implements SandboxLogCallback {
             // Hydrate sq-file: handles to inline base64 so the control plane can store the file
             // (inline when small, stored-file chunked past its threshold). Body must stay under
             // SandboxLogIngestLimits (16 MiB reject); slim if needed.
-            Object hydratedInput = hydrate(record.input());
-            Object hydratedOutput = hydrate(record.output());
+            FileAccessScope fileScope = fileHydrator == null
+                    ? null
+                    : fileHydrator.buildAccessScope(record.workflowExecutionId());
+            AtomicLong budget = new AtomicLong(SandboxLogFileHydrator.MAX_BATCH_HYDRATE_BYTES);
+            Object hydratedInput = hydrateScoped(record.input(), fileScope, budget);
+            Object hydratedOutput = hydrateScoped(record.output(), fileScope, budget);
             String body = fitTerminalBody(record, hydratedInput, hydratedOutput);
             if (body == null) {
                 dispatcher.markLossy(record.workflowExecutionId());
@@ -142,14 +148,12 @@ public class ChannelSandboxLogCallback implements SandboxLogCallback {
                         resp.statusCode(), record.workflowExecutionId(), reportRunId, record.nodeId(),
                         ChannelHttp.trim(resp.body()));
             } else {
-                String trimmed = ChannelHttp.trim(resp.body());
-                if (trimmed != null && trimmed.contains("\"persisted\":false")) {
-                    // 200 + persisted=false is the backend declining to store the row (a run it already
-                    // considers terminal, most often). That is a legitimate answer, but silently
-                    // treating it as success is why a step could vanish between the two sides.
+                boolean persisted = parsePersistedResponse(resp.body());
+                if (!persisted) {
                     dispatcher.markLossy(record.workflowExecutionId());
                     log.warn("sandbox-log[channel]: BE accepted but did NOT persist run={} reportAs={} node={}: {}",
-                            record.workflowExecutionId(), reportRunId, record.nodeId(), trimmed);
+                            record.workflowExecutionId(), reportRunId, record.nodeId(),
+                            ChannelHttp.trim(resp.body()));
                 } else {
                     log.info("sandbox-log[channel] run={} reportAs={} node={} status={} -> BE stored",
                             record.workflowExecutionId(), reportRunId, record.nodeId(), record.status());
@@ -291,8 +295,19 @@ public class ChannelSandboxLogCallback implements SandboxLogCallback {
      * shape and can offer a download. Null-safe: a missing hydrator (unit test) passes the payload
      * through unchanged.
      */
-    private Object hydrate(Object payload) {
-        return fileHydrator == null ? payload : fileHydrator.hydrate(payload);
+    private boolean parsePersistedResponse(String rawBody) {
+        if (rawBody == null || rawBody.isBlank()) {
+            return true;
+        }
+        try {
+            return mapper.readTree(rawBody).path("persisted").asBoolean(true);
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    private Object hydrateScoped(Object payload, FileAccessScope scope, AtomicLong budget) {
+        return fileHydrator == null ? payload : fileHydrator.hydrateScoped(payload, scope, budget);
     }
 
     /** Optional — absent when the local write failed. */

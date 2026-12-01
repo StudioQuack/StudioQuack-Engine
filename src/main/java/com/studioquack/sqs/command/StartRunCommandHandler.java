@@ -431,15 +431,22 @@ public class StartRunCommandHandler implements DaemonCommandHandler {
             return;
         }
         try {
+            String processKey = payload.processKey();
+            String namespaceSuffix = WorkflowGraph.namespaceSuffixOf(processKey);
+            String draftToken = namespaceSuffix.startsWith(WorkflowGraph.DRAFT_MARKER)
+                    ? namespaceSuffix.substring(WorkflowGraph.DRAFT_MARKER.length())
+                    : null;
+            String artifactKey = seed.getWorkflowId() + namespaceSuffix;
             String version = String.valueOf(seed.getWorkflowVersion());
             WorkflowGraph graph = new WorkflowGraph(
-                    seed.getWorkflowId(), seed.getWorkflowName(), version, seed.getNodes(), seed.getEdges());
-            DeploymentInfo prior = artifactStore.findPriorDefinition(seed.getWorkflowId());
+                    seed.getWorkflowId(), seed.getWorkflowName(), version,
+                    seed.getNodes(), seed.getEdges(), draftToken);
+            DeploymentInfo prior = artifactStore.findPriorDefinition(artifactKey);
             DeploymentInfo info = workflowDeploymentService.deploy(graph, prior, false);
-            artifactStore.saveDefinition(seed.getWorkflowId(), version, info);
+            artifactStore.saveDefinition(artifactKey, version, info);
             log.info("start-run.self-heal-deploy processKey={} definitionId={} version={} (no prior definition; "
                             + "deployed from seedContext graph)",
-                    payload.processKey(), info.getProcessDefinitionId(), info.getVersion());
+                    processKey, info.getProcessDefinitionId(), info.getVersion());
         } catch (Exception ex) {
             // Non-fatal: fall through to startLatest, which surfaces the real "no processes deployed"
             // error as a failed command if the self-heal could not establish a definition.

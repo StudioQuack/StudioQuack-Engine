@@ -155,6 +155,13 @@ public class MessageSenderExecutionListener implements ExecutionListener {
     private static final long DEFAULT_BACKOFF_MS = 500L;
     private static final double DEFAULT_BACKOFF_MULTIPLIER = 2.0d;
     private static final long DEFAULT_MAX_BACKOFF_MS = 30_000L;
+    /** Hard bounds on synchronous in-thread retry policy parameters. */
+    static final int MAX_ALLOWED_ATTEMPTS = 10;
+    static final long MAX_ALLOWED_BACKOFF_MS = 10_000L;
+    static final long MAX_ALLOWED_MAX_BACKOFF_MS = 30_000L;
+    static final double MIN_ALLOWED_MULTIPLIER = 1.0d;
+    static final double MAX_ALLOWED_MULTIPLIER = 5.0d;
+    static final long MAX_TOTAL_RETRY_WALL_MS = 45_000L;
     /**
      * Parses {@code {"maxAttempts":..., "backoffMs":..., "backoffMultiplier":..., "maxBackoffMs":...}}
      * without pulling a JSON library — the FE writes these as flat numeric fields.
@@ -285,7 +292,12 @@ public class MessageSenderExecutionListener implements ExecutionListener {
                                                      String activityId, RetryPolicy retryPolicy) {
         DeliveryOutcome outcome = new DeliveryOutcome();
         long backoff = retryPolicy.backoffMs;
+        long deadlineNanos = System.nanoTime()
+                + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(MAX_TOTAL_RETRY_WALL_MS);
         for (int attempt = 1; attempt <= retryPolicy.maxAttempts; attempt++) {
+            if (attempt > 1 && System.nanoTime() >= deadlineNanos) {
+                break;
+            }
             outcome.attempts = attempt;
             if (targetKind == SqEventType.MESSAGE_CATCH && StringUtils.isNotBlank(correlationKey)) {
                 try {
@@ -328,20 +340,28 @@ public class MessageSenderExecutionListener implements ExecutionListener {
                 }
             }
             if (attempt < retryPolicy.maxAttempts) {
-                try {
-                    Thread.sleep(Math.min(backoff, retryPolicy.maxBackoffMs));
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    return outcome;
+                long remainingWallMs = java.util.concurrent.TimeUnit.NANOSECONDS
+                        .toMillis(deadlineNanos - System.nanoTime());
+                if (remainingWallMs <= 0L) {
+                    break;
                 }
-                backoff = Math.min((long) (backoff * retryPolicy.backoffMultiplier),
-                        retryPolicy.maxBackoffMs);
+                long sleepMs = Math.min(Math.min(backoff, retryPolicy.maxBackoffMs), remainingWallMs);
+                if (sleepMs > 0L) {
+                    try {
+                        Thread.sleep(sleepMs);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return outcome;
+                    }
+                }
+                double nextBackoff = backoff * retryPolicy.backoffMultiplier;
+                backoff = (long) Math.min(nextBackoff, (double) retryPolicy.maxBackoffMs);
             }
         }
         return outcome;
     }
 
-    private static RetryPolicy parseRetryPolicy(String raw) {
+    static RetryPolicy parseRetryPolicy(String raw) {
         RetryPolicy p = new RetryPolicy();
         p.maxAttempts = DEFAULT_MAX_ATTEMPTS;
         p.backoffMs = DEFAULT_BACKOFF_MS;
@@ -355,12 +375,19 @@ public class MessageSenderExecutionListener implements ExecutionListener {
             String field = m.group(1);
             String value = m.group(2);
             try {
+                double parsed = Double.parseDouble(value);
+                if (!Double.isFinite(parsed)) {
+                    continue;
+                }
                 switch (field) {
-                    case "maxAttempts" -> p.maxAttempts = Math.max(1, (int) Double.parseDouble(value));
-                    case "backoffMs" -> p.backoffMs = Math.max(0L, (long) Double.parseDouble(value));
+                    case "maxAttempts" -> p.maxAttempts =
+                            (int) Math.min(MAX_ALLOWED_ATTEMPTS, Math.max(1.0d, parsed));
+                    case "backoffMs" -> p.backoffMs =
+                            (long) Math.min(MAX_ALLOWED_BACKOFF_MS, Math.max(0.0d, parsed));
                     case "backoffMultiplier" -> p.backoffMultiplier =
-                            Math.max(1.0d, Double.parseDouble(value));
-                    case "maxBackoffMs" -> p.maxBackoffMs = Math.max(0L, (long) Double.parseDouble(value));
+                            Math.min(MAX_ALLOWED_MULTIPLIER, Math.max(MIN_ALLOWED_MULTIPLIER, parsed));
+                    case "maxBackoffMs" -> p.maxBackoffMs =
+                            (long) Math.min(MAX_ALLOWED_MAX_BACKOFF_MS, Math.max(0.0d, parsed));
                     default -> {
                         // unknown — ignore
                     }
@@ -770,7 +797,7 @@ public class MessageSenderExecutionListener implements ExecutionListener {
     }
 
     /** Retry policy parsed from the {@code retryPolicy} extension attribute. */
-    private static final class RetryPolicy {
+    static final class RetryPolicy {
         int maxAttempts;
         long backoffMs;
         double backoffMultiplier;

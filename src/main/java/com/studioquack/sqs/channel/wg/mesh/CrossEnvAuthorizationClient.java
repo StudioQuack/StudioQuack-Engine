@@ -13,8 +13,8 @@ import org.springframework.stereotype.Component;
 
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * The ON-MISS cross-env authorization call to the control plane. When the inbound grant set does not cover
@@ -35,9 +35,17 @@ public class CrossEnvAuthorizationClient {
      */
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(5);
     /**
-     * Deny answers are never cached longer than this, whatever the backend's ttl says.
+     * Deny answers are never cached longer than this, whatever the control plane's ttl says.
      */
     private static final long DENY_CACHE_CAP_SECONDS = 30L;
+    /**
+     * Allow answers are capped at 300s so a missed revocation push cannot linger indefinitely.
+     */
+    static final long ALLOW_CACHE_CAP_SECONDS = 300L;
+    /**
+     * Bounded LRU entry cap for cached cross-env authorization decisions.
+     */
+    static final int MAX_CACHE_ENTRIES = 4096;
 
     private final SqsChannelProperties props;
     private final String backendBaseUrl;
@@ -46,9 +54,14 @@ public class CrossEnvAuthorizationClient {
     private final ObjectMapper mapper;
 
     /**
-     * (pathEnvId, callerEnvId, scope) → cached decision with its expiry.
+     * (pathEnvId, callerEnvId, scope) → cached decision with its expiry (synchronized LRU).
      */
-    private final ConcurrentHashMap<String, CacheEntry> cache = new ConcurrentHashMap<>();
+    private final Map<String, CacheEntry> cache = new LinkedHashMap<>(128, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, CacheEntry> eldest) {
+            return size() > MAX_CACHE_ENTRIES;
+        }
+    };
 
     public CrossEnvAuthorizationClient(SqsChannelProperties props,
                                        @Value("${sqs.backend.base-url:}") String backendBaseUrl,
@@ -75,7 +88,10 @@ public class CrossEnvAuthorizationClient {
         }
         String key = cacheKey(pathEnvId, callerEnvId, scope);
         long now = System.currentTimeMillis();
-        CacheEntry cached = cache.get(key);
+        CacheEntry cached;
+        synchronized (cache) {
+            cached = cache.get(key);
+        }
         if (cached != null && cached.expiresAtMillis() > now) {
             return cached.allowed() ? Outcome.ALLOWED : Outcome.DENIED;
         }
@@ -87,15 +103,19 @@ public class CrossEnvAuthorizationClient {
             if (resp.statusCode() == 200) {
                 AuthorizeResponse answer = mapper.readValue(resp.body(), AuthorizeResponse.class);
                 long ttl = Math.max(0L, answer.ttlSeconds());
-                long cacheSeconds = answer.allowed() ? ttl : Math.min(ttl, DENY_CACHE_CAP_SECONDS);
+                long cacheSeconds = answer.allowed()
+                        ? Math.min(ttl, ALLOW_CACHE_CAP_SECONDS)
+                        : Math.min(ttl, DENY_CACHE_CAP_SECONDS);
                 if (cacheSeconds > 0) {
-                    cache.put(key, new CacheEntry(answer.allowed(), now + cacheSeconds * 1_000L));
+                    synchronized (cache) {
+                        cache.put(key, new CacheEntry(answer.allowed(), now + cacheSeconds * 1_000L));
+                    }
                 }
                 log.info("channel/mesh: cross-env authorize caller={} scope={} pathEnv={} → {} (ttl={}s)",
-                        callerEnvId, scope, pathEnvId, answer.allowed() ? "ALLOW" : "DENY", ttl);
+                        callerEnvId, scope, pathEnvId, answer.allowed() ? "ALLOW" : "DENY", cacheSeconds);
                 return answer.allowed() ? Outcome.ALLOWED : Outcome.DENIED;
             }
-            // 401 (bad bearer) / 400 / 404 / 5xx all land here: the backend gave no usable answer.
+            // 401 (bad bearer) / 400 / 404 / 5xx all land here: the control plane gave no usable answer.
             log.warn("channel/mesh: cross-env authorize answered status {} body={} — treating as "
                     + "unavailable (fail closed)", resp.statusCode(), ChannelHttp.trim(resp.body()));
         } catch (Exception ex) {
@@ -103,7 +123,10 @@ public class CrossEnvAuthorizationClient {
                     + "(fail closed)", ex.toString());
         }
         // A fresh entry may have raced in while this call was in flight; it may still serve.
-        CacheEntry raced = cache.get(key);
+        CacheEntry raced;
+        synchronized (cache) {
+            raced = cache.get(key);
+        }
         if (raced != null && raced.expiresAtMillis() > System.currentTimeMillis()) {
             return raced.allowed() ? Outcome.ALLOWED : Outcome.DENIED;
         }
@@ -131,7 +154,9 @@ public class CrossEnvAuthorizationClient {
      * backend's decision changes, so every cached answer ends with it.
      */
     public void evictAll() {
-        cache.clear();
+        synchronized (cache) {
+            cache.clear();
+        }
     }
 
     private static boolean isBlank(String s) {

@@ -172,4 +172,18 @@ class MeshTokenVerifierTest {
         assertEquals(MeshTokenVerifier.Failure.MALFORMED,
                 verifier.verifyDetailed("!!!.!!!.!!!").failure());
     }
+
+    @Test
+    void missingOrWrongTypHeader_isRejected() {
+        long exp = System.currentTimeMillis() / 1000L + 2100;
+        MeshTokenVerifier verifier = new MeshTokenVerifier(identityHolding(verificationKey));
+
+        String noTyp = sign(signingKey, "{\"alg\":\"EdDSA\"}",
+                payload("sq-backend", "env-caller-1", exp));
+        assertEquals(MeshTokenVerifier.Failure.MALFORMED, verifier.verifyDetailed(noTyp).failure());
+
+        String jwtTyp = sign(signingKey, "{\"alg\":\"EdDSA\",\"typ\":\"JWT\"}",
+                payload("sq-backend", "env-caller-1", exp));
+        assertEquals(MeshTokenVerifier.Failure.MALFORMED, verifier.verifyDetailed(jwtTyp).failure());
+    }
 }

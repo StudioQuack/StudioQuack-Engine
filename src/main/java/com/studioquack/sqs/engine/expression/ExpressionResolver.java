@@ -9,7 +9,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -59,6 +62,8 @@ public class ExpressionResolver {
 
     public static final int MAX_EXPR_LEN = 2048;
     public static final int MAX_REFS_PER_VALUE = 64;
+    /** Max parser recursion depth for nested parentheses, negations, and function calls. */
+    public static final int MAX_DEPTH = 64;
     /** Max values a single {@code (*)} expansion may produce; extras are dropped. */
     public static final int MAX_WILDCARD_VALUES = 512;
 
@@ -167,6 +172,7 @@ public class ExpressionResolver {
                 || m.contains("unexpected path")
                 || m.contains("missing nodeshortcode")
                 || m.contains("missing variable")
+                || m.contains("exceeds max depth")
                 || m.contains("expects ");
     }
 
@@ -640,8 +646,15 @@ public class ExpressionResolver {
         if (v == null) {
             return false;
         }
+        if (v instanceof BigDecimal bd) {
+            return bd.compareTo(BigDecimal.ZERO) != 0;
+        }
+        if (v instanceof BigInteger bi) {
+            return !bi.equals(BigInteger.ZERO);
+        }
         if (v instanceof Number n) {
-            return n.doubleValue() != 0.0;
+            double d = n.doubleValue();
+            return Double.isFinite(d) && d != 0.0;
         }
         String s = String.valueOf(v);
         return !"false".equalsIgnoreCase(s) && !"null".equalsIgnoreCase(s) && !s.isEmpty();
@@ -654,12 +667,24 @@ public class ExpressionResolver {
         private final ExecutionContext ctx;
         private final ExpressionResolver resolver;
         private int pos;
+        private int depth;
 
         Parser(String src, ExecutionContext ctx, ExpressionResolver resolver) {
             this.src = src;
             this.ctx = ctx;
             this.resolver = resolver;
             this.pos = 0;
+            this.depth = 0;
+        }
+
+        private void enterRecursion() {
+            if (++depth > MAX_DEPTH) {
+                throw new IllegalArgumentException("Expression nesting exceeds max depth " + MAX_DEPTH);
+            }
+        }
+
+        private void exitRecursion() {
+            depth--;
         }
 
         Object parseOr() {
@@ -682,7 +707,12 @@ public class ExpressionResolver {
 
         Object parseNot() {
             if (matchOp("!")) {
-                return !toBoolean(parseNot());
+                enterRecursion();
+                try {
+                    return !toBoolean(parseNot());
+                } finally {
+                    exitRecursion();
+                }
             }
             return parseComparison();
         }
@@ -705,14 +735,19 @@ public class ExpressionResolver {
                 throw new IllegalArgumentException("unexpected end");
             }
             if (src.charAt(pos) == '(') {
-                pos++;
-                Object v = parseOr();
-                skipWs();
-                if (pos >= src.length() || src.charAt(pos) != ')') {
-                    throw new IllegalArgumentException("missing ')'");
+                enterRecursion();
+                try {
+                    pos++;
+                    Object v = parseOr();
+                    skipWs();
+                    if (pos >= src.length() || src.charAt(pos) != ')') {
+                        throw new IllegalArgumentException("missing ')'");
+                    }
+                    pos++;
+                    return v;
+                } finally {
+                    exitRecursion();
                 }
-                pos++;
-                return v;
             }
             if (lookingAtIdent("contains") || lookingAtIdent("startsWith")
                     || lookingAtIdent("endsWith") || lookingAtIdent("exists")) {
@@ -722,29 +757,34 @@ public class ExpressionResolver {
         }
 
         Object parseFunction() {
-            skipWs();
-            String name = readIdent();
-            skipWs();
-            if (pos >= src.length() || src.charAt(pos) != '(') {
-                throw new IllegalArgumentException("expected '(' after " + name);
-            }
-            pos++;
-            List<Object> args = new ArrayList<>();
-            skipWs();
-            if (pos < src.length() && src.charAt(pos) != ')') {
-                args.add(parseOr());
+            enterRecursion();
+            try {
                 skipWs();
-                while (pos < src.length() && src.charAt(pos) == ',') {
-                    pos++;
+                String name = readIdent();
+                skipWs();
+                if (pos >= src.length() || src.charAt(pos) != '(') {
+                    throw new IllegalArgumentException("expected '(' after " + name);
+                }
+                pos++;
+                List<Object> args = new ArrayList<>();
+                skipWs();
+                if (pos < src.length() && src.charAt(pos) != ')') {
                     args.add(parseOr());
                     skipWs();
+                    while (pos < src.length() && src.charAt(pos) == ',') {
+                        pos++;
+                        args.add(parseOr());
+                        skipWs();
+                    }
                 }
+                if (pos >= src.length() || src.charAt(pos) != ')') {
+                    throw new IllegalArgumentException("missing ')' in " + name);
+                }
+                pos++;
+                return evalFunction(name, args);
+            } finally {
+                exitRecursion();
             }
-            if (pos >= src.length() || src.charAt(pos) != ')') {
-                throw new IllegalArgumentException("missing ')' in " + name);
-            }
-            pos++;
-            return evalFunction(name, args);
         }
 
         Object parseOperand() {
@@ -899,8 +939,8 @@ public class ExpressionResolver {
 
         private Object compare(Object left, String op, Object right) {
             if (left instanceof MultiValue || right instanceof MultiValue) {
-                List<Object> lefts = left instanceof MultiValue mv ? mv.values : List.of(left);
-                List<Object> rights = right instanceof MultiValue mv ? mv.values : List.of(right);
+                List<Object> lefts = left instanceof MultiValue mv ? mv.values : Collections.singletonList(left);
+                List<Object> rights = right instanceof MultiValue mv ? mv.values : Collections.singletonList(right);
                 for (Object l : lefts) {
                     for (Object r : rights) {
                         if (Boolean.TRUE.equals(compareScalar(l, op, r))) {
@@ -914,10 +954,10 @@ public class ExpressionResolver {
         }
 
         private Object compareScalar(Object left, String op, Object right) {
-            Double ln = asNumber(left);
-            Double rn = asNumber(right);
+            BigDecimal ln = asBigDecimal(left);
+            BigDecimal rn = asBigDecimal(right);
             if (ln != null && rn != null) {
-                int cmp = Double.compare(ln, rn);
+                int cmp = ln.compareTo(rn);
                 return switch (op) {
                     case "==" -> cmp == 0;
                     case "!=" -> cmp != 0;
@@ -930,6 +970,10 @@ public class ExpressionResolver {
             }
             // Non-numeric: == / != via string compare; ordering ⇒ false + WARN
             if ("==".equals(op) || "!=".equals(op)) {
+                if ((left instanceof Number n1 && !Double.isFinite(n1.doubleValue()))
+                        || (right instanceof Number n2 && !Double.isFinite(n2.doubleValue()))) {
+                    return "!=".equals(op);
+                }
                 boolean eq;
                 if (left == null && right == null) {
                     eq = true;
@@ -977,16 +1021,20 @@ public class ExpressionResolver {
                 }
             }
             String lit = src.substring(start, pos);
-            if (lit.equals("-") || lit.isEmpty() || lit.equals(".")) {
+            if (lit.equals("-") || lit.isEmpty() || lit.equals(".") || lit.equals("-.")) {
                 throw new IllegalArgumentException("bad number");
             }
-            if (seenDot) {
-                return Double.parseDouble(lit);
+            if (!seenDot) {
+                try {
+                    return Long.parseLong(lit);
+                } catch (NumberFormatException ignored) {
+                    // Fall through to exact BigDecimal for >64-bit integer literals.
+                }
             }
             try {
-                return Long.parseLong(lit);
+                return new BigDecimal(lit);
             } catch (NumberFormatException ex) {
-                return Double.parseDouble(lit);
+                throw new IllegalArgumentException("bad number");
             }
         }
 
@@ -1065,13 +1113,49 @@ public class ExpressionResolver {
         return String.valueOf(v);
     }
 
-    /** Best-effort numeric coercion for comparisons. */
+    /** Exact numeric coercion preserving 64-bit integer / arbitrary decimal precision; rejects NaN/Infinity. */
+    static BigDecimal asBigDecimal(Object v) {
+        if (v == null || v instanceof Boolean) {
+            return null;
+        }
+        if (v instanceof BigDecimal bd) {
+            return bd;
+        }
+        if (v instanceof BigInteger bi) {
+            return new BigDecimal(bi);
+        }
+        if (v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte) {
+            return BigDecimal.valueOf(((Number) v).longValue());
+        }
+        if (v instanceof Number n) {
+            double d = n.doubleValue();
+            if (!Double.isFinite(d)) {
+                return null;
+            }
+            return BigDecimal.valueOf(d);
+        }
+        if (v instanceof CharSequence cs) {
+            String s = cs.toString().trim();
+            if (s.isEmpty() || s.length() > MAX_EXPR_LEN) {
+                return null;
+            }
+            try {
+                return new BigDecimal(s);
+            } catch (NumberFormatException ex) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /** Best-effort finite double coercion; rejects NaN and Infinity. */
     static Double asNumber(Object v) {
-        if (v == null) {
+        if (v == null || v instanceof Boolean) {
             return null;
         }
         if (v instanceof Number n) {
-            return n.doubleValue();
+            double d = n.doubleValue();
+            return Double.isFinite(d) ? d : null;
         }
         if (v instanceof CharSequence cs) {
             String s = cs.toString().trim();
@@ -1079,13 +1163,11 @@ public class ExpressionResolver {
                 return null;
             }
             try {
-                return Double.parseDouble(s);
+                double d = Double.parseDouble(s);
+                return Double.isFinite(d) ? d : null;
             } catch (NumberFormatException ex) {
                 return null;
             }
-        }
-        if (v instanceof Boolean) {
-            return null;
         }
         return null;
     }

@@ -448,4 +448,48 @@ class ExpressionResolverTest {
                 "@ai_agent.main_output.final_answer == \"The capital of France is Paris.\"", ctx));
         assertFalse(resolver.evaluateCondition("@ai_agent.main_output.final_answer == \" \"", ctx));
     }
+
+    @Test
+    void evaluateCondition_capsParserRecursionDepthWithoutStackOverflow() {
+        String withinBound = "(".repeat(32) + "true" + ")".repeat(32);
+        assertTrue(resolver.evaluateCondition(withinBound, ctx));
+
+        String overBoundParens = "(".repeat(ExpressionResolver.MAX_DEPTH + 1)
+                + "true" + ")".repeat(ExpressionResolver.MAX_DEPTH + 1);
+        ExpressionResolver.ConditionOutcome outcome = resolver.evaluateConditionOutcome(overBoundParens, ctx);
+        assertFalse(outcome.result());
+        assertEquals("parse", outcome.error());
+
+        String overBoundBang = "!".repeat(ExpressionResolver.MAX_DEPTH + 1) + "false";
+        ExpressionResolver.ConditionOutcome bangOutcome = resolver.evaluateConditionOutcome(overBoundBang, ctx);
+        assertFalse(bangOutcome.result());
+        assertEquals("parse", bangOutcome.error());
+    }
+
+    @Test
+    void evaluateCondition_multiValueNullComparisonAndExactBigIntegerPrecision() {
+        // MultiValue compared against null must not NPE via List.of(null).
+        assertDoesNotThrow(() -> {
+            assertTrue(resolver.evaluateCondition("@cart.items(*).name != null", ctx));
+            assertFalse(resolver.evaluateCondition("@cart.items(*).name == null", ctx));
+            assertTrue(resolver.evaluateCondition("null != @cart.items(*).name", ctx));
+        });
+
+        // Reject NaN / Infinity numeric coercion.
+        assertNull(ExpressionResolver.asNumber("NaN"));
+        assertNull(ExpressionResolver.asNumber("Infinity"));
+        assertNull(ExpressionResolver.asNumber("-Infinity"));
+        assertNull(ExpressionResolver.asNumber(Double.NaN));
+        assertNull(ExpressionResolver.asNumber(Double.POSITIVE_INFINITY));
+        assertFalse(resolver.evaluateCondition("'NaN' > 0", ctx));
+        assertFalse(resolver.evaluateCondition("'Infinity' > 0", ctx));
+
+        // 18-19 digit Snowflake/Stripe IDs must never collide under IEEE-754 double rounding.
+        assertFalse(resolver.evaluateCondition("'123456789012345678' == '123456789012345679'", ctx));
+        assertTrue(resolver.evaluateCondition("'123456789012345678' < '123456789012345679'", ctx));
+        assertFalse(resolver.evaluateCondition("123456789012345678 == 123456789012345679", ctx));
+        ctx.getWorkflowVariables().put("snowflakeId", 123456789012345678L);
+        assertTrue(resolver.evaluateCondition("$(wf.snowflakeId) == 123456789012345678", ctx));
+        assertFalse(resolver.evaluateCondition("$(wf.snowflakeId) == 123456789012345679", ctx));
+    }
 }

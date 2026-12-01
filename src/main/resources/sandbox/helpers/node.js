@@ -143,11 +143,12 @@ function _sqHelperWorkerMain() {
         if (method !== "GET") req += payload;
         var client = net.createConnection(spec.socket);
         client.setTimeout(timeoutMs);
-        var buf = "";
+        var chunks = [];
         client.on("data", function (d) {
-          buf += d;
+          chunks.push(Buffer.isBuffer(d) ? d : Buffer.from(d));
         });
         client.on("end", function () {
+          var buf = Buffer.concat(chunks).toString("utf8");
           var split = buf.indexOf("\r\n\r\n");
           var head = split >= 0 ? buf.slice(0, split) : buf;
           var body = split >= 0 ? buf.slice(split + 4) : "";
@@ -185,11 +186,12 @@ function _sqHelperWorkerMain() {
             headers: headers,
           },
           function (res) {
-            var b = "";
+            var chunks2 = [];
             res.on("data", function (c) {
-              b += c;
+              chunks2.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
             });
             res.on("end", function () {
+              var b = Buffer.concat(chunks2).toString("utf8");
               finish({ status: res.statusCode, json: parseBody(b) });
             });
           }
@@ -1128,7 +1130,16 @@ const studioquack = {
       });
     }
     normalised.forEach((item) => {
-      process.stdout.write("portValue:" + item.port + ":::result:" + item.value + "\n");
+      const port = String(item.port == null ? "" : item.port);
+      if (!port || port.indexOf("\n") >= 0 || port.indexOf("\r") >= 0 || port.indexOf(":::result:") >= 0) {
+        throw new Error("Invalid port name in returnResult");
+      }
+      const val = String(item.value == null ? "" : item.value);
+      if (val.indexOf("\n") >= 0 || val.indexOf("\r") >= 0 || val.startsWith("sqJsonStr:")) {
+        process.stdout.write("portValue:" + port + ":::result:sqJsonStr:" + JSON.stringify(val) + "\n");
+      } else {
+        process.stdout.write("portValue:" + port + ":::result:" + val + "\n");
+      }
     });
     _sqPostJson("/v1/helper/result", { ok: true, items: normalised });
   },

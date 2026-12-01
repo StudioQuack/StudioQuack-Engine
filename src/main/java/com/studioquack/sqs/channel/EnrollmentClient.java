@@ -16,6 +16,7 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -86,13 +87,15 @@ public class EnrollmentClient {
                 ikm = enrolHybrid();
                 hybrid = true;
                 log.info("channel/enroll: hybrid KEM IKM derived (X25519 + ML-KEM-768) env={}", envId);
-            } catch (Exception ex) {
-                // ALREADY_ENROLLED / burned responses also land here — without a persisted
-                // IKM there is no recovery short of reinstall, so fall back to bearer-hash.
-                ikm = EnvelopeCrypto.ikmFromBearer(bearer);
-                hybrid = false;
-                log.info("channel/enroll: hybrid enrol unavailable ({}); using v1 bearer-hash IKM env={}",
-                        ex.getMessage(), envId);
+            } catch (EnrollmentException ex) {
+                if (isUnsupportedHybridStatus(ex.statusCode())) {
+                    ikm = EnvelopeCrypto.ikmFromBearer(bearer);
+                    hybrid = false;
+                    log.info("channel/enroll: hybrid enrol unsupported on control plane (HTTP {}); "
+                            + "using v1 bearer-hash IKM env={}", ex.statusCode(), envId);
+                } else {
+                    throw ex;
+                }
             }
         }
 
@@ -120,7 +123,8 @@ public class EnrollmentClient {
                 httpClients.get(), environmentBase + "/enroll", bearer, body, timeout);
         if (!ChannelHttp.isOk(resp.statusCode())) {
             throw new EnrollmentException("enroll: status " + resp.statusCode()
-                    + " body=" + ChannelHttp.trim(resp.body()));
+                    + " body=" + ChannelHttp.trim(resp.body()),
+                    resp.statusCode(), errorCodeOf(resp.body()));
         }
         EnrollResponse parsed = mapper.readValue(resp.body(), EnrollResponse.class);
         log.info("channel/enroll: enrolled env={} status={}", envId, parsed.status());
@@ -136,44 +140,55 @@ public class EnrollmentClient {
         MlKem768Primitive mlkem = new MlKem768Primitive();
         var xKeys = x25519.generateKeypair();
         var mKeys = mlkem.generateKeypair();
+        byte[] xPriv = xKeys.getPrivateKey();
+        byte[] mPriv = mKeys.getPrivateKey();
+        byte[] xSecret = null;
+        byte[] mSecret = null;
+        try {
+            Map<String, String> publicKeys = new LinkedHashMap<>();
+            publicKeys.put(X25519KemPrimitive.NAME, b64(xKeys.getPublicKey()));
+            publicKeys.put(MlKem768Primitive.NAME, b64(mKeys.getPublicKey()));
 
-        Map<String, String> publicKeys = new LinkedHashMap<>();
-        publicKeys.put(X25519KemPrimitive.NAME, b64(xKeys.getPublicKey()));
-        publicKeys.put(MlKem768Primitive.NAME, b64(mKeys.getPublicKey()));
+            HybridEnrolmentRequest req = HybridEnrolmentRequest.builder()
+                    .envId(envId)
+                    .kemSchema(KemSchema.HYBRID_X25519_MLKEM768.name())
+                    .presentedBearer(bearer)
+                    .publicKeys(publicKeys)
+                    .build();
 
-        HybridEnrolmentRequest req = HybridEnrolmentRequest.builder()
-                .envId(envId)
-                .kemSchema(KemSchema.HYBRID_X25519_MLKEM768.name())
-                .presentedBearer(bearer)
-                .publicKeys(publicKeys)
-                .build();
+            HttpResponse<String> resp = ChannelHttp.postJson(
+                    httpClients.get(), environmentBase + "/enrol-hybrid", null,
+                    mapper.writeValueAsString(req), timeout);
+            if (!ChannelHttp.isOk(resp.statusCode())) {
+                throw new EnrollmentException("enrol-hybrid: status " + resp.statusCode()
+                        + " body=" + ChannelHttp.trim(resp.body()),
+                        resp.statusCode(), errorCodeOf(resp.body()));
+            }
+            HybridEnrolmentResponse parsed = mapper.readValue(resp.body(), HybridEnrolmentResponse.class);
+            Map<String, String> ciphertexts = parsed.getCiphertexts();
+            if (ciphertexts == null
+                    || !ciphertexts.containsKey(X25519KemPrimitive.NAME)
+                    || !ciphertexts.containsKey(MlKem768Primitive.NAME)) {
+                throw new EnrollmentException("enrol-hybrid: response missing ciphertexts");
+            }
 
-        HttpResponse<String> resp = ChannelHttp.postJson(
-                httpClients.get(), environmentBase + "/enrol-hybrid", null,
-                mapper.writeValueAsString(req), timeout);
-        if (!ChannelHttp.isOk(resp.statusCode())) {
-            throw new EnrollmentException("enrol-hybrid: status " + resp.statusCode()
-                    + " body=" + ChannelHttp.trim(resp.body()));
+            byte[] xCipher = Base64.getDecoder().decode(ciphertexts.get(X25519KemPrimitive.NAME));
+            byte[] mCipher = Base64.getDecoder().decode(ciphertexts.get(MlKem768Primitive.NAME));
+            xSecret = x25519.decapsulate(xCipher, xPriv);
+            mSecret = mlkem.decapsulate(mCipher, mPriv);
+
+            // Canonical order [X25519, ML-KEM-768] — MUST match the control plane transcript.
+            List<KemEncapsulation> encapsulations = List.of(
+                    KemEncapsulation.builder().ciphertext(xCipher).sharedSecret(xSecret).build(),
+                    KemEncapsulation.builder().ciphertext(mCipher).sharedSecret(mSecret).build());
+            List<HybridKemPrimitive> primitives = HybridKemEnrolment.primitivesFor(KemSchema.HYBRID_X25519_MLKEM768);
+            return HybridKemEnrolment.combineToIkm(encapsulations, primitives, envId);
+        } finally {
+            zeroize(xPriv);
+            zeroize(mPriv);
+            zeroize(xSecret);
+            zeroize(mSecret);
         }
-        HybridEnrolmentResponse parsed = mapper.readValue(resp.body(), HybridEnrolmentResponse.class);
-        Map<String, String> ciphertexts = parsed.getCiphertexts();
-        if (ciphertexts == null
-                || !ciphertexts.containsKey(X25519KemPrimitive.NAME)
-                || !ciphertexts.containsKey(MlKem768Primitive.NAME)) {
-            throw new EnrollmentException("enrol-hybrid: response missing ciphertexts");
-        }
-
-        byte[] xCipher = Base64.getDecoder().decode(ciphertexts.get(X25519KemPrimitive.NAME));
-        byte[] mCipher = Base64.getDecoder().decode(ciphertexts.get(MlKem768Primitive.NAME));
-        byte[] xSecret = x25519.decapsulate(xCipher, xKeys.getPrivateKey());
-        byte[] mSecret = mlkem.decapsulate(mCipher, mKeys.getPrivateKey());
-
-        // Canonical order [X25519, ML-KEM-768] — MUST match the BE transcript.
-        List<KemEncapsulation> encapsulations = List.of(
-                KemEncapsulation.builder().ciphertext(xCipher).sharedSecret(xSecret).build(),
-                KemEncapsulation.builder().ciphertext(mCipher).sharedSecret(mSecret).build());
-        List<HybridKemPrimitive> primitives = HybridKemEnrolment.primitivesFor(KemSchema.HYBRID_X25519_MLKEM768);
-        return HybridKemEnrolment.combineToIkm(encapsulations, primitives, envId);
     }
 
     /**
@@ -232,12 +247,65 @@ public class EnrollmentClient {
     private record MtlsBundle(String leafCertPem, String caCertPem) {
     }
 
+    private static boolean isUnsupportedHybridStatus(int statusCode) {
+        return statusCode == 404 || statusCode == 405 || statusCode == 501;
+    }
+
+    private static void zeroize(byte[] bytes) {
+        if (bytes != null) {
+            Arrays.fill(bytes, (byte) 0);
+        }
+    }
+
+    private String errorCodeOf(String body) {
+        if (body == null || body.isBlank()) {
+            return "";
+        }
+        try {
+            com.fasterxml.jackson.databind.JsonNode n = mapper.readTree(body);
+            if (n.has("errorCode")) {
+                return n.get("errorCode").asText("");
+            }
+            if (n.has("code")) {
+                return n.get("code").asText("");
+            }
+        } catch (Exception ignored) {
+            // Non-JSON proxy/CDN response body.
+        }
+        return "";
+    }
+
     /**
      * Raised when a channel enrolment step returns a non-success status.
      */
     public static class EnrollmentException extends RuntimeException {
+        public static final String ERROR_ENV_NOT_FOUND = "Error_EnvNotFound";
+
+        private final int statusCode;
+        private final String errorCode;
+
         public EnrollmentException(String message) {
+            this(message,
+                    message != null && message.contains("status 404") ? 404 : 0,
+                    message != null && message.contains(ERROR_ENV_NOT_FOUND) ? ERROR_ENV_NOT_FOUND : "");
+        }
+
+        public EnrollmentException(String message, int statusCode, String errorCode) {
             super(message);
+            this.statusCode = statusCode;
+            this.errorCode = errorCode == null ? "" : errorCode;
+        }
+
+        public int statusCode() {
+            return statusCode;
+        }
+
+        public String errorCode() {
+            return errorCode;
+        }
+
+        public boolean envNotFound() {
+            return statusCode == 404 && ERROR_ENV_NOT_FOUND.equals(errorCode);
         }
     }
 }

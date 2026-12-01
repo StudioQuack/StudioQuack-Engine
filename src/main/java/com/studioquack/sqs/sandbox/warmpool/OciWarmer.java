@@ -1,6 +1,7 @@
 package com.studioquack.sqs.sandbox.warmpool;
 
 import com.studioquack.sqs.deps.DependencyManifestHolder;
+import com.studioquack.sqs.sandbox.EgressPolicy;
 import com.studioquack.sqs.sandbox.SandboxLanguage;
 import com.studioquack.sqs.sandbox.SandboxLimits;
 import com.studioquack.sqs.sandbox.egress.EgressReadiness;
@@ -227,15 +228,21 @@ public final class OciWarmer implements Warmer {
 
     @Override
     public WarmSlot warm(WarmSpec spec) throws WarmException {
+        return warm(spec, EgressPolicy.OPEN);
+    }
+
+    /** Warms a slot with an explicit egress posture ({@code OPEN} on {@code sqs-jobs} or {@code NONE}). */
+    WarmSlot warm(WarmSpec spec, EgressPolicy egress) throws WarmException {
+        EgressPolicy effectiveEgress = egress == null ? EgressPolicy.OPEN : egress;
         if (spec == null || spec.imageRef() == null || spec.imageRef().isBlank()) {
             throw new WarmException("no image ref for warm slot");
         }
         if (!runtime.available()) {
             throw new WarmException("no container runtime available");
         }
-        // Warm always attaches sqs-jobs; refuse while overlay egress is UNAVAILABLE. WarmPool already logs
-        // WarmException at debug (acquire/refill) / batched INFO (reconcile).
-        if (egressManager != null) {
+        // Networked warm slots attach sqs-jobs; refuse while overlay egress is UNAVAILABLE.
+        // Air-gapped (--network none) slots have no network interface and remain allowed.
+        if (effectiveEgress != EgressPolicy.NONE && egressManager != null) {
             EgressReadiness readiness = egressManager.readiness();
             if (!readiness.internetAllowed()) {
                 throw new WarmException(readiness.refusalMessage());
@@ -261,6 +268,7 @@ public final class OciWarmer implements Warmer {
                 .detached(true)
                 .ownership(ownership)
                 .role(HardeningArgs.ROLE_WARM)
+                .egress(effectiveEgress)
                 .runtimeFlag(runtime.runtimeFlagFor(null))
                 .seccompProfilePath(SeccompProfile.profilePath(runtime.isolationEnforced()))
                 .seccompRequired(runtime.isolationEnforced())
@@ -295,11 +303,13 @@ public final class OciWarmer implements Warmer {
                 b.depCacheHostDir(depDir);
             }
         }
-        // Jobs network must exist before attach; fail loud (no silent bridge fallback).
-        try {
-            SandboxNetworkEnsure.ensureJobs(cli);
-        } catch (IllegalStateException e) {
-            throw new WarmException(e.getMessage() == null ? "jobs network ensure failed" : e.getMessage());
+        // Jobs network must exist before networked attach; fail loud (no silent bridge fallback).
+        if (effectiveEgress != EgressPolicy.NONE) {
+            try {
+                SandboxNetworkEnsure.ensureJobs(cli);
+            } catch (IllegalStateException e) {
+                throw new WarmException(e.getMessage() == null ? "jobs network ensure failed" : e.getMessage());
+            }
         }
         List<String> argv = b.build().toArgv();
         CliRunner.Result r = CliRunner.run(argv, SPAWN_TIMEOUT);

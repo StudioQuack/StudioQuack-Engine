@@ -18,6 +18,7 @@ import com.studioquack.sqs.execution.runtime.RefOnlyVarBuilder;
 import com.studioquack.sqs.execution.store.ExecutionContextStore;
 import com.studioquack.sqs.execution.store.OperatorInputOverrideStore;
 import com.studioquack.sqs.files.ClientFileStore;
+import com.studioquack.sqs.files.FileAccessScope;
 import com.studioquack.sqs.execution.transform.ConnectionBuilder;
 import com.studioquack.sqs.execution.transform.EdgeTransformPreStep;
 import com.studioquack.sqs.execution.transform.ForeignEdgeInputResolver;
@@ -42,7 +43,9 @@ import org.springframework.stereotype.Component;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -458,7 +461,7 @@ public class DoclingDelegate implements JavaDelegate {
             }
             applyInboundPortSchemaFilter(ctx);
 
-            DocumentInput doc = resolveDocument(ctx, ref, nodeId);
+            DocumentInput doc = resolveDocument(ctx, ref, nodeId, runId);
             if (doc == null) {
                 // No document: a files-named port left empty, OR a file-shaped wrapper with no bytes ({files:[]},
                 // blank {name,data}, Duckbot {msg, files:[]}) even when the port is named output. Skip BEFORE
@@ -937,9 +940,22 @@ public class DoclingDelegate implements JavaDelegate {
         }
     }
 
+    private static final int MAX_WALK_DEPTH = 32;
+
     @SuppressWarnings("unchecked")
     private static void stripDataFields(Object node) {
+        stripDataFields(node, Collections.newSetFromMap(new IdentityHashMap<>()), 0);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void stripDataFields(Object node, Set<Object> visited, int depth) {
+        if (node == null || depth > MAX_WALK_DEPTH) {
+            return;
+        }
         if (node instanceof Map<?, ?> map) {
+            if (!visited.add(map)) {
+                return;
+            }
             Map<Object, Object> m = (Map<Object, Object>) map;
             Object data = m.get("data");
             if (data instanceof String s && s.length() > 512 && m.containsKey("fileId")) {
@@ -948,11 +964,14 @@ public class DoclingDelegate implements JavaDelegate {
                 m.put("data", "<omitted " + s.length() + " chars>");
             }
             for (Object value : m.values()) {
-                stripDataFields(value);
+                stripDataFields(value, visited, depth + 1);
             }
         } else if (node instanceof List<?> list) {
+            if (!visited.add(list)) {
+                return;
+            }
             for (Object element : list) {
-                stripDataFields(element);
+                stripDataFields(element, visited, depth + 1);
             }
         }
     }
@@ -1248,7 +1267,7 @@ public class DoclingDelegate implements JavaDelegate {
      * left empty, OR a file-shaped wrapper with no bytes ({@code {files:[]}}, blank
      * {@code {name,data}}, Duckbot {@code {msg, files:[]}}) even when the PORT.
      */
-    private DocumentInput resolveDocument(ExecutionContext ctx, ProcessContextRef ref, String nodeId) {
+    private DocumentInput resolveDocument(ExecutionContext ctx, ProcessContextRef ref, String nodeId, String runId) {
         NodeDto currentNode = ctx == null ? null : ctx.getCurrentNode();
         boolean usedFallback = currentNode == null || currentNode.getInputList() == null;
         List<InOutValueDto> inputs = !usedFallback
@@ -1258,6 +1277,10 @@ public class DoclingDelegate implements JavaDelegate {
                 nodeId, currentNode != null ? "resolved" : "null", usedFallback,
                 inputs == null ? 0 : inputs.size());
         if (inputs != null) {
+            String effectiveRunId = StringUtils.defaultIfBlank(runId, ref == null ? null : ref.getExecutionId());
+            FileAccessScope accessScope = clientFileStore == null
+                    ? null
+                    : clientFileStore.buildAccessScope(effectiveRunId, ctx == null ? null : ctx.getWorkflowId());
             boolean sawFilesPort = false;
             boolean sawFileShaped = false;
             // 1) Inline { name, data } items (Duckbot files port) or sq-file: handles.
@@ -1279,7 +1302,9 @@ public class DoclingDelegate implements JavaDelegate {
                 }
                 String handle = firstHandle(raw);
                 if (handle != null) {
-                    Optional<ClientFileStore.StoredFile> stored = clientFileStore.resolve(handle);
+                    Optional<ClientFileStore.StoredFile> stored = accessScope != null
+                            ? clientFileStore.resolveScoped(handle, accessScope)
+                            : clientFileStore.resolve(handle);
                     if (stored.isPresent()) {
                         ClientFileStore.StoredFile file = stored.get();
                         String filename = StringUtils.defaultIfBlank(file.fileName(),
@@ -1344,25 +1369,70 @@ public class DoclingDelegate implements JavaDelegate {
      * values must never be stringified as inline text for Docling.
      */
     static boolean isFileShaped(Object value) {
+        return isFileShaped(value, Collections.newSetFromMap(new IdentityHashMap<>()), 0);
+    }
+
+    private static boolean isFileShaped(Object value, Set<Object> activePath, int depth) {
+        if (value == null || depth > MAX_WALK_DEPTH) {
+            return false;
+        }
         if (value instanceof List<?> list) {
             if (list.isEmpty()) {
                 return true;
             }
-            for (Object element : list) {
-                if (isFileShaped(element)) {
-                    return true;
-                }
+            if (!activePath.add(list)) {
+                return false;
             }
-            return false;
+            try {
+                for (Object element : list) {
+                    if (isFileShaped(element, activePath, depth + 1)) {
+                        return true;
+                    }
+                }
+                return false;
+            } finally {
+                activePath.remove(list);
+            }
         }
         if (value instanceof Map<?, ?> map) {
-            if (map.containsKey("files")) {
-                return true;
+            if (!activePath.add(map)) {
+                return false;
             }
-            // {name, data} or a handle-bearing file object — even when data is blank.
-            return map.containsKey("data") || map.containsKey("fileId");
+            try {
+                if (map.containsKey("files")) {
+                    return true;
+                }
+                if (map.containsKey("fileId") || ClientFileStore.isRef(map.get("source"))) {
+                    return true;
+                }
+                // Treat {data: ...} as file-shaped only when explicit file metadata accompanies it.
+                return map.containsKey("data") && hasExplicitFileMetadata(map);
+            } finally {
+                activePath.remove(map);
+            }
         }
         return false;
+    }
+
+    private static boolean hasExplicitFileMetadata(Map<?, ?> map) {
+        if (map.containsKey("fileId")
+                || map.containsKey("name")
+                || map.containsKey("fileName")
+                || map.containsKey("filename")
+                || map.containsKey("mime_type")
+                || map.containsKey("mimeType")) {
+            return true;
+        }
+        String kind = map.get("kind") instanceof String k ? k.trim() : null;
+        if ("file".equalsIgnoreCase(kind)
+                || "document".equalsIgnoreCase(kind)
+                || "image".equalsIgnoreCase(kind)
+                || "audio".equalsIgnoreCase(kind)
+                || "video".equalsIgnoreCase(kind)) {
+            return true;
+        }
+        String src = map.get("source") instanceof String s ? s.trim() : null;
+        return "base64".equalsIgnoreCase(src) || ClientFileStore.isRef(src);
     }
 
     /**
@@ -1372,31 +1442,49 @@ public class DoclingDelegate implements JavaDelegate {
      * file-shaped value as no-document (see {@link #isFileShaped}).
      */
     static boolean isEmptyFileContainer(Object value) {
-        if (value == null) {
+        return isEmptyFileContainer(value, Collections.newSetFromMap(new IdentityHashMap<>()), 0);
+    }
+
+    private static boolean isEmptyFileContainer(Object value, Set<Object> activePath, int depth) {
+        if (value == null || depth > MAX_WALK_DEPTH) {
             return true;
         }
         if (value instanceof List<?> list) {
             if (list.isEmpty()) {
                 return true;
             }
-            for (Object element : list) {
-                if (!isEmptyFileContainer(element)) {
-                    return false;
-                }
+            if (!activePath.add(list)) {
+                return true;
             }
-            return true;
+            try {
+                for (Object element : list) {
+                    if (!isEmptyFileContainer(element, activePath, depth + 1)) {
+                        return false;
+                    }
+                }
+                return true;
+            } finally {
+                activePath.remove(list);
+            }
         }
         if (value instanceof Map<?, ?> map) {
-            if (map.containsKey("files")) {
-                return isEmptyFileContainer(map.get("files"));
+            if (!activePath.add(map)) {
+                return true;
             }
-            if (!isFileShaped(map)) {
-                return false;
+            try {
+                if (map.containsKey("files")) {
+                    return isEmptyFileContainer(map.get("files"), activePath, depth + 1);
+                }
+                if (!isFileShaped(map, Collections.newSetFromMap(new IdentityHashMap<>()), depth)) {
+                    return false;
+                }
+                Object data = map.get("data");
+                boolean blankData = data == null || (data instanceof String s && StringUtils.isBlank(s));
+                boolean noHandle = !ClientFileStore.isRef(data) && !ClientFileStore.isRef(map.get("fileId"));
+                return blankData && noHandle;
+            } finally {
+                activePath.remove(map);
             }
-            Object data = map.get("data");
-            boolean blankData = data == null || (data instanceof String s && StringUtils.isBlank(s));
-            boolean noHandle = !ClientFileStore.isRef(data) && !ClientFileStore.isRef(map.get("fileId"));
-            return blankData && noHandle;
         }
         return false;
     }
@@ -1601,50 +1689,77 @@ public class DoclingDelegate implements JavaDelegate {
      * publishes generated documents under that key.
      */
     private DocumentInput firstNamedBase64(Object value) {
-        if (value instanceof List<?> list) {
-            for (Object element : list) {
-                DocumentInput found = firstNamedBase64(element);
-                if (found != null) {
-                    return found;
-                }
-            }
+        return firstNamedBase64(value, Collections.newSetFromMap(new IdentityHashMap<>()), 0);
+    }
+
+    private DocumentInput firstNamedBase64(Object value, Set<Object> activePath, int depth) {
+        if (value == null || depth > MAX_WALK_DEPTH) {
             return null;
+        }
+        if (value instanceof List<?> list) {
+            if (!activePath.add(list)) {
+                return null;
+            }
+            try {
+                for (Object element : list) {
+                    DocumentInput found = firstNamedBase64(element, activePath, depth + 1);
+                    if (found != null) {
+                        return found;
+                    }
+                }
+                return null;
+            } finally {
+                activePath.remove(list);
+            }
         }
         if (value instanceof String s) {
             // A transform can deliver a file block STRINGIFIED (an authored toString on a file
             // leaf, or a backend-pre-applied spec): unwrap one JSON level so the bytes stay
             // reachable instead of falling through to "no document".
             Object unwrapped = unwrapJsonString(s);
-            return unwrapped == null ? null : firstNamedBase64(unwrapped);
+            return unwrapped == null ? null : firstNamedBase64(unwrapped, activePath, depth + 1);
         }
         if (value instanceof Map<?, ?> map) {
-            Object data = map.get("data");
-            if (data instanceof String s && StringUtils.isNotBlank(s) && !ClientFileStore.isRef(s)) {
-                try {
-                    byte[] bytes = Base64.getDecoder().decode(s);
-                    if (bytes.length > 0) {
-                        String name = map.get("name") instanceof String n && StringUtils.isNotBlank(n)
-                                ? n : "document";
-                        String mime = map.get("mime_type") instanceof String m1 ? m1
-                                : (map.get("mimeType") instanceof String m2 ? m2 : null);
-                        return new DocumentInput(bytes, name, mime);
+            if (!activePath.add(map)) {
+                return null;
+            }
+            try {
+                Object source = map.get("source");
+                boolean explicitFileMeta = hasExplicitFileMetadata(map)
+                        && !(source instanceof String srcStr && "text".equalsIgnoreCase(srcStr.trim()));
+                Object data = map.get("data");
+                if (explicitFileMeta
+                        && data instanceof String s
+                        && StringUtils.isNotBlank(s)
+                        && !ClientFileStore.isRef(s)) {
+                    try {
+                        byte[] bytes = Base64.getDecoder().decode(s);
+                        if (bytes.length > 0) {
+                            String name = map.get("name") instanceof String n && StringUtils.isNotBlank(n)
+                                    ? n : "document";
+                            String mime = map.get("mime_type") instanceof String m1 ? m1
+                                    : (map.get("mimeType") instanceof String m2 ? m2 : null);
+                            return new DocumentInput(bytes, name, mime);
+                        }
+                    } catch (IllegalArgumentException ignore) {
+                        // not base64 — fall through to handle / nested walk
                     }
-                } catch (IllegalArgumentException ignore) {
-                    // not base64 — fall through to handle / nested walk
                 }
-            }
-            DocumentInput fromFiles = firstNamedBase64(map.get("files"));
-            if (fromFiles == null) {
-                fromFiles = firstNamedBase64(map.get("output_files"));
-            }
-            if (fromFiles != null) {
-                return fromFiles;
-            }
-            for (Object element : map.values()) {
-                DocumentInput found = firstNamedBase64(element);
-                if (found != null) {
-                    return found;
+                DocumentInput fromFiles = firstNamedBase64(map.get("files"), activePath, depth + 1);
+                if (fromFiles == null) {
+                    fromFiles = firstNamedBase64(map.get("output_files"), activePath, depth + 1);
                 }
+                if (fromFiles != null) {
+                    return fromFiles;
+                }
+                for (Object element : map.values()) {
+                    DocumentInput found = firstNamedBase64(element, activePath, depth + 1);
+                    if (found != null) {
+                        return found;
+                    }
+                }
+            } finally {
+                activePath.remove(map);
             }
         }
         return null;
@@ -1653,6 +1768,13 @@ public class DoclingDelegate implements JavaDelegate {
     /** The daemon's
 {@link ClientFileStore} resolves it to bytes. */
     private String firstHandle(Object value) {
+        return firstHandle(value, Collections.newSetFromMap(new IdentityHashMap<>()), 0);
+    }
+
+    private String firstHandle(Object value, Set<Object> activePath, int depth) {
+        if (value == null || depth > MAX_WALK_DEPTH) {
+            return null;
+        }
         if (ClientFileStore.isRef(value)) {
             return (String) value;
         }
@@ -1660,36 +1782,50 @@ public class DoclingDelegate implements JavaDelegate {
             // Same stringified-block tolerance as firstNamedBase64: the handle rides inside the
             // JSON string ("fileId":"sq-file://…") where the plain walk cannot see it.
             Object unwrapped = unwrapJsonString(s);
-            return unwrapped == null ? null : firstHandle(unwrapped);
+            return unwrapped == null ? null : firstHandle(unwrapped, activePath, depth + 1);
         }
         if (value instanceof List<?> list) {
-            for (Object element : list) {
-                String handle = firstHandle(element);
-                if (handle != null) {
-                    return handle;
+            if (!activePath.add(list)) {
+                return null;
+            }
+            try {
+                for (Object element : list) {
+                    String handle = firstHandle(element, activePath, depth + 1);
+                    if (handle != null) {
+                        return handle;
+                    }
                 }
+            } finally {
+                activePath.remove(list);
             }
         } else if (value instanceof Map<?, ?> map) {
-            Object fileId = map.get("fileId");
-            if (ClientFileStore.isRef(fileId)) {
-                return (String) fileId;
+            if (!activePath.add(map)) {
+                return null;
             }
-            Object source = map.get("source");
-            if (ClientFileStore.isRef(source)) {
-                return (String) source;
-            }
-            String fromFiles = firstHandle(map.get("files"));
-            if (fromFiles == null) {
-                fromFiles = firstHandle(map.get("output_files"));
-            }
-            if (fromFiles != null) {
-                return fromFiles;
-            }
-            for (Object element : map.values()) {
-                String handle = firstHandle(element);
-                if (handle != null) {
-                    return handle;
+            try {
+                Object fileId = map.get("fileId");
+                if (ClientFileStore.isRef(fileId)) {
+                    return (String) fileId;
                 }
+                Object source = map.get("source");
+                if (ClientFileStore.isRef(source)) {
+                    return (String) source;
+                }
+                String fromFiles = firstHandle(map.get("files"), activePath, depth + 1);
+                if (fromFiles == null) {
+                    fromFiles = firstHandle(map.get("output_files"), activePath, depth + 1);
+                }
+                if (fromFiles != null) {
+                    return fromFiles;
+                }
+                for (Object element : map.values()) {
+                    String handle = firstHandle(element, activePath, depth + 1);
+                    if (handle != null) {
+                        return handle;
+                    }
+                }
+            } finally {
+                activePath.remove(map);
             }
         }
         return null;

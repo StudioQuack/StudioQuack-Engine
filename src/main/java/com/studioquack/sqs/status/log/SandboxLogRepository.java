@@ -22,6 +22,11 @@ public interface SandboxLogRepository extends Repository<SandboxLogEntity, Strin
     /** Test/diagnostic hook: every local row for one run, oldest first. */
     List<SandboxLogEntity> findByWorkflowExecutionIdOrderByCdateAsc(String workflowExecutionId);
 
+    /** Paged batch-flush scan ordered deterministically by {@code (cdate, id)}. */
+    @Query("select e from SandboxLogEntity e where e.workflowExecutionId = :runId order by e.cdate asc, e.id asc")
+    List<SandboxLogEntity> findPageByWorkflowExecutionId(@Param("runId") String workflowExecutionId,
+                                                         org.springframework.data.domain.Pageable pageable);
+
     /** Bounded reverse-channel pull: rows strictly after {@code since}, oldest first. */
     @Query("select e from SandboxLogEntity e where e.cdate > :since order by e.cdate asc")
     List<SandboxLogEntity> findAfter(@Param("since") OffsetDateTime since,
@@ -30,4 +35,49 @@ public interface SandboxLogRepository extends Repository<SandboxLogEntity, Strin
     /** Bounded reverse-channel pull when no cursor is supplied: newest rows first. */
     @Query("select e from SandboxLogEntity e order by e.cdate desc")
     List<SandboxLogEntity> findRecent(org.springframework.data.domain.Pageable pageable);
+
+    /** Lightweight metadata projection excluding multi-MB I/O and stream CLOBs. */
+    record EngineLogSummaryRow(
+            String id,
+            String workflowExecutionId,
+            String nodeId,
+            String nodeName,
+            String status,
+            String language,
+            Long durationMs,
+            Integer exitCode,
+            String failureKind,
+            String errorMessage,
+            OffsetDateTime cdate,
+            Boolean retry) {
+    }
+
+    @Query("select new com.studioquack.sqs.status.log.SandboxLogRepository$EngineLogSummaryRow("
+            + "e.id, e.workflowExecutionId, e.nodeId, e.nodeName, e.status, e.language, "
+            + "e.durationMs, e.exitCode, e.failureKind, e.errorMessage, e.cdate, e.retry) "
+            + "from SandboxLogEntity e where e.workflowExecutionId = :runId order by e.cdate asc, e.id asc")
+    List<EngineLogSummaryRow> findSummaryByRun(@Param("runId") String runId,
+                                               org.springframework.data.domain.Pageable pageable);
+
+    @Query("select new com.studioquack.sqs.status.log.SandboxLogRepository$EngineLogSummaryRow("
+            + "e.id, e.workflowExecutionId, e.nodeId, e.nodeName, e.status, e.language, "
+            + "e.durationMs, e.exitCode, e.failureKind, e.errorMessage, e.cdate, e.retry) "
+            + "from SandboxLogEntity e where e.workflowExecutionId = :runId and e.cdate > :since "
+            + "order by e.cdate asc, e.id asc")
+    List<EngineLogSummaryRow> findSummaryByRunAndAfter(@Param("runId") String runId,
+                                                       @Param("since") OffsetDateTime since,
+                                                       org.springframework.data.domain.Pageable pageable);
+
+    @Query("select new com.studioquack.sqs.status.log.SandboxLogRepository$EngineLogSummaryRow("
+            + "e.id, e.workflowExecutionId, e.nodeId, e.nodeName, e.status, e.language, "
+            + "e.durationMs, e.exitCode, e.failureKind, e.errorMessage, e.cdate, e.retry) "
+            + "from SandboxLogEntity e where e.cdate > :since order by e.cdate asc, e.id asc")
+    List<EngineLogSummaryRow> findSummaryAfter(@Param("since") OffsetDateTime since,
+                                               org.springframework.data.domain.Pageable pageable);
+
+    @Query("select new com.studioquack.sqs.status.log.SandboxLogRepository$EngineLogSummaryRow("
+            + "e.id, e.workflowExecutionId, e.nodeId, e.nodeName, e.status, e.language, "
+            + "e.durationMs, e.exitCode, e.failureKind, e.errorMessage, e.cdate, e.retry) "
+            + "from SandboxLogEntity e order by e.cdate desc, e.id desc")
+    List<EngineLogSummaryRow> findSummaryRecent(org.springframework.data.domain.Pageable pageable);
 }

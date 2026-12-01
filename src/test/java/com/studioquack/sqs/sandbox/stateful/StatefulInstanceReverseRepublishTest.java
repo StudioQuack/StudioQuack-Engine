@@ -110,6 +110,10 @@ class StatefulInstanceReverseRepublishTest {
         assertEquals(port, manager.inventory().stream()
                 .filter(i -> "inst_surviving".equals(i.instanceId()))
                 .findFirst().orElseThrow().publishedReversePort());
+        assertEquals(StatefulCaps.defaults(), manager.inventory().stream()
+                .filter(i -> "inst_surviving".equals(i.instanceId()))
+                .findFirst().orElseThrow().caps(),
+                "republished user survivor must restore caps or defaults, never uncapped");
     }
 
     @Test

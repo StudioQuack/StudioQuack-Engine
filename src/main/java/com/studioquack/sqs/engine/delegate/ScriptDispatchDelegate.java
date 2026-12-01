@@ -9,6 +9,7 @@ import com.studioquack.common.dto.flow.NodeDto;
 import com.studioquack.common.dto.flow.ProcessContextRef;
 import com.studioquack.common.dto.flow.SelectOptionParser;
 import com.studioquack.common.dto.flow.SelectOptionRole;
+import com.studioquack.sqs.command.BespokeFilePaths;
 import com.studioquack.sqs.engine.WorkflowGraph;
 import com.studioquack.sqs.engine.SqsEngine;
 import com.studioquack.sqs.engine.expression.ConfigParameterExpressionResolver;
@@ -26,6 +27,8 @@ import com.studioquack.sqs.execution.store.OperatorInputOverrideStore;
 import com.studioquack.sqs.execution.transform.EdgeTransformPreStep;
 import com.studioquack.sqs.execution.transform.ForeignEdgeInputResolver;
 import com.studioquack.sqs.execution.transform.GenerateScriptService;
+import com.studioquack.sqs.files.ClientFileStore;
+import com.studioquack.sqs.files.FileAccessScope;
 import com.studioquack.sqs.runtime.CancelledRunGuard;
 import com.studioquack.sqs.runtime.DispatchCancellationRegistry;
 import com.studioquack.sqs.runtime.DispatchExecutionRegistry;
@@ -347,14 +350,19 @@ public class ScriptDispatchDelegate implements JavaDelegate {
         // entry never outlives the dispatch it describes (the registry can never grow unbounded).
         dispatchCancellationRegistry.beginTracking(processInstanceId, dispatchId, nodeId);
         String processDefinitionId = execution.getProcessDefinitionId();
+        boolean peerOriginated = isTruthyFlag(execution.getVariable("__sq_peer_originated"));
         Future<?> future = dispatchPool.submit(() -> {
             try {
-                runDispatch(dispatchId, nodeId, ref, processDefinitionId, retryAttempt);
+                runDispatch(dispatchId, nodeId, ref, processDefinitionId, retryAttempt, peerOriginated);
             } finally {
                 dispatchCancellationRegistry.endTracking(dispatchId);
             }
         });
         dispatchCancellationRegistry.attachFuture(dispatchId, future);
+    }
+
+    private static boolean isTruthyFlag(Object raw) {
+        return Boolean.TRUE.equals(raw) || "true".equalsIgnoreCase(String.valueOf(raw));
     }
 
     /** Consumes the one-shot {@code __sq_retry_<nodeId>} pin placed by {@code RetryIncidentCommandHandler}. */
@@ -374,11 +382,16 @@ public class ScriptDispatchDelegate implements JavaDelegate {
     /** The heavy lifting — runs off the engine thread; delivers the result to the parked ReceiveTask. */
     private void runDispatch(String dispatchId, String nodeId, ProcessContextRef ref,
                              String processDefinitionId) {
-        runDispatch(dispatchId, nodeId, ref, processDefinitionId, false);
+        runDispatch(dispatchId, nodeId, ref, processDefinitionId, false, false);
     }
 
     private void runDispatch(String dispatchId, String nodeId, ProcessContextRef ref,
                              String processDefinitionId, boolean retryAttempt) {
+        runDispatch(dispatchId, nodeId, ref, processDefinitionId, retryAttempt, false);
+    }
+
+    private void runDispatch(String dispatchId, String nodeId, ProcessContextRef ref,
+                             String processDefinitionId, boolean retryAttempt, boolean peerOriginated) {
         // Hoisted so the outer catch can name a downstream gateway on a resume-time routing miss.
         List<NodeDto> graphNodes = List.of();
         List<EdgeDto> graphEdges = List.of();
@@ -508,23 +521,18 @@ public class ScriptDispatchDelegate implements JavaDelegate {
             prepared = edgeStep.prepared();
             prepared = transformPipeline.filterInboundAgainstPortSchemas(ctx, prepared);
 
-            // resolve $(…) in configuration-parameter strings BEFORE secrets ------------
-            // prepareInbound cleared nodes; restore briefly so $(@shortCode…) can address the graph.
-            // Config params are NOT copied into prepared.inputVariables() (port map only) — secrets
-            // later walk currentNode + inputVariables, so mutating currentNode is the right lane.
-            ctx.setNodes(graphNodes);
-            resolveExpressionRefsInConfig(ctx);
-            ctx.clearNodeAndEdges();
+            boolean effectivePeerOriginated = peerOriginated
+                    || (prepared.inputVariables() != null
+                        && isTruthyFlag(prepared.inputVariables().get("__sq_peer_originated")));
 
-            // --- Deployed-binding guard (fail-closed, BEFORE any secret is read) -------------------
-            // A $secretRef may resolve only when the deployed graph bound that exact ref on THIS
-            // node. A context pointing a parameter at a foreign/stale ref (tampered seed, carried
-            // helper-channel payload, leftover from a previous engine on this host) is rejected
-            // here — never at the OS store — and reported to the control plane as an tamper event.
+            // --- Deployed-binding guard (fail-closed, BEFORE expression substitution & secret read) ---
+            // Verify static currentNode bindings BEFORE ConfigParameterExpressionResolver runs so dynamic
+            // $(@...) expressions or inbound port variables can neither reflect a node's own $secretRef
+            // nor trigger false secret-binding violations / tamper alerts.
             try {
                 secretBindingGuard.verifyNodeBindings(
                         deployArtifactKey(ctx.getWorkflowId(), processDefinitionId),
-                        nodeId, ctx.getCurrentNode(), graphNodes, prepared.inputVariables());
+                        nodeId, ctx.getCurrentNode(), graphNodes, Map.of(), effectivePeerOriginated);
             } catch (com.studioquack.sqs.sandbox.secrets.DeployedSecretBindingGuard.SecretBindingViolation v) {
                 tamperEventReporter.report(
                         com.studioquack.sqs.sandbox.secrets.DeployedSecretBindingGuard.TAMPER_TYPE,
@@ -538,40 +546,47 @@ public class ScriptDispatchDelegate implements JavaDelegate {
                 return;
             }
 
+            // Resolve $(…) in configuration-parameter strings while recording which parameter slots
+            // were dynamically computed (those slots must NEVER undergo $secretRef resolution).
+            ctx.setNodes(graphNodes);
+            Set<Integer> dynamicParamIndices = resolveExpressionRefsInConfig(ctx);
+            ctx.clearNodeAndEdges();
+
             // --- Just-in-time secret binding (secure inject) --------------------------------------
-            // The persisted context, the engine `studioquackRef`, and the sandbox-log mirror all keep
-            // ONLY the `$secretRef` handles (REF-ONLY + at-rest AES-GCM seal). At the last moment before
-            // the container runs we materialise the sandbox-facing context as a PRIVATE per-dispatch
-            // snapshot and replace every `$secretRef` in THIS node's subtree with the real value read
-            // from the OS key manager. `ctx` itself is never mutated, so the resolved plaintext never
-            // reaches the sealed execution_context store, the engine variables, or any log/audit.
+            // Resolve secrets ONLY on static deployed currentNode parameter paths — never on
+            // sandboxInputVars or dynamic $(@...) expression outputs.
             Map<String, Object> sandboxContext = toContextMap(ctx);              // graph-less, currentNode = handles
             sandboxContext.put("invocationMode", "normal");
             SelectOptionRole activeRole = SelectOptionParser.resolveActiveRole(
                     ctx.getCurrentNode() == null ? null : ctx.getCurrentNode().getData());
             sandboxContext.put("activeSelectRole", activeRole.name().toLowerCase(java.util.Locale.ROOT));
             Map<String, Object> sandboxInputVars = privateInputSnapshot(prepared.inputVariables());
-            Set<String> secretLiterals = new LinkedHashSet<>();
-            // Scope: the CURRENT node ONLY (never the `nodes` graph) so a node's container can never
-            // read another node's resolved secret. Each target node resolves its own at its own dispatch.
-            secretLiterals.addAll(secretResolver.resolveInline(sandboxContext.get("currentNode")));
-            secretLiterals.addAll(secretResolver.resolveInline(sandboxInputVars));
+            Set<String> secretLiterals = resolveStaticCurrentNodeSecrets(
+                    sandboxContext.get("currentNode"), dynamicParamIndices);
 
-            // ContentBlocks sealed as { fileId, … } (no multi-MB data) → fill data for the agent
-            // script only on this private map. Must stay off the persisted ExecutionContext.
-            contentBlockHydrator.hydrate(sandboxContext.get("currentNode"), sandboxInputVars);
-
-            // Same seam, same scope as secrets: turn this node's `sq-file:` handles into real files and
-            // swap each handle for the path it will occupy in the container. Must happen BEFORE the bake
-            // below, because that is what freezes the value the script sees.
-            List<SandboxJobRequest.AttachedFile> attachedFiles =
-                    sandboxFileMaterializer.materialize(sandboxContext.get("currentNode"), sandboxInputVars);
-
-            // Wire the OCI ref early so entrypoint-mode can skip the script bake below. Same lookup
-            // the job builder reuses after the graph re-attach (executionRequirements live on currentNode).
+            // Wire the OCI ref early so file materialization knows the effective tmpfs / disk budget
+            // and entrypoint-mode can skip the script bake below.
             ExecutionRequirementsDto req = currentExecutionRequirements(ctx);
             boolean entrypointMode = SandboxImageResolution.isEntrypointImage(
                     req == null ? null : req.getOciImageRef(), language, environment::getProperty);
+
+            // ContentBlocks sealed as { fileId, … } (no multi-MB data) → fill data for the agent
+            // script only on this private map, authorized strictly within the run/workflow scope.
+            FileAccessScope fileScope = sandboxFileMaterializer != null
+                    ? sandboxFileMaterializer.buildAccessScope(ctx.getWorkflowExecutionId(), ctx.getWorkflowId())
+                    : (contentBlockHydrator != null
+                        ? contentBlockHydrator.buildAccessScope(ctx.getWorkflowExecutionId(), ctx.getWorkflowId())
+                        : null);
+            if (contentBlockHydrator != null) {
+                contentBlockHydrator.hydrateScoped(fileScope, sandboxContext.get("currentNode"), sandboxInputVars);
+            }
+
+            // Same seam: turn authorized `sq-file:` handles into real files and enforce <= 80% tmpfs budget.
+            long effectiveTmpfsBytes = effectiveAttachmentTmpfsBytes(req);
+            List<SandboxJobRequest.AttachedFile> attachedFiles = sandboxFileMaterializer != null
+                    ? sandboxFileMaterializer.materializeScoped(
+                            fileScope, effectiveTmpfsBytes, sandboxContext.get("currentNode"), sandboxInputVars)
+                    : List.of();
 
             // Bake: language-match script transforms → single combined source (1 acquire / 1 exec);
             // otherwise the normal node helper + user script (mismatch hops already merged above).
@@ -598,10 +613,9 @@ public class ScriptDispatchDelegate implements JavaDelegate {
                                 sandboxContext, ctx.findCurrentNodeLanguage(), ctx.findCurrentNodeScript());
             }
 
-            // Null language is legal exactly in entrypoint mode (gate above); label the WAL row
-            // "custom" so the queue's language column never carries null. The run id rides along
-            // so list-jobs rows can key historic sandbox logs — the run they are persisted under.
-            jobQueue.submit(dispatchId, language == null ? "custom" : language.wire(), built.source(),
+            // Never write secret-resolved `built.source()` (`__SQ_CONTEXT__`) to the on-disk WAL:
+            // keep `built.source()` strictly in memory on `SandboxJobRequest` and pass null here.
+            jobQueue.submit(dispatchId, language == null ? "custom" : language.wire(), null,
                     logRunId(ctx.getWorkflowExecutionId()));
             jobQueue.leaseById(dispatchId);
 
@@ -664,11 +678,17 @@ public class ScriptDispatchDelegate implements JavaDelegate {
                     && cancelledRunGuard.isCancelled(ctx.getWorkflowExecutionId())) {
                 log.info("scriptDispatchDelegate: run already cancelled; skipping sandbox node={} dispatchId={}",
                         nodeId, dispatchId);
+                if (jobQueue != null) {
+                    jobQueue.cancel(dispatchId, "cancelled");
+                }
                 return;
             }
             if (dispatchCancellationRegistry.isCancelled(dispatchId)) {
                 log.info("scriptDispatchDelegate: step already cancelled; skipping sandbox node={} dispatchId={}",
                         nodeId, dispatchId);
+                if (jobQueue != null) {
+                    jobQueue.cancel(dispatchId, "cancelled");
+                }
                 return;
             }
 
@@ -681,6 +701,9 @@ public class ScriptDispatchDelegate implements JavaDelegate {
                 log.info("scriptDispatchDelegate: dispatch cancelled after sandbox; skipping resume/log "
                                 + "node={} dispatchId={}",
                         nodeId, dispatchId);
+                if (jobQueue != null) {
+                    jobQueue.cancel(dispatchId, "cancelled");
+                }
                 return;
             }
 
@@ -874,8 +897,8 @@ public class ScriptDispatchDelegate implements JavaDelegate {
                         StatefulCaps.uncapped(),
                         BuiltinNodeLibraryManager.INSTANCE_ID, null, null, (Map<String, String>) null);
             } else {
-                // Stateful user instances start uncapped (no CPU/RAM/disk/GPU limits).
-                res = statefulInstances.start(envId, job.ociImageRef(), true, StatefulCaps.uncapped());
+                // User custom stateful OCI images inherit per-job or default resource caps (never uncapped).
+                res = statefulInstances.start(envId, job.ociImageRef(), true, StatefulCaps.fromJobOrDefaults(job));
             }
         } catch (RuntimeException e) {
             log.warn("scriptDispatchDelegate: cold start threw for ref='{}': {}",
@@ -981,8 +1004,29 @@ public class ScriptDispatchDelegate implements JavaDelegate {
         if (templateId == null || templateId.isBlank()) {
             return null;
         }
+        final String safeTid;
+        try {
+            safeTid = BespokeFilePaths.requireTemplateId(templateId);
+        } catch (IllegalArgumentException invalid) {
+            log.warn("scriptDispatchDelegate: refusing invalid bespoke templateId: {}", invalid.getMessage());
+            return null;
+        }
         boolean uploaded = req != null && req.getBespokeFiles() != null && !req.getBespokeFiles().isEmpty();
-        return uploaded || stagedWorkspace ? "/data/sq-bespoke/" + templateId : null;
+        return uploaded || stagedWorkspace ? BespokeFilePaths.containerDir(safeTid) : null;
+    }
+
+    private long effectiveAttachmentTmpfsBytes(ExecutionRequirementsDto req) {
+        if (req != null && StringUtils.isNotBlank(req.getOciImageRef())) {
+            if (isBuiltinLibraryImage(req.getOciImageRef())) {
+                return req.getDisc() > 0
+                        ? req.getDisc() * 1024L * 1024L
+                        : ClientFileStore.HARD_MAX_BYTES * 2L;
+            }
+            long diskMb = req.getDisc() > 0 ? req.getDisc() : StatefulCaps.defaults().diskMb();
+            return diskMb * 1024L * 1024L;
+        }
+        long tmpfsMb = (req != null && req.getDisc() > 0) ? req.getDisc() : 64L;
+        return tmpfsMb * 1024L * 1024L;
     }
 
     /** Maps the node's {@code ram} (MiB) into a sandbox RAM cap; other dimensions ride the request. */
@@ -1816,8 +1860,62 @@ public class ScriptDispatchDelegate implements JavaDelegate {
  * materialisation. {@code $secretRef} is left untouched by {@link ExpressionResolver}.
  * Bounds (max 64 refs / 2048 chars per value) are enforced by the resolver.
  */
-    private void resolveExpressionRefsInConfig(ExecutionContext ctx) {
-        ConfigParameterExpressionResolver.resolveInCurrentNode(ctx, expressionResolver);
+    private Set<Integer> resolveExpressionRefsInConfig(ExecutionContext ctx) {
+        return ConfigParameterExpressionResolver.resolveInCurrentNodeWithTracking(ctx, expressionResolver);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Set<String> resolveStaticCurrentNodeSecrets(Object currentNodeTree,
+                                                        Set<Integer> dynamicParamIndices) {
+        if (secretResolver == null || currentNodeTree == null) {
+            return Set.of();
+        }
+        if (dynamicParamIndices == null || dynamicParamIndices.isEmpty()
+                || !(currentNodeTree instanceof Map<?, ?> nodeMap)) {
+            return new LinkedHashSet<>(secretResolver.resolveInline(currentNodeTree));
+        }
+        Object dataObj = nodeMap.get("data");
+        if (!(dataObj instanceof Map<?, ?> dataMap)) {
+            return new LinkedHashSet<>(secretResolver.resolveInline(currentNodeTree));
+        }
+        Object paramsObj = dataMap.get("configurationParameters");
+        if (!(paramsObj instanceof List<?> paramsList) || paramsList.isEmpty()) {
+            return new LinkedHashSet<>(secretResolver.resolveInline(currentNodeTree));
+        }
+        Map<Integer, Object> shieldedValues = new LinkedHashMap<>();
+        Set<Integer> hadValueKey = new LinkedHashSet<>();
+        for (Integer idx : dynamicParamIndices) {
+            if (idx == null || idx < 0 || idx >= paramsList.size()) {
+                continue;
+            }
+            Object elem = paramsList.get(idx);
+            if (elem instanceof Map<?, ?> rawParam) {
+                Map<String, Object> paramMap = (Map<String, Object>) rawParam;
+                if (paramMap.containsKey("value")) {
+                    hadValueKey.add(idx);
+                    shieldedValues.put(idx, paramMap.get("value"));
+                    paramMap.put("value", null);
+                }
+            }
+        }
+        try {
+            return new LinkedHashSet<>(secretResolver.resolveInline(currentNodeTree));
+        } finally {
+            for (Integer idx : dynamicParamIndices) {
+                if (idx == null || idx < 0 || idx >= paramsList.size()) {
+                    continue;
+                }
+                Object elem = paramsList.get(idx);
+                if (elem instanceof Map<?, ?> rawParam) {
+                    Map<String, Object> paramMap = (Map<String, Object>) rawParam;
+                    if (hadValueKey.contains(idx)) {
+                        paramMap.put("value", shieldedValues.get(idx));
+                    } else {
+                        paramMap.remove("value");
+                    }
+                }
+            }
+        }
     }
 
     private Map<String, Object> toContextMap(ExecutionContext ctx) {
@@ -1829,15 +1927,10 @@ public class ScriptDispatchDelegate implements JavaDelegate {
     }
 
     /**
-     * The sandbox-facing port map as a PRIVATE snapshot. {@code prepared.inputVariables()} is built
-     * from {@code currentNode.inputList} by reference — each port value is the very Map/List the
-     * persisted {@link ExecutionContext} holds — so a shallow {@code new LinkedHashMap<>(...)} copy
-     * shares every nested block with the live context. The secret resolver, the ContentBlock
-     * hydrator (multi-MB {@code data}) and the file materialiser ({@code fileId} → in-container
-     * path) all mutate in place; through the shared references they were rewriting the persisted
-     * context, the sandbox-log {@code input} and every value carried to downstream nodes. Port
-     * values are JSON-shaped and are deep-copied; reserved {@code __sq_*} entries carry typed
-     * directive DTOs that later stages read as-is, so those stay by reference.
+     * The sandbox-facing port map as a PRIVATE snapshot. Deep-copies every JSON-shaped {@code Map}
+     * and {@code List} (including under {@code __sq_*} keys) so in-place hydrator/materialiser
+     * mutations can never corrupt the persisted {@link ExecutionContext}; typed non-Map/non-List
+     * directive DTOs and scalars stay as-is.
      */
     Map<String, Object> privateInputSnapshot(Map<String, Object> inputVariables) {
         Map<String, Object> out = new LinkedHashMap<>();
@@ -1845,15 +1938,12 @@ public class ScriptDispatchDelegate implements JavaDelegate {
             return out;
         }
         for (Map.Entry<String, Object> e : inputVariables.entrySet()) {
-            String key = e.getKey();
-            Object value = e.getValue();
-            boolean reserved = key != null && key.startsWith("__sq_");
-            out.put(key, reserved ? value : deepCopyJsonValue(value));
+            out.put(e.getKey(), deepCopyJsonValue(e.getValue()));
         }
         return out;
     }
 
-    /** Deep copy of a JSON-shaped value (Map/List → fresh LinkedHashMap/ArrayList); scalars as-is. */
+    /** Deep copy of a JSON-shaped value (Map/List → fresh LinkedHashMap/ArrayList); scalars/DTOs as-is. */
     private Object deepCopyJsonValue(Object value) {
         if (!(value instanceof Map<?, ?>) && !(value instanceof List<?>)) {
             return value;
@@ -1861,10 +1951,7 @@ public class ScriptDispatchDelegate implements JavaDelegate {
         try {
             return objectMapper.convertValue(value, Object.class);
         } catch (Exception e) {
-            // Unconvertible value: keep the reference rather than drop the port. Logged at debug —
-            // this is a shape surprise, not a run failure.
-            log.debug("scriptDispatchDelegate: input value deep-copy skipped ({})", e.toString());
-            return value;
+            throw new IllegalStateException("scriptDispatchDelegate: failed to deep-copy input value", e);
         }
     }
 

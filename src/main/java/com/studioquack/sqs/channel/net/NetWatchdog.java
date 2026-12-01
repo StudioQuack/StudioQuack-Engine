@@ -159,13 +159,23 @@ public class NetWatchdog {
                 failed("agent not Running after handshake");
                 return;
             }
-            if (!probeHubs(ctx, true)) {
+            List<HubAddress> candidateHubs = (result.hubAddresses() != null && !result.hubAddresses().isEmpty())
+                    ? result.hubAddresses()
+                    : (ctx.hubs() == null ? List.of() : ctx.hubs().snapshot());
+            HubAddress reachableHub = probeCandidateHubs(ctx, candidateHubs, true);
+            if (reachableHub == null) {
                 failed("no hub reachable over the mesh");
                 return;
             }
-            HubAddress hub = ctx.hubs() == null ? null : ctx.hubs().inUse();
-            if (hub != null && ctx.resolver() != null) {
-                String origin = "https://" + hub.address() + ":" + hub.port();
+            if (ctx.hubs() != null) {
+                if (result.hubAddresses() != null && !result.hubAddresses().isEmpty()) {
+                    ctx.hubs().replace(result.hubAddresses());
+                }
+                ctx.hubs().markInUse(reachableHub);
+            }
+            if (ctx.resolver() != null) {
+                String origin = "https://" + OverlayAddresses.formatHostPort(
+                        reachableHub.address(), reachableHub.port());
                 ctx.resolver().tryReactivateOverlay(ctx.overlayBaseFor() == null
                         ? origin : props.environmentBase(origin));
             }
@@ -208,31 +218,40 @@ public class NetWatchdog {
      */
     private boolean probeHubs(Context ctx, boolean untilHandshaked) {
         List<HubAddress> list = ctx.hubs() == null ? List.of() : ctx.hubs().snapshot();
-        if (list.isEmpty()) {
-            return false;
+        HubAddress hit = probeCandidateHubs(ctx, list, untilHandshaked);
+        if (hit != null && ctx.hubs() != null) {
+            ctx.hubs().markInUse(hit);
+            return true;
+        }
+        return hit != null;
+    }
+
+    private HubAddress probeCandidateHubs(Context ctx, List<HubAddress> list, boolean untilHandshaked) {
+        if (list == null || list.isEmpty()) {
+            return null;
         }
         long deadline = untilHandshaked
                 ? System.nanoTime() + PROBE_BUDGET_MS * 1_000_000L
                 : System.nanoTime();
         do {
             for (HubAddress hub : list) {
-                if (OverlayHealthProbe.httpsReachable(hub.address(), hub.port(), ctx.hubSsl(),
-                        OverlayHealthProbe.DEFAULT_TIMEOUT_MS)) {
-                    ctx.hubs().markInUse(hub);
-                    return true;
+                if (hub != null && hub.usable()
+                        && OverlayHealthProbe.httpsReachable(hub.address(), hub.port(), ctx.hubSsl(),
+                                OverlayHealthProbe.DEFAULT_TIMEOUT_MS)) {
+                    return hub;
                 }
             }
             if (!untilHandshaked || System.nanoTime() >= deadline) {
-                return false;
+                return null;
             }
             try {
                 Thread.sleep(PROBE_RETRY_DELAY_MS);
             } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
-                return false;
+                return null;
             }
         } while (System.nanoTime() < deadline);
-        return false;
+        return null;
     }
 
     static long authFailureBackoffSeconds(int consecutiveAuthFailures) {

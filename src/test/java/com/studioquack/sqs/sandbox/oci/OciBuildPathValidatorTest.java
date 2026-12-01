@@ -63,6 +63,10 @@ class OciBuildPathValidatorTest {
         assertThrows(IllegalArgumentException.class,
                 () -> OciBuildPathValidator.requireBuildId(".."));
         assertThrows(IllegalArgumentException.class,
+                () -> OciBuildPathValidator.requireBuildId("."));
+        assertThrows(IllegalArgumentException.class,
+                () -> OciBuildPathValidator.requireBuildId(" . "));
+        assertThrows(IllegalArgumentException.class,
                 () -> OciBuildPathValidator.requireBuildId("bad id"));
         assertThrows(IllegalArgumentException.class,
                 () -> OciBuildPathValidator.requireBuildId("id;rm"));

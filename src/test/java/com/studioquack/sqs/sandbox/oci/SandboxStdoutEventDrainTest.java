@@ -43,7 +43,7 @@ class SandboxStdoutEventDrainTest {
                 // surefire fork fails JVM retransformation (NestHost attribute) on JDK 25.
                 new ContainerRuntime(mapper, "auto", false),
                 mock(SecretResolver.class),
-                mock(Redactor.class),
+                new Redactor(),
                 helper,
                 mock(WarmPool.class),
                 new MockEnvironment(),
@@ -147,5 +147,21 @@ class SandboxStdoutEventDrainTest {
         sandbox.drainStdoutEvents(null, "sqEvent:::{\"kind\":\"log\",\"message\":\"orphan\"}\n");
 
         assertTrue(job().logs().isEmpty(), "events for an unknown job must not leak into another job");
+    }
+
+    @Test
+    void sh073_drainStdoutEventsRedactsSecretLiteralsBeforeAppendingLogs() {
+        String secret = "super-secret-value-7788";
+        String tok = helper.register(HelperJob.builder("job-secret-drain", "bash")
+                .secretLiterals(java.util.Set.of(secret))
+                .build());
+
+        sandbox.drainStdoutEvents(tok,
+                "sqEvent:::{\"kind\":\"log\",\"message\":\"token=" + secret + "\"}\n");
+
+        HelperJob drained = helper.lookup(tok).orElseThrow();
+        assertEquals(1, drained.logs().size());
+        String msg = String.valueOf(drained.logs().get(0).get("message"));
+        assertTrue(!msg.contains(secret) && msg.contains("[redacted-secret]"), msg);
     }
 }

@@ -6,6 +6,7 @@ import jakarta.persistence.Id;
 import jakarta.persistence.IdClass;
 import jakarta.persistence.Index;
 import jakarta.persistence.Table;
+import jakarta.persistence.Version;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Getter;
@@ -86,4 +87,8 @@ public class OperatorInputOverrideEntity {
 
     @Column(name = "udate")
     private OffsetDateTime udate;
+
+    @Version
+    @Column(name = "version")
+    private Long version;
 }

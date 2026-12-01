@@ -8,6 +8,7 @@ import com.studioquack.sqs.channel.command.DaemonCommand;
 import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
 import com.studioquack.sqs.channel.config.SqsChannelProperties;
 import com.studioquack.sqs.sandbox.oci.OciBuildContextStore;
+import com.studioquack.sqs.sandbox.oci.OciBuildPathValidator;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
@@ -54,9 +55,21 @@ public class StageOciBuildFilesCommandHandler extends StageOciBuildFileCommandHa
                     "stage-oci-build-files: malformed payload: " + message(parse));
         }
 
-        String buildId = text(payload, "buildId");
-        if (buildId == null || buildId.isBlank()) {
+        try {
+            CommandEnvGuard.resolveAndVerifyEnvId(text(payload, "envId"), channelEnvId());
+        } catch (IllegalArgumentException mismatch) {
+            return DaemonCommandOutcome.failed("stage-oci-build-files: " + mismatch.getMessage());
+        }
+
+        String buildIdRaw = text(payload, "buildId");
+        if (buildIdRaw == null || buildIdRaw.isBlank()) {
             return DaemonCommandOutcome.failed("stage-oci-build-files: payload missing 'buildId'");
+        }
+        final String buildId;
+        try {
+            buildId = OciBuildPathValidator.requireBuildId(buildIdRaw);
+        } catch (IllegalArgumentException badId) {
+            return DaemonCommandOutcome.failed("stage-oci-build-files: " + badId.getMessage());
         }
         JsonNode files = payload.get("files");
         if (files == null || !files.isArray() || files.isEmpty()) {
@@ -69,21 +82,26 @@ public class StageOciBuildFilesCommandHandler extends StageOciBuildFileCommandHa
         }
 
         ArrayNode staged = batchMapper.createArrayNode();
-        int i = 0;
-        for (JsonNode fileNode : files) {
-            DaemonCommandOutcome one = stageOne(buildId, fileNode, payload);
-            if (!one.succeeded()) {
-                String path = text(fileNode, "path");
-                return DaemonCommandOutcome.failed("stage-oci-build-files: file[" + i + "]"
-                        + (path == null ? "" : " " + path) + " failed: " + one.error());
+        beginKemIkmBatch();
+        try {
+            int i = 0;
+            for (JsonNode fileNode : files) {
+                DaemonCommandOutcome one = stageOne(buildId, fileNode, payload);
+                if (!one.succeeded()) {
+                    String path = text(fileNode, "path");
+                    return DaemonCommandOutcome.failed("stage-oci-build-files: file[" + i + "]"
+                            + (path == null ? "" : " " + path) + " failed: " + one.error());
+                }
+                try {
+                    staged.add(batchMapper.readTree(one.output()));
+                } catch (Exception e) {
+                    return DaemonCommandOutcome.failed(
+                            "stage-oci-build-files: could not read staged result: " + message(e));
+                }
+                i++;
             }
-            try {
-                staged.add(batchMapper.readTree(one.output()));
-            } catch (Exception e) {
-                return DaemonCommandOutcome.failed(
-                        "stage-oci-build-files: could not read staged result: " + message(e));
-            }
-            i++;
+        } finally {
+            endKemIkmBatch();
         }
 
         log.info("[T-31] stage-oci-build-files ok buildId={} count={}", buildId, staged.size());

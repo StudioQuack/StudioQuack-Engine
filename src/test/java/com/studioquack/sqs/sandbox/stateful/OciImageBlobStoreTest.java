@@ -46,7 +46,28 @@ class OciImageBlobStoreTest {
                 () -> s.store("env/img:1", new ByteArrayInputStream(body), 4));
         Path target = s.pathFor("env/img:1");
         assertFalse(Files.exists(target));
-        assertFalse(Files.exists(target.resolveSibling(target.getFileName() + ".part")));
+        try (var stream = Files.list(target.getParent())) {
+            assertEquals(0L, stream.count(), "unique .part file must be deleted on TooLarge");
+        }
+    }
+
+    @Test
+    void sh055_avoidsRefCollisions_preservesExistingTargetOnFailure_andFallsBackToLegacy() throws Exception {
+        OciImageBlobStore s = store();
+        s.store("org/app:1", new ByteArrayInputStream("v1".getBytes(StandardCharsets.UTF_8)), 16);
+        s.store("org_app_1", new ByteArrayInputStream("v2".getBytes(StandardCharsets.UTF_8)), 16);
+        assertEquals("v1", Files.readString(s.pathFor("org/app:1")));
+        assertEquals("v2", Files.readString(s.pathFor("org_app_1")));
+
+        // Failed oversized upload for org/app:1 must NOT delete the existing valid tarball!
+        assertThrows(OciImageBlobStore.TooLarge.class,
+                () -> s.store("org/app:1", new ByteArrayInputStream("toolarge".getBytes(StandardCharsets.UTF_8)), 4));
+        assertEquals("v1", Files.readString(s.pathFor("org/app:1")));
+
+        // Legacy pre-upgrade filename fallback on read when hashed file does not exist yet.
+        Path legacy = s.legacyPathFor("legacy/img:2");
+        Files.writeString(legacy, "legacy-tar");
+        assertEquals(legacy, s.pathFor("legacy/img:2"));
     }
 }
 

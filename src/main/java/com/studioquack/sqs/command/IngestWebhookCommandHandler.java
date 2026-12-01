@@ -15,6 +15,8 @@ import com.studioquack.sqs.channel.config.SqsChannelProperties;
 import com.studioquack.sqs.command.MessageCorrelationService.SqEventType;
 import com.studioquack.sqs.command.MessageCorrelationService.WebhookEventOutcome;
 import com.studioquack.sqs.command.MessageCorrelationService.WebhookEventRequest;
+import com.studioquack.sqs.engine.halt.ExecutionHaltGuard;
+import com.studioquack.sqs.engine.quota.NodeExecutionMeter;
 import com.studioquack.sqs.sandbox.helperchan.WebhookIngressOutcome;
 import com.studioquack.sqs.secrets.SecretStoreNamespace;
 import com.studioquack.sqs.secrets.os.OsSecretManager;
@@ -85,6 +87,8 @@ public class IngestWebhookCommandHandler implements DaemonCommandHandler {
     private final Executor asyncStartExecutor;
 
     private SecurityTelemetryAccumulator securityTelemetry;
+    private ExecutionHaltGuard executionHaltGuard;
+    private NodeExecutionMeter nodeExecutionMeter;
 
     @Autowired
     public IngestWebhookCommandHandler(ObjectMapper mapper,
@@ -127,6 +131,16 @@ public class IngestWebhookCommandHandler implements DaemonCommandHandler {
     @Autowired(required = false)
     public void setSecurityTelemetry(SecurityTelemetryAccumulator securityTelemetry) {
         this.securityTelemetry = securityTelemetry;
+    }
+
+    @Autowired(required = false)
+    public void setExecutionHaltGuard(ExecutionHaltGuard executionHaltGuard) {
+        this.executionHaltGuard = executionHaltGuard;
+    }
+
+    @Autowired(required = false)
+    public void setNodeExecutionMeter(NodeExecutionMeter nodeExecutionMeter) {
+        this.nodeExecutionMeter = nodeExecutionMeter;
     }
 
     @Override
@@ -196,7 +210,9 @@ public class IngestWebhookCommandHandler implements DaemonCommandHandler {
         // different roles/paramsHash).
         Map<String, List<BindingEventCandidate>> logicalEventsByKey = new LinkedHashMap<>();
 
+        int groupIndex = 0;
         for (List<DeployedWebhookBindingEntity> group : groups.values()) {
+            final int currentGroupIndex = groupIndex++;
             DeployedWebhookBindingEntity representative = group.get(0);
             TemplateDto template = parseTemplate(representative.getTargetNodeJson());
             if (template == null) {
@@ -257,7 +273,7 @@ public class IngestWebhookCommandHandler implements DaemonCommandHandler {
                 if (firstIdempotencyKey == null && idem != null) {
                     firstIdempotencyKey = idem;
                 }
-                String slotKey = idem != null ? "idem:" + idem : "idx:" + i;
+                String slotKey = idem != null ? "idem:" + idem : ("grp:" + currentGroupIndex + ":idx:" + i);
                 List<BindingEventCandidate> bucket =
                         logicalEventsByKey.computeIfAbsent(slotKey, k -> new ArrayList<>());
                 for (DeployedWebhookBindingEntity b : group) {
@@ -266,13 +282,30 @@ public class IngestWebhookCommandHandler implements DaemonCommandHandler {
             }
         }
 
-        // 5) Deduplicate each logical event ONCE globally for verifiedRefId, then route across
-        //    all candidate bindings in strict priority order:
-        //    BOUNDARY_MESSAGE > SEND_AND_WAIT / MESSAGE_CATCH > MESSAGE_START.
+        // 5) Check halt & node quota BEFORE recording idempotency keys so transient halts/quota
+        //    exhaustions return 503/429 (allowing external webhook senders to retry) instead of
+        //    poisoning the 24h idempotency window.
+        if (!logicalEventsByKey.isEmpty() && executionHaltGuard != null) {
+            String haltReason = executionHaltGuard.refusal();
+            if (haltReason != null) {
+                log.warn("webhook-ingest.halted refId={} reason={}", verifiedRefId, haltReason);
+                return IngestWebhookResponse.rejected(true, true, 503, "engine_halted");
+            }
+        }
+
+        // Deduplicate each logical event ONCE globally for verifiedRefId, then route across
+        // all candidate bindings in strict priority order:
+        // BOUNDARY_MESSAGE > SEND_AND_WAIT / MESSAGE_CATCH > MESSAGE_START.
         for (Map.Entry<String, List<BindingEventCandidate>> entry : logicalEventsByKey.entrySet()) {
             List<BindingEventCandidate> candidates = entry.getValue();
             if (candidates.isEmpty()) {
                 continue;
+            }
+            if (isStartOnlyCandidates(candidates)
+                    && nodeExecutionMeter != null
+                    && !nodeExecutionMeter.admitNewRun()) {
+                log.warn("webhook-ingest.quota-exhausted refId={}", verifiedRefId);
+                return IngestWebhookResponse.rejected(true, true, 429, NodeExecutionMeter.ERROR_CODE);
             }
             String idem = entry.getKey().startsWith("idem:")
                     ? entry.getKey().substring("idem:".length()) : null;
@@ -297,6 +330,22 @@ public class IngestWebhookCommandHandler implements DaemonCommandHandler {
     private record BindingEventCandidate(
             DeployedWebhookBindingEntity binding,
             WebhookIngressOutcome.WebhookEmittedEvent event) {
+    }
+
+    private static boolean isStartOnlyCandidates(List<BindingEventCandidate> candidates) {
+        boolean hasStart = false;
+        for (BindingEventCandidate c : candidates) {
+            String kind = StringUtils.trimToEmpty(c.binding().getBindingKind());
+            if (DeployedWebhookBindingStore.KIND_BOUNDARY_MESSAGE.equals(kind)
+                    || DeployedWebhookBindingStore.KIND_SEND_AND_WAIT.equals(kind)
+                    || DeployedWebhookBindingStore.KIND_MESSAGE_CATCH.equals(kind)) {
+                return false;
+            }
+            if (DeployedWebhookBindingStore.KIND_MESSAGE_START.equals(kind)) {
+                hasStart = true;
+            }
+        }
+        return hasStart;
     }
 
     /**
@@ -377,6 +426,10 @@ public class IngestWebhookCommandHandler implements DaemonCommandHandler {
         }
 
         // Priority 3: MESSAGE_START bindings (asynchronous dispatch so HTTP 200 returns fast).
+        if (!starts.isEmpty() && nodeExecutionMeter != null && !nodeExecutionMeter.admitNewRun()) {
+            log.warn("webhook-ingest.start-quota-exhausted starts={}", starts.size());
+            return 0;
+        }
         int dispatchedStarts = 0;
         for (BindingEventCandidate c : starts) {
             String correlationKey = StringUtils.trimToNull(c.event().correlationKey());
@@ -585,13 +638,28 @@ public class IngestWebhookCommandHandler implements DaemonCommandHandler {
             int matchedCount,
             String rejectionReason) {
 
+        private static final ObjectMapper REJECT_JSON = new ObjectMapper();
+
         static IngestWebhookResponse rejected(boolean secretValid, boolean providerSigValid,
                                               int httpStatus, String reason) {
             String safeReason = StringUtils.defaultIfBlank(reason, "rejected");
+            if (safeReason.length() > 512) {
+                safeReason = safeReason.substring(0, 512);
+            }
+            String jsonBody;
+            try {
+                Map<String, Object> bodyMap = new LinkedHashMap<>(3);
+                bodyMap.put("accepted", false);
+                bodyMap.put("reason", safeReason);
+                bodyMap.put("error", safeReason);
+                jsonBody = REJECT_JSON.writeValueAsString(bodyMap);
+            } catch (Exception fallback) {
+                jsonBody = "{\"accepted\":false,\"reason\":\"rejected\",\"error\":\"rejected\"}";
+            }
             return new IngestWebhookResponse(
                     secretValid, false, providerSigValid, false,
                     httpStatus, "application/json",
-                    "{\"error\":\"" + safeReason.replace("\"", "") + "\"}",
+                    jsonBody,
                     null, 0, safeReason);
         }
     }

@@ -7,6 +7,7 @@ import com.studioquack.sqs.channel.command.DaemonCommand;
 import com.studioquack.sqs.channel.command.DaemonCommandHandler;
 import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
 import com.studioquack.sqs.sandbox.SandboxLanguage;
+import com.studioquack.sqs.sandbox.oci.HardeningArgs;
 import com.studioquack.sqs.sandbox.warmpool.WarmPool;
 import com.studioquack.sqs.sandbox.warmpool.WarmTargetEntry;
 import com.studioquack.sqs.sandbox.warmpool.WarmTargetStore;
@@ -27,6 +28,11 @@ public class SetWarmTargetCommandHandler implements DaemonCommandHandler {
 
     public static final String TYPE = "set-warm-target";
     private static final int MAX_TARGET = 64;
+    static final int MAX_DISTINCT_WARM_IMAGES = 16;
+    static final double MAX_CPU = 64.0;
+    static final int MAX_RAM_MB = 262_144;
+    static final int MAX_DISK_MB = 524_288;
+    static final int MAX_GPU = 8;
     private static final String PERSISTENCE =
             "persisted: targets are restored when the daemon restarts";
 
@@ -99,11 +105,35 @@ public class SetWarmTargetCommandHandler implements DaemonCommandHandler {
                 }
             }
 
-            if (!root.hasNonNull("target")) {
-                return DaemonCommandOutcome.failed("set-warm-target: target is required");
+            try {
+                imageRef = HardeningArgs.requireSafeImageRef(imageRef);
+            } catch (IllegalArgumentException unsafeRef) {
+                return DaemonCommandOutcome.failed("set-warm-target: " + unsafeRef.getMessage());
             }
-            int requested = root.get("target").asInt();
+
+            if (!root.hasNonNull("target") || !root.get("target").isIntegralNumber()) {
+                return DaemonCommandOutcome.failed("set-warm-target: target must be an integer in 0.." + MAX_TARGET);
+            }
+            long rawTarget = root.get("target").asLong();
+            if (rawTarget < 0) {
+                return DaemonCommandOutcome.failed("set-warm-target: target must be non-negative");
+            }
+            int requested = (int) Math.min(Integer.MAX_VALUE, rawTarget);
             int target = Math.max(0, Math.min(MAX_TARGET, requested));
+
+            if (target > 0) {
+                Integer existingTarget = warmPool.targets().get(imageRef);
+                boolean alreadyActive = existingTarget != null && existingTarget > 0;
+                if (!alreadyActive) {
+                    long distinctActive = warmPool.targets().values().stream()
+                            .filter(v -> v != null && v > 0)
+                            .count();
+                    if (distinctActive >= MAX_DISTINCT_WARM_IMAGES) {
+                        return DaemonCommandOutcome.failed("set-warm-target: maximum of "
+                                + MAX_DISTINCT_WARM_IMAGES + " distinct warm images reached");
+                    }
+                }
+            }
 
             CapsParse capsParse = parseCaps(root.get("caps"));
             if (capsParse.error != null) {
@@ -164,28 +194,29 @@ public class SetWarmTargetCommandHandler implements DaemonCommandHandler {
         Integer diskMb = null;
         Integer gpu = null;
         if (capsNode.has("cpu") && !capsNode.get("cpu").isNull()) {
-            if (!capsNode.get("cpu").isNumber() || capsNode.get("cpu").asDouble() <= 0) {
+            double rawCpu = capsNode.get("cpu").asDouble();
+            if (!capsNode.get("cpu").isNumber() || Double.isNaN(rawCpu) || Double.isInfinite(rawCpu) || rawCpu <= 0) {
                 return CapsParse.err("set-warm-target: caps.cpu must be positive");
             }
-            cpu = capsNode.get("cpu").asDouble();
+            cpu = Math.max(1.0, Math.min(MAX_CPU, rawCpu));
         }
         if (capsNode.has("ramMb") && !capsNode.get("ramMb").isNull()) {
-            if (!capsNode.get("ramMb").isNumber() || capsNode.get("ramMb").asInt() <= 0) {
+            if (!capsNode.get("ramMb").isIntegralNumber() || capsNode.get("ramMb").asLong() <= 0) {
                 return CapsParse.err("set-warm-target: caps.ramMb must be positive");
             }
-            ramMb = capsNode.get("ramMb").asInt();
+            ramMb = Math.max(1, (int) Math.min(MAX_RAM_MB, capsNode.get("ramMb").asLong()));
         }
         if (capsNode.has("diskMb") && !capsNode.get("diskMb").isNull()) {
-            if (!capsNode.get("diskMb").isNumber() || capsNode.get("diskMb").asInt() <= 0) {
+            if (!capsNode.get("diskMb").isIntegralNumber() || capsNode.get("diskMb").asLong() <= 0) {
                 return CapsParse.err("set-warm-target: caps.diskMb must be positive");
             }
-            diskMb = capsNode.get("diskMb").asInt();
+            diskMb = Math.max(1, (int) Math.min(MAX_DISK_MB, capsNode.get("diskMb").asLong()));
         }
         if (capsNode.has("gpu") && !capsNode.get("gpu").isNull()) {
-            if (!capsNode.get("gpu").isNumber() || capsNode.get("gpu").asInt() <= 0) {
+            if (!capsNode.get("gpu").isIntegralNumber() || capsNode.get("gpu").asLong() <= 0) {
                 return CapsParse.err("set-warm-target: caps.gpu must be positive");
             }
-            gpu = capsNode.get("gpu").asInt();
+            gpu = Math.min(MAX_GPU, (int) Math.min(MAX_GPU, capsNode.get("gpu").asLong()));
         }
         WarmTargetEntry.Caps caps = new WarmTargetEntry.Caps(cpu, ramMb, diskMb, gpu);
         return CapsParse.ok(caps.isEmpty() ? null : caps);

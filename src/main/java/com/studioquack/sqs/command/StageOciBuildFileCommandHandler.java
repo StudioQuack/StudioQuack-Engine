@@ -59,6 +59,29 @@ public class StageOciBuildFileCommandHandler implements DaemonCommandHandler {
     private org.springframework.beans.factory.ObjectProvider<com.studioquack.sqs.secrets.DaemonFileCustody>
             fileCustody;
 
+    /**
+     * Per-batch scope so {@link StageOciBuildFilesCommandHandler} reads {@code kemIkm} from disk at
+     * most once per command instead of once per staged file.
+     */
+    private final ThreadLocal<KemIkmBatchScope> batchKemIkmScope = new ThreadLocal<>();
+
+    static final class KemIkmBatchScope {
+        boolean loaded;
+        byte[] kemIkm;
+    }
+
+    void beginKemIkmBatch() {
+        batchKemIkmScope.set(new KemIkmBatchScope());
+    }
+
+    void endKemIkmBatch() {
+        batchKemIkmScope.remove();
+    }
+
+    String channelEnvId() {
+        return channel == null ? null : channel.getEnvId();
+    }
+
     @Override
     public String type() {
         return TYPE;
@@ -74,10 +97,23 @@ public class StageOciBuildFileCommandHandler implements DaemonCommandHandler {
                     "stage-oci-build-file: malformed payload: " + message(parse));
         }
 
-        String buildId = text(payload, "buildId");
-        if (buildId == null || buildId.isBlank()) {
+        try {
+            CommandEnvGuard.resolveAndVerifyEnvId(text(payload, "envId"), channelEnvId());
+        } catch (IllegalArgumentException mismatch) {
+            return DaemonCommandOutcome.failed(
+                    "stage-oci-build-file: " + mismatch.getMessage());
+        }
+
+        String buildIdRaw = text(payload, "buildId");
+        if (buildIdRaw == null || buildIdRaw.isBlank()) {
             return DaemonCommandOutcome.failed(
                     "stage-oci-build-file: payload missing 'buildId'");
+        }
+        final String buildId;
+        try {
+            buildId = OciBuildPathValidator.requireBuildId(buildIdRaw);
+        } catch (IllegalArgumentException badId) {
+            return DaemonCommandOutcome.failed("stage-oci-build-file: " + badId.getMessage());
         }
         return stageOne(buildId, payload, payload);
     }
@@ -148,8 +184,10 @@ public class StageOciBuildFileCommandHandler implements DaemonCommandHandler {
         try {
             // Store re-validates path + caps; normalise here for the success result.
             normalisedPath = OciBuildPathValidator.normalizeAndValidate(pathRaw);
-            // Early feedback. The build path re-checks the file podman will use.
-            if ("Containerfile".equals(normalisedPath) || "Dockerfile".equals(normalisedPath)) {
+            // Early feedback. Check case-insensitively so lowercase containerfile/dockerfile on
+            // case-insensitive filesystems (macOS/Windows) cannot bypass ContainerfilePolicy at stage time.
+            if ("Containerfile".equalsIgnoreCase(normalisedPath)
+                    || "Dockerfile".equalsIgnoreCase(normalisedPath)) {
                 com.studioquack.sqs.sandbox.oci.ContainerfilePolicy.validate(
                         new String(rawBytes, java.nio.charset.StandardCharsets.UTF_8));
             }
@@ -177,23 +215,32 @@ public class StageOciBuildFileCommandHandler implements DaemonCommandHandler {
     }
 
     /**
-     * Unseal {@code content} as a {@link SecureEnvelope}. Prefer payload {@code envId} when present and equal to
-     * the channel env; otherwise use the channel envId.
+     * Unseal {@code content} as a {@link SecureEnvelope}, verifying {@code envId} against the
+     * enrolled channel environment and reusing any active batch {@code kemIkm} read.
      */
     byte[] unsealContent(JsonNode payload, JsonNode contentNode) throws Exception {
         SecureEnvelope envelope = objectMapper.treeToValue(contentNode, SecureEnvelope.class);
-        String channelEnv = channel.getEnvId();
-        String payloadEnv = text(payload, "envId");
-        String envId = (payloadEnv != null && !payloadEnv.isBlank()
-                && payloadEnv.equals(channelEnv))
-                ? payloadEnv
-                : channelEnv;
-        // kemIkm when persisted; installer bearer only as legacy fallback.
-        byte[] kemIkm = KemIkmStore.loadOrNull(Path.of(channel.getDataDir()),
-                com.studioquack.sqs.secrets.DaemonFileCustody.resolveKemIkm(fileCustody, channel));
+        String envId = CommandEnvGuard.resolveAndVerifyEnvId(text(payload, "envId"), channelEnvId());
+        KemIkmBatchScope scope = batchKemIkmScope.get();
+        byte[] kemIkm;
+        if (scope != null) {
+            if (!scope.loaded) {
+                scope.kemIkm = loadKemIkm();
+                scope.loaded = true;
+            }
+            kemIkm = scope.kemIkm;
+        } else {
+            kemIkm = loadKemIkm();
+        }
         EnvelopeClient envelopeClient = EnvelopeClient.preferKemIkm(
                 envId, kemIkm, channel.getInstallerBearer(), objectMapper);
         return envelopeClient.open(envelope, AAD_OCI_BUILD_STAGE);
+    }
+
+    /** Package-visible seam so batch staging tests can count persisted kemIkm reads. */
+    byte[] loadKemIkm() {
+        return KemIkmStore.loadOrNull(Path.of(channel.getDataDir()),
+                com.studioquack.sqs.secrets.DaemonFileCustody.resolveKemIkm(fileCustody, channel));
     }
 
     static String text(JsonNode node, String field) {

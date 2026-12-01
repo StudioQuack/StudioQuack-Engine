@@ -5,19 +5,21 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
-import java.util.concurrent.ArrayBlockingQueue;
+import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Single virtual-thread emitter for BPMN node logs and ChannelSandboxLogCallback STARTED /
- * terminal posts. The global queue is bounded at {@link #QUEUE_BOUND} (2048) so a ~1000-node burst
- * of STARTED+terminal fits.
+ * Virtual-thread emitter for BPMN node logs and {@link ChannelSandboxLogCallback} STARTED /
+ * terminal posts. Maintains one FIFO mailbox and at most one active virtual worker per
+ * {@code (runId, nodeId)} lane so {@code STARTED} is strictly delivered before {@code COMPLETED},
+ * while bounding total queued tasks at {@link #QUEUE_BOUND} (2048) with drop-oldest backpressure.
  */
 @Slf4j
 @Component
@@ -26,21 +28,43 @@ public class AsyncSandboxLogDispatcher {
     /** Chosen bound: 2048. A ~1000-node burst × STARTED+terminal fits; drop-oldest under overload. */
     public static final int QUEUE_BOUND = 2048;
 
-    private static final int POLLERS = 8;
-
     /** Production drain budget for {@link #awaitRun}; never wait longer than this. */
     public static final Duration AWAIT_RUN_TIMEOUT = Duration.ofSeconds(2);
 
-    private final ArrayBlockingQueue<Work> queue = new ArrayBlockingQueue<>(QUEUE_BOUND);
-    private final ConcurrentHashMap<String, ReentrantLock> lanes = new ConcurrentHashMap<>();
-    /** Queued + executing count per workflowExecutionId; removed when it hits zero. */
-    private final ConcurrentHashMap<String, AtomicInteger> inFlightByRun = new ConcurrentHashMap<>();
+    private static final long LOSSY_RUN_TTL_NANOS = TimeUnit.MINUTES.toNanos(30);
+    private static final int MAX_LOSSY_RUN_ENTRIES = 16_384;
+
+    private static final class Work {
+        final String runId;
+        final String nodeId;
+        final String laneKey;
+        final Runnable task;
+        boolean started;
+        boolean evicted;
+
+        Work(String runId, String nodeId, Runnable task) {
+            this.runId = runId;
+            this.nodeId = nodeId;
+            this.laneKey = runId + '\0' + nodeId;
+            this.task = task;
+        }
+    }
+
+    private static final class Lane {
+        final ArrayDeque<Work> mailbox = new ArrayDeque<>();
+        boolean workerRunning;
+    }
+
+    private final Object queueLock = new Object();
+    private final Map<String, Lane> lanes = new HashMap<>();
+    private final ArrayDeque<Work> globalPending = new ArrayDeque<>(QUEUE_BOUND);
+    private int queuedCount;
+    /** Queued + executing count per workflowExecutionId; removed atomically when it hits zero. */
+    private final ConcurrentHashMap<String, Integer> inFlightByRun = new ConcurrentHashMap<>();
     /**
-     * Runs that lost at least one log post (dropped under saturation, task fault, or a post the
-     * backend did not store). Consumed at the run's terminal moment: a lossy run is reported with
-     * {@code logsDurable=false}, so self-hosted retention never deletes its local copy.
+     * Runs that lost at least one log post (runId -> markedAtNanos), bounded by 30m TTL.
      */
-    private final java.util.Set<String> lossyRuns = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<String, Long> lossyRuns = new ConcurrentHashMap<>();
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
     private final AtomicBoolean running = new AtomicBoolean(true);
     private final AtomicInteger inFlight = new AtomicInteger();
@@ -49,9 +73,6 @@ public class AsyncSandboxLogDispatcher {
     private final Object idleMonitor = new Object();
 
     public AsyncSandboxLogDispatcher() {
-        for (int i = 0; i < POLLERS; i++) {
-            workers.execute(this::pollLoop);
-        }
     }
 
     /**
@@ -131,19 +152,44 @@ public class AsyncSandboxLogDispatcher {
 
     /** Records that a log post for this run did not reach the backend's store. Never throws. */
     public void markLossy(String workflowExecutionId) {
-        if (workflowExecutionId != null && !workflowExecutionId.isBlank()) {
-            lossyRuns.add(workflowExecutionId);
+        if (workflowExecutionId == null || workflowExecutionId.isBlank()) {
+            return;
+        }
+        long now = System.nanoTime();
+        lossyRuns.put(workflowExecutionId, now);
+        if (lossyRuns.size() > 1024) {
+            pruneExpiredLossyRuns(now);
         }
     }
 
-    /** True (and cleared) when the run lost a log post since its start. Called once at terminal. */
+    /** True (and cleared) when the run lost a log post within the 30m TTL window. */
     public boolean consumeLossy(String workflowExecutionId) {
-        return workflowExecutionId != null && lossyRuns.remove(workflowExecutionId);
+        if (workflowExecutionId == null) {
+            return false;
+        }
+        Long markedAt = lossyRuns.remove(workflowExecutionId);
+        if (markedAt == null) {
+            return false;
+        }
+        return (System.nanoTime() - markedAt) <= LOSSY_RUN_TTL_NANOS;
+    }
+
+    private void pruneExpiredLossyRuns(long nowNanos) {
+        lossyRuns.entrySet().removeIf(e -> (nowNanos - e.getValue()) > LOSSY_RUN_TTL_NANOS);
+        if (lossyRuns.size() > MAX_LOSSY_RUN_ENTRIES) {
+            var it = lossyRuns.keySet().iterator();
+            while (lossyRuns.size() > MAX_LOSSY_RUN_ENTRIES && it.hasNext()) {
+                it.next();
+                it.remove();
+            }
+        }
     }
 
     /** Test hook: current queued (not yet running) count. */
     public int queuedCount() {
-        return queue.size();
+        synchronized (queueLock) {
+            return queuedCount;
+        }
     }
 
     @PreDestroy
@@ -153,12 +199,14 @@ public class AsyncSandboxLogDispatcher {
     }
 
     private boolean isIdle() {
-        return queue.isEmpty() && inFlight.get() == 0;
+        synchronized (queueLock) {
+            return queuedCount == 0 && inFlight.get() == 0;
+        }
     }
 
     private boolean hasWorkForRun(String runId) {
-        AtomicInteger counter = inFlightByRun.get(runId);
-        return counter != null && counter.get() > 0;
+        Integer count = inFlightByRun.get(runId);
+        return count != null && count > 0;
     }
 
     /** Null → default; never longer than {@link #AWAIT_RUN_TIMEOUT}; never negative. */
@@ -171,93 +219,148 @@ public class AsyncSandboxLogDispatcher {
     }
 
     private void offerDropOldest(Work work) {
-        inFlight.incrementAndGet();
-        incrementPerRun(work.runId());
-        while (!queue.offer(work)) {
-            Work oldest = queue.poll();
-            if (oldest == null) {
-                continue;
+        if (!running.get()) {
+            return;
+        }
+        boolean spawnWorker = false;
+        Lane targetLane;
+        Work evictedWork = null;
+        synchronized (queueLock) {
+            if (!running.get()) {
+                return;
             }
+            if (queuedCount >= QUEUE_BOUND) {
+                evictedWork = evictOldestWaitingLocked();
+            }
+            targetLane = lanes.computeIfAbsent(work.laneKey, k -> new Lane());
+            targetLane.mailbox.addLast(work);
+            globalPending.addLast(work);
+            queuedCount++;
+            inFlight.incrementAndGet();
+            incrementPerRun(work.runId);
+            if (!targetLane.workerRunning) {
+                targetLane.workerRunning = true;
+                spawnWorker = true;
+            }
+            if (evictedWork == null && saturating.get() && queuedCount < QUEUE_BOUND) {
+                if (saturating.compareAndSet(true, false)) {
+                    droppedInBurst.set(0);
+                }
+            }
+        }
+        if (evictedWork != null) {
             int dropped = droppedInBurst.incrementAndGet();
-            markLossy(oldest.runId());
+            markLossy(evictedWork.runId);
             if (saturating.compareAndSet(false, true)) {
                 log.warn("sandbox-log dispatcher saturated; dropping oldest (dropped={} run={} node={})",
-                        dropped, oldest.runId(), oldest.nodeId());
+                        dropped, evictedWork.runId, evictedWork.nodeId);
             }
-            decrementInFlight(oldest.runId());
+            decrementInFlight(evictedWork.runId);
         }
-        if (saturating.get() && queue.remainingCapacity() > 0) {
-            if (saturating.compareAndSet(true, false)) {
-                droppedInBurst.set(0);
-            }
+        if (spawnWorker) {
+            workers.execute(() -> drainLane(work.laneKey, targetLane));
         }
     }
 
-    private void pollLoop() {
+    private Work evictOldestWaitingLocked() {
+        while (!globalPending.isEmpty()) {
+            Work candidate = globalPending.pollFirst();
+            if (candidate == null || candidate.started || candidate.evicted) {
+                continue;
+            }
+            candidate.evicted = true;
+            queuedCount--;
+            Lane lane = lanes.get(candidate.laneKey);
+            if (lane != null) {
+                lane.mailbox.removeFirstOccurrence(candidate);
+                if (lane.mailbox.isEmpty() && !lane.workerRunning) {
+                    lanes.remove(candidate.laneKey, lane);
+                }
+            }
+            return candidate;
+        }
+        return null;
+    }
+
+    private void drainLane(String laneKey, Lane lane) {
         while (running.get() && !Thread.currentThread().isInterrupted()) {
-            try {
-                Work work = queue.take();
-                runWork(work);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            } catch (Throwable t) {
-                log.warn("sandbox-log dispatcher poller failed", t);
+            Work next = null;
+            synchronized (queueLock) {
+                while (!lane.mailbox.isEmpty()) {
+                    Work candidate = lane.mailbox.pollFirst();
+                    if (candidate != null && !candidate.evicted) {
+                        candidate.started = true;
+                        queuedCount--;
+                        trimGlobalPendingHeadLocked();
+                        next = candidate;
+                        break;
+                    }
+                }
+                if (next == null) {
+                    lane.workerRunning = false;
+                    lanes.remove(laneKey, lane);
+                    return;
+                }
             }
+            try {
+                next.task.run();
+            } catch (Throwable t) {
+                markLossy(next.runId);
+                log.warn("sandbox-log dispatcher task failed (run={} node={})",
+                        next.runId, next.nodeId, t);
+            } finally {
+                decrementInFlight(next.runId);
+            }
+        }
+        // Shutdown / interrupt cleanup: drain any remaining items on this lane so counts hit zero.
+        synchronized (queueLock) {
+            while (!lane.mailbox.isEmpty()) {
+                Work abandoned = lane.mailbox.pollFirst();
+                if (abandoned != null && !abandoned.evicted && !abandoned.started) {
+                    abandoned.evicted = true;
+                    queuedCount--;
+                    markLossy(abandoned.runId);
+                    decrementInFlight(abandoned.runId);
+                }
+            }
+            lane.workerRunning = false;
+            lanes.remove(laneKey, lane);
         }
     }
 
-    private void runWork(Work work) {
-        ReentrantLock lock = lanes.computeIfAbsent(work.laneKey(), k -> new ReentrantLock(true));
-        lock.lock();
-        try {
-            work.task().run();
-        } catch (Throwable t) {
-            markLossy(work.runId());
-            log.warn("sandbox-log dispatcher task failed (run={} node={})",
-                    work.runId(), work.nodeId(), t);
-        } finally {
-            lock.unlock();
-            decrementInFlight(work.runId());
+    private void trimGlobalPendingHeadLocked() {
+        while (!globalPending.isEmpty()) {
+            Work head = globalPending.peekFirst();
+            if (head != null && (head.started || head.evicted)) {
+                globalPending.pollFirst();
+            } else {
+                break;
+            }
         }
     }
 
     private void incrementPerRun(String runId) {
-        inFlightByRun.computeIfAbsent(runId, k -> new AtomicInteger()).incrementAndGet();
+        inFlightByRun.compute(runId, (k, cur) -> cur == null ? 1 : cur + 1);
     }
 
     /** @return {@code true} when this run has no remaining queued/in-flight work */
     private boolean decrementPerRun(String runId) {
-        AtomicInteger counter = inFlightByRun.get(runId);
-        if (counter == null) {
-            return true;
-        }
-        int remaining = counter.decrementAndGet();
-        if (remaining <= 0) {
-            inFlightByRun.compute(runId, (k, current) -> {
-                if (current == null || current.get() <= 0) {
-                    return null;
-                }
-                return current;
-            });
-            return true;
-        }
-        return false;
+        Integer updated = inFlightByRun.compute(runId, (k, cur) -> {
+            if (cur == null || cur <= 1) {
+                return null;
+            }
+            return cur - 1;
+        });
+        return updated == null;
     }
 
     private void decrementInFlight(String runId) {
         boolean runIdle = decrementPerRun(runId);
-        boolean allIdle = inFlight.decrementAndGet() == 0;
+        boolean allIdle = inFlight.decrementAndGet() <= 0;
         if (runIdle || allIdle) {
             synchronized (idleMonitor) {
                 idleMonitor.notifyAll();
             }
-        }
-    }
-
-    private record Work(String runId, String nodeId, Runnable task) {
-        String laneKey() {
-            return runId + '\0' + nodeId;
         }
     }
 }

@@ -1,6 +1,9 @@
 package com.studioquack.sqs.channel.net;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.studioquack.common.security.tls.HybridTls;
 import com.sun.net.httpserver.HttpsConfigurator;
@@ -23,11 +26,15 @@ import java.util.Base64;
 import java.util.Date;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
+import javax.security.auth.x500.X500Principal;
 import org.bouncycastle.asn1.x500.X500Name;
 import org.bouncycastle.asn1.x509.BasicConstraints;
+import org.bouncycastle.asn1.x509.ExtendedKeyUsage;
 import org.bouncycastle.asn1.x509.Extension;
 import org.bouncycastle.asn1.x509.GeneralName;
 import org.bouncycastle.asn1.x509.GeneralNames;
+import org.bouncycastle.asn1.x509.KeyPurposeId;
+import org.bouncycastle.asn1.x509.KeyUsage;
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
@@ -176,6 +183,7 @@ class MeshPeerTlsRoundTripTest {
                 new X500Name("CN=sq-mesh-ca"), BigInteger.valueOf(1), Date.from(nb),
                 Date.from(nb.plus(1, ChronoUnit.DAYS)), new X500Name("CN=sq-mesh-ca"), caKp.getPublic());
         caB.addExtension(Extension.basicConstraints, true, new BasicConstraints(true));
+        caB.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.keyCertSign | KeyUsage.cRLSign));
         X509Certificate ca = new JcaX509CertificateConverter().setProvider(bc).getCertificate(
                 caB.build(new JcaContentSignerBuilder("SHA256withECDSA").setProvider(bc).build(caKp.getPrivate())));
 
@@ -183,6 +191,10 @@ class MeshPeerTlsRoundTripTest {
         JcaX509v3CertificateBuilder leafB = new JcaX509v3CertificateBuilder(
                 new X500Name("CN=sq-mesh-ca"), BigInteger.valueOf(2), Date.from(nb),
                 Date.from(nb.plus(1, ChronoUnit.DAYS)), new X500Name("CN=" + host), leafKp.getPublic());
+        leafB.addExtension(Extension.basicConstraints, true, new BasicConstraints(false));
+        leafB.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.digitalSignature));
+        leafB.addExtension(Extension.extendedKeyUsage, false,
+                new ExtendedKeyUsage(new KeyPurposeId[]{KeyPurposeId.id_kp_serverAuth, KeyPurposeId.id_kp_clientAuth}));
         leafB.addExtension(Extension.subjectAlternativeName, false,
                 new GeneralNames(new GeneralName(GeneralName.dNSName, host)));
         ContentSigner signer = new JcaContentSignerBuilder("SHA256withECDSA").setProvider(bc).build(caKp.getPrivate());
@@ -200,6 +212,10 @@ class MeshPeerTlsRoundTripTest {
         JcaX509v3CertificateBuilder b = new JcaX509v3CertificateBuilder(
                 new X500Name("CN=sq-mesh-ca"), BigInteger.valueOf(serial), Date.from(nb),
                 Date.from(notAfter), new X500Name("CN=" + pki.host()), pki.leafKp().getPublic());
+        b.addExtension(Extension.basicConstraints, true, new BasicConstraints(false));
+        b.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.digitalSignature));
+        b.addExtension(Extension.extendedKeyUsage, false,
+                new ExtendedKeyUsage(new KeyPurposeId[]{KeyPurposeId.id_kp_serverAuth, KeyPurposeId.id_kp_clientAuth}));
         b.addExtension(Extension.subjectAlternativeName, false,
                 new GeneralNames(new GeneralName(GeneralName.dNSName, pki.host())));
         return new JcaX509CertificateConverter().setProvider(bc).getCertificate(b.build(
@@ -264,5 +280,24 @@ class MeshPeerTlsRoundTripTest {
         assertEquals("peer-ok", get(c2, HybridTls.hybridParameters(c2, true), port));
         assertEquals(BigInteger.valueOf(3), served.get().getSerialNumber(),
                 "the renewed leaf is presented without a listener restart");
+    }
+
+    @Test
+    void meshTls_refusesBlankExpectedHostname_andEscapedCommaDnSpoof() throws Exception {
+        Pki pki = pki();
+        SSLContext serverCtx = MeshTls.serverContext(pki.leafKp().getPrivate(), pki.leaf(), null);
+        int port = startServer(serverCtx, c -> HybridTls.hybridParameters(c, false));
+
+        SSLContext blankExpected = MeshTls.peerClientContext(pki.caPem(), "   ");
+        assertThrows(Exception.class,
+                () -> get(blankExpected, HybridTls.hybridParameters(blankExpected, true), port),
+                "blank expectedHostname must fail closed");
+
+        X509Certificate spoofedDn = org.mockito.Mockito.mock(X509Certificate.class);
+        org.mockito.Mockito.when(spoofedDn.getSubjectX500Principal())
+                .thenReturn(new X500Principal("CN=attacker-env,OU=evil\\,CN=env-peer1"));
+        assertFalse(MeshTls.hostnameMatches(spoofedDn, "env-peer1"),
+                "escaped comma inside OU must never spoof CN");
+        assertTrue(MeshTls.hostnameMatches(pki.leaf(), "env-peer1"));
     }
 }

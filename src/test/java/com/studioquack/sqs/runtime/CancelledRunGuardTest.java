@@ -63,4 +63,17 @@ class CancelledRunGuardTest {
         assertThat(guard.isCancelled("")).isFalse();
         assertThat(guard.isCancelled(null)).isFalse();
     }
+
+    @Test
+    void markCancelled_enforcesMaxEntriesCapAfterSweep() {
+        assertThat(CancelledRunGuard.MAX_ENTRIES).isEqualTo(16_384);
+        CancelledRunGuard bounded = new CancelledRunGuard(600_000L, 4);
+
+        for (int i = 1; i <= 7; i++) {
+            bounded.markCancelled("wfx-cap-" + i);
+        }
+
+        assertThat(bounded.size()).isLessThanOrEqualTo(4);
+        assertThat(bounded.isCancelled("wfx-cap-7")).isTrue();
+    }
 }

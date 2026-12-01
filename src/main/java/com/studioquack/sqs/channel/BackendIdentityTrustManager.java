@@ -9,6 +9,9 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import javax.naming.InvalidNameException;
+import javax.naming.ldap.LdapName;
+import javax.naming.ldap.Rdn;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLSession;
 import javax.net.ssl.SSLSocket;
@@ -214,13 +217,21 @@ public final class BackendIdentityTrustManager extends X509ExtendedTrustManager 
         return h.endsWith(".") ? h.substring(0, h.length() - 1) : h;
     }
 
-    private static String commonName(X509Certificate leaf) {
+    static String commonName(X509Certificate leaf) {
+        if (leaf == null || leaf.getSubjectX500Principal() == null) {
+            return null;
+        }
         String dn = leaf.getSubjectX500Principal().getName(X500Principal.RFC2253);
-        for (String part : dn.split(",")) {
-            String p = part.trim();
-            if (p.regionMatches(true, 0, "CN=", 0, 3)) {
-                return p.substring(3);
+        try {
+            List<Rdn> rdns = new LdapName(dn).getRdns();
+            for (int i = rdns.size() - 1; i >= 0; i--) {
+                Rdn rdn = rdns.get(i);
+                if ("CN".equalsIgnoreCase(rdn.getType()) && rdn.getValue() != null) {
+                    return String.valueOf(rdn.getValue());
+                }
             }
+        } catch (InvalidNameException ignored) {
+            // Malformed DN cannot supply an authoritative CN.
         }
         return null;
     }

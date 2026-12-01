@@ -32,6 +32,17 @@ public class ClientSecretInventoryService {
     }
 
     /**
+     * Returns the highest committed version recorded for {@code secretId}, or {@code 0} when the
+     * secret is not yet tracked in the local inventory.
+     */
+    public int maxVersion(String secretId) {
+        if (secretId == null || secretId.isBlank()) {
+            return 0;
+        }
+        return repository.findById(secretId).map(r -> Math.max(1, r.getMaxVersion())).orElse(0);
+    }
+
+    /**
      * Upsert the ownership row for {@code secretId}, raising the recorded max version if this commit
      * is newer. Idempotent; safe to call on every commit/rotate.
      */

@@ -625,6 +625,30 @@ class GatewayRouteResolverTest {
         assertEquals("parse", bad.error());
     }
 
+    @Test
+    void legacy_scalar_coerces_primitives_and_drops_maps_lists_bytes_and_oversized_strings() {
+        List<NodeDto> nodes = List.of(
+                node("scriptN", "custom.sandbox", "serviceTask"),
+                node("gw", "exclusive.gateway", "gateway"));
+        List<EdgeDto> edges = List.of(edge("scriptN", "gw"));
+
+        assertEquals("true", resolver.resolveRouteTokens(
+                nodes, edges, "scriptN", List.of(output("scriptN", "d", Boolean.TRUE, "gw"))).get("gw"));
+        assertEquals("42", resolver.resolveRouteTokens(
+                nodes, edges, "scriptN", List.of(output("scriptN", "d", 42, "gw"))).get("gw"));
+        assertEquals("x".repeat(512), resolver.resolveRouteTokens(
+                nodes, edges, "scriptN", List.of(output("scriptN", "d", "x".repeat(512), "gw"))).get("gw"));
+
+        assertNull(resolver.resolveRouteTokens(
+                nodes, edges, "scriptN", List.of(output("scriptN", "d", Map.of("phi", "secret"), "gw"))).get("gw"));
+        assertNull(resolver.resolveRouteTokens(
+                nodes, edges, "scriptN", List.of(output("scriptN", "d", List.of("a"), "gw"))).get("gw"));
+        assertNull(resolver.resolveRouteTokens(
+                nodes, edges, "scriptN", List.of(output("scriptN", "d", new byte[]{1, 2}, "gw"))).get("gw"));
+        assertNull(resolver.resolveRouteTokens(
+                nodes, edges, "scriptN", List.of(output("scriptN", "d", "x".repeat(513), "gw"))).get("gw"));
+    }
+
     private EdgeDto schemaConditionedEdge(String source, String target, String expression) {
         EdgeDto e = edge(source, target);
         EdgeDataDto data = new EdgeDataDto();

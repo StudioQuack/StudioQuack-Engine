@@ -472,7 +472,9 @@ public class DefaultTransformPipeline implements TransformPipeline {
             Object sizedRaw = parameterSpiller.spillIfOversized(raw, portValue, ctx.getWorkflowExecutionId());
             // Filtered value still fans out to downstream wires (Invariant 14). A stale schema
             // that matches none of the live keys yields {} here; unfilteredValue keeps the payload.
-            Object sized = parameterSpiller.spillIfOversized(filtered, portValue, ctx.getWorkflowExecutionId());
+            Object sized = (filtered == raw)
+                    ? sizedRaw
+                    : parameterSpiller.spillIfOversized(filtered, portValue, ctx.getWorkflowExecutionId());
             outputList.addAll(fanOut(currentNode, portValue, sized, sizedRaw));
         }
         // Data-flow checkpoint (shape only): which ports the sandbox returned and how many wire

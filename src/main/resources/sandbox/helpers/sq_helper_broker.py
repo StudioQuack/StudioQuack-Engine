@@ -18,6 +18,7 @@ PREFIX = "/v1/helper/"
 BROKER_VERSION = "3"
 # Chunk the base64 body so no frame ever nears the pipe capacity, like the small log frames.
 FRAME_BODY_SAFE = 16384  # base64 chars per frame -> each wire frame stays ~17 KiB
+MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB ceiling matching daemon JSON body bounds
 _pending, _pending_lock, _stdout_lock = {}, threading.Lock(), threading.Lock()
 _next_id = 0
 # Set once the daemon side of stdin is gone: nothing will ever answer a parked request.
@@ -173,7 +174,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return self._reply(404, b"")
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if length < 0: raise ValueError()
+            if length < 0:
+                raise ValueError()
+        except Exception:
+            return self._reply(400, b"")
+        if length > MAX_REQUEST_BODY_BYTES:
+            return self._reply(413, b'{"error":"payload_too_large"}')
+        try:
             body = self.rfile.read(length)
         except Exception:
             return self._reply(400, b"")
@@ -242,6 +249,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 return
 
     def _reply(self, status, body):
+        self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
@@ -261,8 +269,12 @@ def main():
             raise RuntimeError("socket path is not a socket")
     except FileNotFoundError:
         pass
-    server = _Server(SOCKET_PATH, _Handler)
-    os.chmod(SOCKET_PATH, 0o666)
+    old_umask = os.umask(0o077)
+    try:
+        server = _Server(SOCKET_PATH, _Handler)
+        os.chmod(SOCKET_PATH, 0o600)
+    finally:
+        os.umask(old_umask)
     # Version banner on stderr (never stdout): the daemon WARN-drains it, so the daemon log
     # proves which broker build a given container is actually running.
     _log(f"broker up version={BROKER_VERSION} socket={SOCKET_PATH}")

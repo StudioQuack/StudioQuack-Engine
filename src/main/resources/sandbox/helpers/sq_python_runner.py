@@ -20,6 +20,8 @@ SOCKET_PATH = os.environ.get("SQ_RUNNER_SOCKET", "/tmp/sq-python-runner.sock")
 READY_PATH = os.environ.get("SQ_RUNNER_READY", "/tmp/sq-python-runner.ready")
 PRELOADS = [m.strip() for m in (os.environ.get("SQ_RUNNER_PRELOADS", "") or "").split(",") if m.strip()]
 WORKDIR = os.environ.get("SQ_RUNNER_WORKDIR", "/sandbox")
+MAX_REQUEST_BYTES = 128 * 1024 * 1024
+MAX_STREAM_BYTES = 32 * 1024 * 1024
 
 # Parent-only: the listen socket (so a cancel can be accepted while pipes drain) and the
 # in-flight child. The parent never runs user code; these are only for SIGTERM + reap.
@@ -66,16 +68,25 @@ def preload_modules():
 
 
 def _read_line(conn):
-    """Read one newline-terminated JSON request off the socket (requests are a single line)."""
+    """Read one newline-terminated JSON request off the socket (bounded by MAX_REQUEST_BYTES)."""
     chunks = []
+    total = 0
     while True:
         chunk = conn.recv(65536)
         if not chunk:
             break
-        chunks.append(chunk)
-        if b"\n" in chunk:
+        nl = chunk.find(b"\n")
+        if nl >= 0:
+            total += nl
+            if total > MAX_REQUEST_BYTES:
+                raise ValueError("sq-runner: request exceeds maximum size")
+            chunks.append(chunk[:nl])
             break
-    data = b"".join(chunks).split(b"\n", 1)[0]
+        total += len(chunk)
+        if total > MAX_REQUEST_BYTES:
+            raise ValueError("sq-runner: request exceeds maximum size")
+        chunks.append(chunk)
+    data = b"".join(chunks)
     return json.loads(data.decode("utf-8")) if data else None
 
 
@@ -127,6 +138,17 @@ def _parse_env_file(text):
 FILES_DIR = os.path.join(WORKDIR, "files")
 
 
+def _safe_basename(raw_name, label):
+    if not isinstance(raw_name, str) or not raw_name:
+        raise ValueError("%s: empty name" % label)
+    if "/" in raw_name or "\\" in raw_name or "\x00" in raw_name or raw_name in (".", ".."):
+        raise ValueError("%s: refused slashed name" % label)
+    base = os.path.basename(raw_name)
+    if not base or base != raw_name or base in (".", "..") or "/" in base:
+        raise ValueError("%s: refused slashed name" % label)
+    return base
+
+
 def _write_files(files):
     """Materialise parameter/attachment files with the cold bootstrap's rules (plain basenames)."""
     import shutil
@@ -135,11 +157,8 @@ def _write_files(files):
         return
     os.makedirs(FILES_DIR, exist_ok=True)
     for f in files:
-        name = base64.b64decode((f or {}).get("name_b64") or "").decode("utf-8")
-        if not name:
-            raise ValueError("sandbox.files: empty name")
-        if "/" in name or name in (".", ".."):
-            raise ValueError("sandbox.files: refused slashed name")
+        raw_name = base64.b64decode((f or {}).get("name_b64") or "").decode("utf-8")
+        name = _safe_basename(raw_name, "sandbox.files")
         with open(os.path.join(FILES_DIR, name), "wb") as out:
             out.write(base64.b64decode(f.get("content_b64") or ""))
 
@@ -282,7 +301,10 @@ def _fold_uncaught(exc):
 
 def run_child(req):
     """Fork a child to run one job; return (exitCode, stdout_bytes, stderr_bytes)."""
-    script_name = req.get("script_name") or "main.py"
+    raw_script = req.get("script_name")
+    if raw_script is None or raw_script == "":
+        raw_script = "main.py"
+    script_name = _safe_basename(raw_script, "sandbox.script")
     script_b64 = req.get("script_b64") or ""
     env_overlay = req.get("env") or {}
     env_file = _parse_env_file(base64.b64decode(req.get("env_file_b64") or "").decode("utf-8")
@@ -392,9 +414,11 @@ def _wait_child(pid, out_r, err_r):
                 os.close(fd)
                 fds.discard(fd)
             elif fd == out_r:
-                stdout.extend(chunk)
+                if len(stdout) < MAX_STREAM_BYTES:
+                    stdout.extend(chunk[:MAX_STREAM_BYTES - len(stdout)])
             else:
-                stderr.extend(chunk)
+                if len(stderr) < MAX_STREAM_BYTES:
+                    stderr.extend(chunk[:MAX_STREAM_BYTES - len(stderr)])
     while True:
         try:
             _, status = os.waitpid(pid, 0)
@@ -442,7 +466,7 @@ def serve():
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(SOCKET_PATH)
     try:
-        os.chmod(SOCKET_PATH, 0o666)
+        os.chmod(SOCKET_PATH, 0o600)
     except OSError:
         pass
     srv.listen(64)

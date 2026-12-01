@@ -18,7 +18,15 @@ import org.apache.commons.lang3.StringUtils;
 public record RepairCommandPayload(String processInstanceId,
                                    String jobId,
                                    String targetFlowNodeId,
-                                   String reason) {
+                                   String reason,
+                                   String envId) {
+
+    public RepairCommandPayload(String processInstanceId,
+                                String jobId,
+                                String targetFlowNodeId,
+                                String reason) {
+        this(processInstanceId, jobId, targetFlowNodeId, reason, null);
+    }
 
     /**
      * Every repair needs a process-instance id.

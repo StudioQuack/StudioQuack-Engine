@@ -2,6 +2,7 @@ package com.studioquack.sqs.status;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studioquack.sqs.status.ConversationStreamCallback.ConversationStreamEvent;
+import com.studioquack.sqs.transport.TransferByteMeter;
 import lombok.extern.slf4j.Slf4j;
 
 import javax.net.ssl.HostnameVerifier;
@@ -42,6 +43,8 @@ final class ConversationStreamUploader {
 
     private static final String EVENT_DELTA = "stream-delta";
     private static final String EVENT_END = "stream-end";
+    private static final int BARRIER_MIN_WEIGHT_BYTES = 256;
+    private static final int MAX_REPLAY_BUFFER_BYTES = 512 * 1024;
 
     /**
      * Per-lane queue bound; past it the oldest DELTAS drop (barriers never do). This is a
@@ -104,6 +107,8 @@ final class ConversationStreamUploader {
 
     /** True once a BE answers 404 — that control plane predates /live; stay on per-batch POSTs. */
     private final AtomicBoolean liveDisabled = new AtomicBoolean();
+    /** True once at least one /live upload returned 2xx on this control plane. */
+    private final AtomicBoolean liveConfirmed = new AtomicBoolean();
 
     /** (workflowExecutionId \0 dispatcherLane) → lane state. */
     private final ConcurrentHashMap<String, Lane> lanes = new ConcurrentHashMap<>();
@@ -159,7 +164,7 @@ final class ConversationStreamUploader {
             synchronized (lane) {
                 lane.lastActivityMs = System.currentTimeMillis();
                 lane.pending.addLast(frame);
-                lane.pendingBytes += deltaBytes(frame);
+                lane.pendingBytes += frameWeightBytes(frame);
                 if (EVENT_END.equals(frame.event())) {
                     lane.endSeen = true;
                 }
@@ -234,34 +239,54 @@ final class ConversationStreamUploader {
         writers.execute(() -> writerLoop(lane, gen));
     }
 
+    private enum WriteExit { ENDED, IDLE_OR_ABORTED, ROLLOVER }
+
     private void writerLoop(Lane lane, long gen) {
-        HttpURLConnection conn = null;
-        try {
-            conn = openConnection(lane.runId);
-            OutputStream out = conn.getOutputStream();
+        while (true) {
+            HttpURLConnection conn = null;
+            List<ConversationStreamEvent> unackedWritten = new ArrayList<>();
+            WriteExit exit = WriteExit.IDLE_OR_ABORTED;
             try {
-                writeLoop(lane, gen, out);
-            } finally {
+                conn = openConnection(lane.runId);
+                OutputStream out = conn.getOutputStream();
                 try {
-                    out.close();
-                } catch (IOException ignored) {
-                    // already broken — the response read below still reports an early status
+                    exit = writeLoop(lane, gen, out, unackedWritten);
+                } finally {
+                    try {
+                        out.close();
+                    } catch (IOException ignored) {
+                        // already broken — the response read below still reports an early status
+                    }
                 }
-            }
-            onUploadComplete(lane, gen, safeResponseCode(conn));
-        } catch (IOException ex) {
-            // Broken connection mid-upload. If the server answered EARLY (e.g. 404 from a
-            // control plane that predates /live), that status is still readable.
-            int status = safeResponseCode(conn);
-            if (status == 404) {
-                parkLivePath();
-            }
-            laneFailed(lane, gen, ex);
-        } catch (RuntimeException ex) {
-            laneFailed(lane, gen, ex);
-        } finally {
-            if (conn != null) {
-                conn.disconnect();
+                int status = safeResponseCode(conn);
+                onUploadComplete(lane, gen, status, unackedWritten);
+                if (status >= 200 && status < 300 && exit == WriteExit.ROLLOVER) {
+                    // Sequential rollover: current connection is now closed & flushed — open
+                    // successor only if more frames remain on this same generation.
+                    synchronized (lane) {
+                        if (lane.generation == gen && !lane.aborted && !lane.pending.isEmpty()) {
+                            lane.createdMs = System.currentTimeMillis();
+                            continue;
+                        }
+                        stopWriter(lane, gen);
+                        return;
+                    }
+                }
+                return;
+            } catch (IOException ex) {
+                int status = safeResponseCode(conn);
+                if (status == 404) {
+                    parkLivePath();
+                }
+                laneFailed(lane, gen, ex, unackedWritten);
+                return;
+            } catch (RuntimeException ex) {
+                laneFailed(lane, gen, ex, unackedWritten);
+                return;
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
             }
         }
     }
@@ -269,9 +294,13 @@ final class ConversationStreamUploader {
     /**
      * Pop frames in FIFO order and flush each one the moment it is written. Exits on
      * stream-end (turn over), on idle (a later frame reopens the lane), on connection age
-     * (an active lane reconnects at once), or when aborted by shutdown.
+     * (sequential rollover after flushing/closing {@code out}), or when aborted by shutdown.
      */
-    private void writeLoop(Lane lane, long gen, OutputStream out) throws IOException {
+    private WriteExit writeLoop(Lane lane,
+                                long gen,
+                                OutputStream out,
+                                List<ConversationStreamEvent> unackedWritten) throws IOException {
+        int bufferedReplayBytes = 0;
         while (true) {
             ConversationStreamEvent frame;
             synchronized (lane) {
@@ -280,22 +309,26 @@ final class ConversationStreamUploader {
                     if (waitMs <= 0) {
                         // Idle close — a later frame reopens the lane on a fresh connection.
                         stopWriter(lane, gen);
-                        return;
+                        return WriteExit.IDLE_OR_ABORTED;
                     }
                     try {
                         lane.wait(waitMs);
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                         stopWriter(lane, gen);
-                        return;
+                        return WriteExit.IDLE_OR_ABORTED;
                     }
                 }
                 if (lane.aborted) {
                     stopWriter(lane, gen);
-                    return;
+                    return WriteExit.IDLE_OR_ABORTED;
                 }
                 frame = lane.pending.pollFirst();
-                lane.pendingBytes -= deltaBytes(frame);
+                lane.pendingBytes -= frameWeightBytes(frame);
+            }
+            if (!liveConfirmed.get() && bufferedReplayBytes <= MAX_REPLAY_BUFFER_BYTES) {
+                unackedWritten.add(frame);
+                bufferedReplayBytes += frameWeightBytes(frame);
             }
             boolean end = EVENT_END.equals(frame.event());
             byte[] line = serialize(frame);
@@ -303,31 +336,35 @@ final class ConversationStreamUploader {
                 out.write(line);
                 out.write('\n');
                 out.flush();
+                TransferByteMeter.add(line.length + 1L);
             }
             if (end) {
                 markEnded(lane, gen);
-                return;
+                return WriteExit.ENDED;
             }
             if (System.currentTimeMillis() - lane.createdMs > laneMaxAgeMs) {
-                synchronized (lane) {
-                    stopWriter(lane, gen);
-                    if (!lane.pending.isEmpty()) {
-                        // Bounded connection age: reconnect at once so the backlog keeps flowing.
-                        startWriterLocked(lane);
-                    }
-                }
-                return;
+                return WriteExit.ROLLOVER;
             }
         }
     }
 
-    /** Final response after WE closed the body — the normal turn-end path. */
-    private void onUploadComplete(Lane lane, long gen, int status) {
+    /** Final response after WE closed the body — the normal turn-end or rollover path. */
+    private void onUploadComplete(Lane lane,
+                                  long gen,
+                                  int status,
+                                  List<ConversationStreamEvent> unackedWritten) {
+        if (status >= 200 && status < 300) {
+            liveConfirmed.set(true);
+            return;
+        }
         if (status == 404) {
             parkLivePath();
-            drainPendingToFallback(lane, gen);
-        } else if (status < 200 || status >= 300) {
+            replayAndDrainToFallback(lane, gen, unackedWritten);
+        } else {
             log.warn("duckbot-stream[live]: BE {} for run={} lane={}", status, lane.runId, lane.dispatcherLane);
+            if (!liveConfirmed.get()) {
+                replayAndDrainToFallback(lane, gen, unackedWritten);
+            }
         }
     }
 
@@ -337,12 +374,26 @@ final class ConversationStreamUploader {
         liveDisabled.set(true);
     }
 
-    /** Transport failure: queued frames take the fallback path; written frames are lost. */
-    private void laneFailed(Lane lane, long gen, Exception ex) {
+    /** Transport failure: replay unacknowledged initial frames and drain queued frames to fallback. */
+    private void laneFailed(Lane lane,
+                            long gen,
+                            Exception ex,
+                            List<ConversationStreamEvent> unackedWritten) {
         log.warn("duckbot-stream[live]: lane failed run={} lane={}: {}",
                 lane.runId, lane.dispatcherLane, ex.toString());
-        drainPendingToFallback(lane, gen);
+        replayAndDrainToFallback(lane, gen, unackedWritten);
         stopWriter(lane, gen);
+    }
+
+    private void replayAndDrainToFallback(Lane lane,
+                                          long gen,
+                                          List<ConversationStreamEvent> unackedWritten) {
+        if (unackedWritten != null && !unackedWritten.isEmpty()) {
+            for (ConversationStreamEvent frame : unackedWritten) {
+                fallback.offer(lane.dispatcherLane, frame);
+            }
+        }
+        drainPendingToFallback(lane, gen);
     }
 
     private void drainPendingToFallback(Lane lane, long gen) {
@@ -430,8 +481,19 @@ final class ConversationStreamUploader {
             if (!EVENT_DELTA.equals(frame.event())) {
                 continue;
             }
-            lane.pendingBytes -= deltaBytes(frame);
+            lane.pendingBytes -= frameWeightBytes(frame);
             it.remove();
+        }
+        if (lane.pendingBytes > MAX_LANE_QUEUE_BYTES) {
+            Iterator<ConversationStreamEvent> barrierIt = lane.pending.iterator();
+            while (barrierIt.hasNext() && lane.pendingBytes > MAX_LANE_QUEUE_BYTES) {
+                ConversationStreamEvent frame = barrierIt.next();
+                if (EVENT_END.equals(frame.event())) {
+                    continue;
+                }
+                lane.pendingBytes -= frameWeightBytes(frame);
+                barrierIt.remove();
+            }
         }
     }
 
@@ -462,5 +524,10 @@ final class ConversationStreamUploader {
 
     private static int deltaBytes(ConversationStreamEvent frame) {
         return frame.delta() == null ? 0 : frame.delta().getBytes(StandardCharsets.UTF_8).length;
+    }
+
+    private static int frameWeightBytes(ConversationStreamEvent frame) {
+        int d = deltaBytes(frame);
+        return (EVENT_DELTA.equals(frame.event()) && d > 0) ? d : (BARRIER_MIN_WEIGHT_BYTES + d);
     }
 }

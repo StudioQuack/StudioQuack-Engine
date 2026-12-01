@@ -310,31 +310,27 @@ public class TransformationCollector {
         if (StringUtils.isEmpty(script)) {
             return;
         }
-        // Same defect as JOLT: stamping the gateway id cannot match a look-through producer entry.
-        // One script hop per edge, so a fan-in gateway binds the FIRST resolved producer rather
-        // than emitting a spec per producer — those would all carry the same target port key and
-        // collide when EdgeTransformPreStep merges the hop results back onto that one port.
         if (isGateway(findNodeById(ctx, edge.getSource()))) {
             List<UpstreamProducer> producers = resolveUpstreamProducers(ctx, edge.getSource());
             if (producers.isEmpty()) {
                 return;
             }
-            UpstreamProducer bound = producers.get(0);
-            if (producers.size() > 1) {
-                log.warn("TransformationCollector: gateway edge {}->{} has {} upstream producers; "
-                                + "the script transform binds {}",
-                        edge.getSource(), currentNodeId, producers.size(), bound.nodeId());
+            List<UpstreamProducer> delivered = filterDeliveredProducers(ctx, producers);
+            List<UpstreamProducer> boundList = delivered.isEmpty()
+                    ? List.of(producers.get(0))
+                    : delivered;
+            for (UpstreamProducer bound : boundList) {
+                out.add(TransformationSpecDto.builder()
+                        .kind("script")
+                        .script(script)
+                        .language(language)
+                        .sourceNodeId(bound.nodeId())
+                        .targetNodeId(currentNodeId)
+                        .sourcePortShortCode(bound.portShortCode())
+                        .targetPortShortCode(extractShortCode(edge.getTargetHandle()))
+                        .direction("input")
+                        .build());
             }
-            out.add(TransformationSpecDto.builder()
-                    .kind("script")
-                    .script(script)
-                    .language(language)
-                    .sourceNodeId(bound.nodeId())
-                    .targetNodeId(currentNodeId)
-                    .sourcePortShortCode(bound.portShortCode())
-                    .targetPortShortCode(extractShortCode(edge.getTargetHandle()))
-                    .direction("input")
-                    .build());
             return;
         }
         out.add(TransformationSpecDto.builder()
@@ -349,8 +345,36 @@ public class TransformationCollector {
                 .build());
     }
 
+    private static List<UpstreamProducer> filterDeliveredProducers(ExecutionContext ctx,
+                                                                   List<UpstreamProducer> producers) {
+        NodeDto current = ctx == null ? null : ctx.getCurrentNode();
+        if (current == null || CollectionUtils.isEmpty(current.getInputList())) {
+            return List.of();
+        }
+        Set<String> deliveredNodeIds = new HashSet<>();
+        current.getInputList().forEach(entry -> {
+            if (entry != null && StringUtils.isNotEmpty(entry.getNodeId())) {
+                deliveredNodeIds.add(entry.getNodeId());
+            }
+        });
+        if (deliveredNodeIds.isEmpty()) {
+            return List.of();
+        }
+        List<UpstreamProducer> matched = new ArrayList<>();
+        for (UpstreamProducer p : producers) {
+            if (deliveredNodeIds.contains(p.nodeId())) {
+                matched.add(p);
+            }
+        }
+        return matched;
+    }
+
     private String extractShortCode(String handle) {
-        return (handle != null && handle.split("-").length == 2) ? handle.split("-")[1] : null;
+        if (handle == null) {
+            return null;
+        }
+        int dash = handle.indexOf('-');
+        return (dash > 0 && dash < handle.length() - 1) ? handle.substring(dash + 1) : null;
     }
 
     /**
@@ -475,19 +499,56 @@ public class TransformationCollector {
 
             NodeDto targetNode = findNodeById(ctx, edge.getTarget());
             String targetPortShortCode = extractShortCode(edge.getTargetHandle());
-            Map<String, String> requestSchemaTypes = resolvePortSchemaTypes(targetNode, targetPortShortCode, false);
-            Map<String, String> responseSchemaTypes = resolvePortSchemaTypes(currentNode, portValue, true);
-            collectFunctionPortJoltSpecs(edge, edgeData, currentNodeId, portValue, entry,
-                    requestSchemaTypes, responseSchemaTypes);
-            collectFunctionPortScriptSpecs(edge, edgeData, currentNodeId, portValue, entry);
+            String requestLanguage = resolveEffectiveTransformLanguage(edgeData);
+            String responseLanguage = resolveEffectiveResponseTransformLanguage(edgeData);
+
+            if ("jolt".equalsIgnoreCase(requestLanguage)) {
+                Map<String, String> requestSchemaTypes =
+                        resolvePortSchemaTypes(targetNode, targetPortShortCode, false);
+                collectFunctionPortRequestJoltSpec(edge, edgeData, currentNodeId, portValue,
+                        entry, requestSchemaTypes);
+            } else {
+                collectFunctionPortRequestScriptSpec(edge, edgeData, currentNodeId, portValue,
+                        entry, requestLanguage);
+            }
+
+            if ("jolt".equalsIgnoreCase(responseLanguage)) {
+                Map<String, String> responseSchemaTypes =
+                        resolvePortSchemaTypes(currentNode, portValue, true);
+                collectFunctionPortResponseJoltSpec(edge, edgeData, currentNodeId, portValue,
+                        entry, responseSchemaTypes);
+            } else {
+                collectFunctionPortResponseScriptSpec(edge, edgeData, currentNodeId, portValue,
+                        entry, responseLanguage);
+            }
         }
         return out;
     }
 
-    private void collectFunctionPortJoltSpecs(EdgeDto edge, EdgeDataDto edgeData, String currentNodeId,
-                                              String portValue, FunctionPortTransformsDto entry,
-                                              Map<String, String> requestSchemaTypes,
-                                              Map<String, String> responseSchemaTypes) {
+    /**
+     * Resolves the effective transform language for the function-port response lane:
+     * explicit {@code transformLanguage} wins (matching {@link #resolveEffectiveTransformLanguage});
+     * otherwise legacy non-blank {@code scriptContentOutput} selects {@code scriptLanguageOutput}
+     * (default {@code "javascript"}), else {@code "jolt"}.
+     */
+    public static String resolveEffectiveResponseTransformLanguage(EdgeDataDto edgeData) {
+        if (edgeData == null) {
+            return "jolt";
+        }
+        if (StringUtils.isNotBlank(edgeData.getTransformLanguage())) {
+            return edgeData.getTransformLanguage().trim();
+        }
+        if (StringUtils.isNotBlank(edgeData.getScriptContentOutput())) {
+            return StringUtils.isNotBlank(edgeData.getScriptLanguageOutput())
+                    ? edgeData.getScriptLanguageOutput().trim()
+                    : "javascript";
+        }
+        return "jolt";
+    }
+
+    private void collectFunctionPortRequestJoltSpec(EdgeDto edge, EdgeDataDto edgeData, String currentNodeId,
+                                                    String portValue, FunctionPortTransformsDto entry,
+                                                    Map<String, String> requestSchemaTypes) {
         if (CollectionUtils.isEmpty(edgeData.getEdgeTransforms())) {
             return;
         }
@@ -495,49 +556,60 @@ public class TransformationCollector {
                 .filter(Objects::nonNull)
                 .filter(t -> isRequestSchemaType(t.getTargetSchemaType()))
                 .collect(Collectors.toList());
+        if (requestTransforms.isEmpty()) {
+            return;
+        }
+        try {
+            List<Object> joltSpec = joltTransformService.convertJoltSpec(requestTransforms, requestSchemaTypes);
+            if (CollectionUtils.isNotEmpty(joltSpec)) {
+                entry.getRequest().add(TransformationSpecDto.builder()
+                        .kind("jolt").joltSpec(joltSpec)
+                        .sourceNodeId(currentNodeId).targetNodeId(edge.getTarget())
+                        .sourcePortShortCode(portValue)
+                        .targetPortShortCode(extractShortCode(edge.getTargetHandle()))
+                        .direction("input").build());
+            }
+        } catch (Exception e) {
+            log.warn("FunctionPortCollector: request JOLT build failed for port {}: {}", portValue, e.getMessage());
+        }
+    }
+
+    private void collectFunctionPortResponseJoltSpec(EdgeDto edge, EdgeDataDto edgeData, String currentNodeId,
+                                                     String portValue, FunctionPortTransformsDto entry,
+                                                     Map<String, String> responseSchemaTypes) {
+        if (CollectionUtils.isEmpty(edgeData.getEdgeTransforms())) {
+            return;
+        }
         List<EdgeTransformDto> responseTransforms = edgeData.getEdgeTransforms().stream()
                 .filter(Objects::nonNull)
                 .filter(t -> isResponseSchemaType(t.getTargetSchemaType()))
                 .collect(Collectors.toList());
-
-        if (!requestTransforms.isEmpty()) {
-            try {
-                List<Object> joltSpec = joltTransformService.convertJoltSpec(requestTransforms, requestSchemaTypes);
-                if (CollectionUtils.isNotEmpty(joltSpec)) {
-                    entry.getRequest().add(TransformationSpecDto.builder()
-                            .kind("jolt").joltSpec(joltSpec)
-                            .sourceNodeId(currentNodeId).targetNodeId(edge.getTarget())
-                            .sourcePortShortCode(portValue)
-                            .targetPortShortCode(extractShortCode(edge.getTargetHandle()))
-                            .direction("input").build());
-                }
-            } catch (Exception e) {
-                log.warn("FunctionPortCollector: request JOLT build failed for port {}: {}", portValue, e.getMessage());
-            }
+        if (responseTransforms.isEmpty()) {
+            return;
         }
-
-        if (!responseTransforms.isEmpty()) {
-            try {
-                List<Object> joltSpec = joltTransformService.convertJoltSpec(responseTransforms, responseSchemaTypes);
-                if (CollectionUtils.isNotEmpty(joltSpec)) {
-                    entry.getResponse().add(TransformationSpecDto.builder()
-                            .kind("jolt").joltSpec(joltSpec)
-                            .sourceNodeId(edge.getTarget()).targetNodeId(currentNodeId)
-                            .sourcePortShortCode(extractShortCode(edge.getTargetHandle()))
-                            .targetPortShortCode(portValue)
-                            .direction("output").build());
-                }
-            } catch (Exception e) {
-                log.warn("FunctionPortCollector: response JOLT build failed for port {}: {}", portValue, e.getMessage());
+        try {
+            List<Object> joltSpec = joltTransformService.convertJoltSpec(responseTransforms, responseSchemaTypes);
+            if (CollectionUtils.isNotEmpty(joltSpec)) {
+                entry.getResponse().add(TransformationSpecDto.builder()
+                        .kind("jolt").joltSpec(joltSpec)
+                        .sourceNodeId(edge.getTarget()).targetNodeId(currentNodeId)
+                        .sourcePortShortCode(extractShortCode(edge.getTargetHandle()))
+                        .targetPortShortCode(portValue)
+                        .direction("output").build());
             }
+        } catch (Exception e) {
+            log.warn("FunctionPortCollector: response JOLT build failed for port {}: {}", portValue, e.getMessage());
         }
     }
 
-    private void collectFunctionPortScriptSpecs(EdgeDto edge, EdgeDataDto edgeData, String currentNodeId,
-                                                String portValue, FunctionPortTransformsDto entry) {
+    private void collectFunctionPortRequestScriptSpec(EdgeDto edge, EdgeDataDto edgeData, String currentNodeId,
+                                                      String portValue, FunctionPortTransformsDto entry,
+                                                      String effectiveLanguage) {
         String reqScript = edgeData.getScriptContentInput();
         if (StringUtils.isNotBlank(reqScript)) {
-            String lang = StringUtils.defaultIfEmpty(edgeData.getScriptLanguageInput(), "javascript");
+            String lang = StringUtils.isNotBlank(effectiveLanguage)
+                    ? effectiveLanguage
+                    : StringUtils.defaultIfBlank(edgeData.getScriptLanguageInput(), "javascript");
             entry.getRequest().add(TransformationSpecDto.builder()
                     .kind("script").script(reqScript).language(lang)
                     .sourceNodeId(currentNodeId).targetNodeId(edge.getTarget())
@@ -545,9 +617,16 @@ public class TransformationCollector {
                     .targetPortShortCode(extractShortCode(edge.getTargetHandle()))
                     .direction("input").build());
         }
+    }
+
+    private void collectFunctionPortResponseScriptSpec(EdgeDto edge, EdgeDataDto edgeData, String currentNodeId,
+                                                       String portValue, FunctionPortTransformsDto entry,
+                                                       String effectiveLanguage) {
         String respScript = edgeData.getScriptContentOutput();
         if (StringUtils.isNotBlank(respScript)) {
-            String lang = StringUtils.defaultIfEmpty(edgeData.getScriptLanguageOutput(), "javascript");
+            String lang = StringUtils.isNotBlank(effectiveLanguage)
+                    ? effectiveLanguage
+                    : StringUtils.defaultIfBlank(edgeData.getScriptLanguageOutput(), "javascript");
             entry.getResponse().add(TransformationSpecDto.builder()
                     .kind("script").script(respScript).language(lang)
                     .sourceNodeId(edge.getTarget()).targetNodeId(currentNodeId)

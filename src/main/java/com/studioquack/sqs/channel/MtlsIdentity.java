@@ -1,5 +1,6 @@
 package com.studioquack.sqs.channel;
 
+import com.studioquack.sqs.secrets.OwnerOnlyFiles;
 import lombok.extern.slf4j.Slf4j;
 import org.bouncycastle.asn1.x500.X500Name;
 import org.bouncycastle.operator.ContentSigner;
@@ -14,18 +15,22 @@ import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.PublicKey;
+import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collection;
+import java.util.List;
 import java.util.concurrent.Callable;
 
 /**
@@ -57,19 +62,19 @@ public final class MtlsIdentity {
     private volatile KeyPair keyPair;
 
     /**
-     * BE-signed leaf PEM; null until enrolment persists a bundle.
+     * Immutable atomic snapshot of the enrolled mTLS certificate bundle. Readers never observe a
+     * torn rotation or a transiently null leaf certificate.
      */
-    private volatile String leafPem;
-    /**
-     * Env CA PEM; null until enrolment persists a bundle.
-     */
-    private volatile String caPem;
-    private volatile X509Certificate leafCert;
+    private record CertBundle(X509Certificate leafCert, X509Certificate[] chain,
+                              X509Certificate caCert, String leafPem, String caPem) {
+    }
+
+    private volatile CertBundle current;
 
     private MtlsIdentity(Path mtlsDir, Callable<KeyPair> keyPairSource, String leafPem, String caPem) {
         this.mtlsDir = mtlsDir;
         this.keyPairSource = keyPairSource;
-        applyBundle(leafPem, caPem);
+        this.current = parseInitialBundle(leafPem, caPem);
     }
 
     /**
@@ -174,32 +179,36 @@ public final class MtlsIdentity {
     }
 
     /**
-     * Persists the BE-signed leaf + env CA atomically (write {@code.tmp} then rename so a crash mid-write can't
-     * leave a half-rotated identity) and refreshes the in-memory bundle. Callers re-bind their TLS clients after.
+     * Persists the control-plane-signed leaf + env CA atomically after validating both PEMs and
+     * matching the leaf's public key against the daemon's identity key, then swaps the immutable
+     * in-memory bundle in one volatile write.
      */
     public synchronized void persistSignedBundle(String leafPemIn, String caPemIn) throws Exception {
         if (leafPemIn == null || leafPemIn.isBlank() || caPemIn == null || caPemIn.isBlank()) {
             throw new IllegalArgumentException("persistSignedBundle: empty leaf/ca PEM");
         }
+        CertBundle validated = validateBundle(leafPemIn, caPemIn, publicKey());
         writeAtomic(mtlsDir.resolve(LEAF_FILE), leafPemIn.getBytes(StandardCharsets.UTF_8));
         writeAtomic(mtlsDir.resolve(CA_FILE), caPemIn.getBytes(StandardCharsets.UTF_8));
-        applyBundle(leafPemIn, caPemIn);
-        log.info("channel/mtls: persisted BE-signed leaf + env CA (leaf expires {})",
-                leafCert == null ? "?" : leafCert.getNotAfter());
+        this.current = validated;
+        log.info("channel/mtls: persisted signed leaf + env CA (leaf expires {})",
+                validated.leafCert().getNotAfter());
     }
 
     /**
      * True once both the leaf and the env CA are present — i.e. mTLS-ready.
      */
     public boolean isEnrolled() {
-        return leafPem != null && caPem != null && leafCert != null;
+        CertBundle b = current;
+        return b != null && b.leafPem() != null && b.caPem() != null && b.leafCert() != null;
     }
 
     /**
-     * PEM of the current BE-signed leaf, or {@code null} before enrolment.
+     * PEM of the current signed leaf, or {@code null} before enrolment.
      */
     public String leafPem() {
-        return leafPem;
+        CertBundle b = current;
+        return b == null ? null : b.leafPem();
     }
 
     /**
@@ -208,7 +217,8 @@ public final class MtlsIdentity {
      * next TLS handshake without a listener restart.
      */
     public X509Certificate leafCert() {
-        return leafCert;
+        CertBundle b = current;
+        return b == null ? null : b.leafCert();
     }
 
     /**
@@ -223,21 +233,23 @@ public final class MtlsIdentity {
      * PEM of the pinned env CA, or {@code null} before enrolment.
      */
     public String caPem() {
-        return caPem;
+        CertBundle b = current;
+        return b == null ? null : b.caPem();
     }
 
     /**
      * Leaf {@code NotAfter} as epoch-seconds, or 0 when no leaf is loaded.
      */
     public long leafExpiresAtEpochSecond() {
-        X509Certificate cert = leafCert;
-        return cert == null ? 0L : cert.getNotAfter().toInstant().getEpochSecond();
+        CertBundle b = current;
+        return b == null || b.leafCert() == null
+                ? 0L : b.leafCert().getNotAfter().toInstant().getEpochSecond();
     }
 
     /**
      * True when the leaf should be re-issued: not enrolled yet, or remaining validity is below
-     * {@code thresholdSeconds} (the hourly rotation check uses a &lt;30d threshold, matching the BE's
-     * {@code rotateLeafIfDue}).
+     * {@code thresholdSeconds} (the hourly rotation check uses a &lt;30d threshold, matching the
+     * control plane's {@code rotateLeafIfDue}).
      */
     public boolean rotationDue(long thresholdSeconds) {
         if (!isEnrolled()) {
@@ -252,13 +264,14 @@ public final class MtlsIdentity {
      * (caller falls back to bearer-only TLS).
      */
     public KeyManager[] keyManagers() throws Exception {
-        if (!isEnrolled()) {
+        CertBundle b = current;
+        if (b == null || b.leafCert() == null || b.caPem() == null) {
             return null;
         }
         KeyStore ks = KeyStore.getInstance("PKCS12");
         ks.load(null, null);
         char[] empty = new char[0];
-        ks.setKeyEntry("leaf", privateKey(), empty, new X509Certificate[]{leafCert});
+        ks.setKeyEntry("leaf", privateKey(), empty, b.chain());
         // Consumed by BCJSSE contexts (ChannelTls, OverlayReverseListener): must be BCJSSE's own
         // key managers or an EC leaf is unselectable — see HybridTls.keyManagers.
         return com.studioquack.common.security.tls.HybridTls.keyManagers(ks, empty);
@@ -266,13 +279,14 @@ public final class MtlsIdentity {
 
     /**
      * TrustManagers pinning the env CA as the sole trust anchor, or {@code null} before enrolment. The daemon
-     * rejects a BE presenting any chain that does not terminate at this CA.
+     * rejects a control plane presenting any chain that does not terminate at this CA.
      */
     public TrustManager[] trustManagers() throws Exception {
-        if (caPem == null) {
+        CertBundle b = current;
+        if (b == null || b.caPem() == null) {
             return null;
         }
-        X509Certificate ca = decodeCert(caPem);
+        X509Certificate ca = b.caCert() != null ? b.caCert() : decodeCert(b.caPem());
         KeyStore ts = KeyStore.getInstance("PKCS12");
         ts.load(null, null);
         ts.setCertificateEntry("env-ca", ca);
@@ -283,23 +297,45 @@ public final class MtlsIdentity {
 
     // Internals ---------------------------------------------------------
 
-    private void applyBundle(String leafPemIn, String caPemIn) {
-        this.leafPem = (leafPemIn == null || leafPemIn.isBlank()) ? null : leafPemIn;
-        this.caPem = (caPemIn == null || caPemIn.isBlank()) ? null : caPemIn;
-        this.leafCert = null;
-        if (this.leafPem != null) {
+    private static CertBundle parseInitialBundle(String leafPemIn, String caPemIn) {
+        String cleanLeaf = (leafPemIn == null || leafPemIn.isBlank()) ? null : leafPemIn;
+        String cleanCa = (caPemIn == null || caPemIn.isBlank()) ? null : caPemIn;
+        if (cleanLeaf == null && cleanCa == null) {
+            return null;
+        }
+        X509Certificate[] chain = null;
+        X509Certificate leaf = null;
+        if (cleanLeaf != null) {
             try {
-                this.leafCert = decodeCert(this.leafPem);
+                chain = decodeChain(cleanLeaf);
+                leaf = chain[0];
             } catch (Exception ex) {
-                // Residual: fail closed like the sibling keypair/CA
-                // failures. A persisted leaf that cannot be parsed must abort the
-                // load — never null it out and silently degrade the channel to
-                // bearer-only TLS on the platform trust store.
-                this.leafPem = null;
                 throw new IllegalStateException(
                         "channel/mtls: persisted leaf failed to parse: " + ex, ex);
             }
         }
+        X509Certificate ca = null;
+        if (cleanCa != null) {
+            try {
+                ca = decodeCert(cleanCa);
+            } catch (Exception ex) {
+                throw new IllegalStateException(
+                        "channel/mtls: persisted CA failed to parse: " + ex, ex);
+            }
+        }
+        return new CertBundle(leaf, chain, ca, cleanLeaf, cleanCa);
+    }
+
+    private static CertBundle validateBundle(String leafPemIn, String caPemIn, PublicKey expectedPub)
+            throws Exception {
+        X509Certificate[] chain = decodeChain(leafPemIn);
+        X509Certificate leaf = chain[0];
+        X509Certificate ca = decodeCert(caPemIn);
+        if (expectedPub != null && !Arrays.equals(leaf.getPublicKey().getEncoded(), expectedPub.getEncoded())) {
+            throw new IllegalArgumentException(
+                    "persistSignedBundle: leaf certificate public key does not match daemon identity key");
+        }
+        return new CertBundle(leaf, chain, ca, leafPemIn, caPemIn);
     }
 
     private static KeyPair generateRsaKeyPair() throws Exception {
@@ -385,6 +421,25 @@ public final class MtlsIdentity {
         return (X509Certificate) cf.generateCertificate(new ByteArrayInputStream(der));
     }
 
+    private static X509Certificate[] decodeChain(String pem) throws Exception {
+        if (pem == null || pem.isBlank()) {
+            throw new IllegalArgumentException("empty certificate PEM");
+        }
+        CertificateFactory cf = CertificateFactory.getInstance("X.509");
+        Collection<? extends Certificate> certs =
+                cf.generateCertificates(new ByteArrayInputStream(pem.getBytes(StandardCharsets.US_ASCII)));
+        List<X509Certificate> out = new ArrayList<>();
+        for (Certificate c : certs) {
+            if (c instanceof X509Certificate x) {
+                out.add(x);
+            }
+        }
+        if (out.isEmpty()) {
+            out.add(decodeCert(pem));
+        }
+        return out.toArray(X509Certificate[]::new);
+    }
+
     private static String pemWrap(String type, byte[] der) {
         String b64 = Base64.getMimeEncoder(64, new byte[]{'\n'}).encodeToString(der);
         return "-----BEGIN " + type + "-----\n" + b64 + "\n-----END " + type + "-----\n";
@@ -399,8 +454,6 @@ public final class MtlsIdentity {
     }
 
     private static void writeAtomic(Path path, byte[] data) throws Exception {
-        Path tmp = path.resolveSibling(path.getFileName() + ".tmp");
-        Files.write(tmp, data);
-        Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING);
+        OwnerOnlyFiles.writeAtomic(path, data);
     }
 }

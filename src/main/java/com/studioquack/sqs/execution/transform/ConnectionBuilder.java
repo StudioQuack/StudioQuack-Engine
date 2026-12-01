@@ -19,9 +19,12 @@ import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -43,6 +46,17 @@ public class ConnectionBuilder {
     private final JoltTransformService joltTransformService;
 
     public void buildConnections(NodeDto currentNode, List<NodeDto> nodes, List<EdgeDto> edges) {
+        Set<String> visitingGateways = new HashSet<>();
+        if (currentNode != null && currentNode.getData() != null
+                && "gateway".equals(currentNode.getData().getNodeType())
+                && currentNode.getId() != null) {
+            visitingGateways.add(currentNode.getId());
+        }
+        buildConnections(currentNode, nodes, edges, visitingGateways);
+    }
+
+    private void buildConnections(NodeDto currentNode, List<NodeDto> nodes, List<EdgeDto> edges,
+                                  Set<String> visitingGateways) {
         if (Objects.isNull(currentNode) || edges == null) {
             return;
         }
@@ -81,11 +95,11 @@ public class ConnectionBuilder {
                     .findFirst()
                     .orElse(new ConnectionDto());
 
-            NodeDto targetNode = nodes.stream()
+            NodeDto targetNode = nodes == null ? null : nodes.stream()
                     .filter(item -> edge.getTarget().equals(item.getId()))
                     .findFirst()
                     .orElse(null);
-            if (Objects.isNull(targetNode)) {
+            if (Objects.isNull(targetNode) || Objects.isNull(targetNode.getData())) {
                 continue;
             }
 
@@ -116,14 +130,30 @@ public class ConnectionBuilder {
             connection.setPortType(sourcePortType);
             connection.getConnectionDetailList().add(connectionDetail);
 
-            String nodeType = targetNode.getData().getNodeType();
+            String nodeType = targetTemplate.getNodeType();
             boolean isGatewayForTargetNode = StringUtils.isNotEmpty(nodeType) && nodeType.equals("gateway");
             if (isGatewayForTargetNode) {
-                buildConnections(targetNode, nodes, edges);
-                List<ConnectionDto> gatewayConnections = targetNode.getConnectionList();
-                connection.getConnectionDetailList().clear();
-                for (ConnectionDto gatewayConnection : gatewayConnections) {
-                    connection.getConnectionDetailList().addAll(gatewayConnection.getConnectionDetailList());
+                // Remove only the gateway stub so sibling fan-out targets on the same port stay intact.
+                connection.getConnectionDetailList().remove(connectionDetail);
+                String gatewayId = targetNode.getId();
+                // Per-path visiting set breaks gateway cycles while still allowing diamond joins.
+                if (gatewayId != null && visitingGateways.add(gatewayId)) {
+                    try {
+                        buildConnections(targetNode, nodes, edges, visitingGateways);
+                    } finally {
+                        visitingGateways.remove(gatewayId);
+                    }
+                    List<ConnectionDto> gatewayConnections = targetNode.getConnectionList();
+                    if (gatewayConnections != null) {
+                        for (ConnectionDto gatewayConnection : gatewayConnections) {
+                            if (gatewayConnection.getConnectionDetailList() != null) {
+                                connection.getConnectionDetailList().addAll(gatewayConnection.getConnectionDetailList());
+                            }
+                        }
+                    }
+                } else {
+                    log.warn("ConnectionBuilder: cycle detected at gateway {} from node {} — breaking cycle",
+                            gatewayId, currentNode.getId());
                 }
             }
 
@@ -217,7 +247,7 @@ public class ConnectionBuilder {
     }
 
     private String extractShortCode(String handle) {
-        return (handle != null && handle.split("-").length == 2) ? handle.split("-")[1] : null;
+        return getPortNameFromHandle(handle);
     }
 
     /**
@@ -277,15 +307,30 @@ public class ConnectionBuilder {
     }
 
     private String getPortNameFromHandle(String handle) {
-        String[] parts = handle.split("-");
-        return parts.length == 2 ? parts[1] : null;
+        if (handle == null) {
+            return null;
+        }
+        int dash = handle.indexOf('-');
+        if (dash <= 0 || dash >= handle.length() - 1) {
+            return null;
+        }
+        return handle.substring(dash + 1);
     }
 
     private PortType getPortTypeFromHandle(String handle) {
-        String[] parts = handle.split("-");
-        if (parts.length == 2) {
-            return PortType.valueOf(parts[0].toUpperCase());
+        if (handle == null) {
+            return null;
         }
-        return null;
+        int dash = handle.indexOf('-');
+        if (dash <= 0 || dash >= handle.length() - 1) {
+            return null;
+        }
+        String prefix = handle.substring(0, dash).trim().toUpperCase(Locale.ROOT);
+        try {
+            return PortType.valueOf(prefix);
+        } catch (IllegalArgumentException ex) {
+            log.warn("ConnectionBuilder: unknown PortType '{}' in handle '{}'", prefix, handle);
+            return null;
+        }
     }
 }

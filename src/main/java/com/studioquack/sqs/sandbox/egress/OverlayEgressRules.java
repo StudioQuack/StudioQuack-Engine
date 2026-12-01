@@ -43,6 +43,23 @@ public final class OverlayEgressRules {
      */
     public static final String CHAIN_OUT = "SQS_SBX_OUT";
 
+    /** Twin IPv6 filter/INPUT chain when {@code ip6tables} and an IPv6 bridge/subnet exist. */
+    public static final String CHAIN6_IN = "SQS_SBX6_IN";
+    /** Twin IPv6 filter/FORWARD chain when {@code ip6tables} and an IPv6 bridge/subnet exist. */
+    public static final String CHAIN6_FWD = "SQS_SBX6_FWD";
+    /** Twin IPv6 hairpin deny chain ({@code -o <overlayIface> DROP}). */
+    public static final String CHAIN6_OUT = "SQS_SBX6_OUT";
+
+    /**
+     * IPv6 loopback, link-local, ULA (covers {@code fd7a:115c:a1e0::/48} and {@code fd00:ec2::254}),
+     * and IPv4-mapped IPv6 ranges dropped on {@link #CHAIN6_IN} and {@link #CHAIN6_FWD}.
+     */
+    public static final List<String> IPV6_LOCAL_DENIES = List.of(
+            "::1/128",
+            "fe80::/10",
+            "fc00::/7",
+            "::ffff:0:0/96");
+
     /**
      * CGNAT overlay range. IPv6 overlay deny is {@code fd7a:115c:a1e0::/48} when {@code ip6tables} is
      * programmed.
@@ -78,13 +95,35 @@ public final class OverlayEgressRules {
     private OverlayEgressRules() {
     }
 
-    /** One discovered Podman sandbox network (name + addressing). */
-    public record SandboxNet(String name, String subnetCidr, String gatewayIp) {
+    /** One discovered Podman sandbox network (name + IPv4/IPv6 addressing + optional bridge iface). */
+    public record SandboxNet(String name, String subnetCidr, String gatewayIp,
+                             String ipv6SubnetCidr, String bridgeIface) {
         public SandboxNet {
             Objects.requireNonNull(name, "name");
             Objects.requireNonNull(subnetCidr, "subnetCidr");
             Objects.requireNonNull(gatewayIp, "gatewayIp");
+            ipv6SubnetCidr = (ipv6SubnetCidr == null || ipv6SubnetCidr.isBlank()) ? null : ipv6SubnetCidr.trim();
+            bridgeIface = (bridgeIface == null || bridgeIface.isBlank()) ? null : bridgeIface.trim();
         }
+
+        public SandboxNet(String name, String subnetCidr, String gatewayIp) {
+            this(name, subnetCidr, gatewayIp,
+                    subnetCidr != null && subnetCidr.indexOf(':') >= 0 ? subnetCidr : null,
+                    null);
+        }
+
+        public boolean hasIpv4() {
+            return !subnetCidr.isEmpty() && subnetCidr.indexOf(':') < 0;
+        }
+
+        public boolean hasIpv6() {
+            return ipv6SubnetCidr != null || bridgeIface != null;
+        }
+    }
+
+    /** True when at least one discovered sandbox network exposes an IPv6 subnet or bridge interface. */
+    public static boolean hasIpv6Target(List<SandboxNet> nets) {
+        return nets(nets).stream().anyMatch(SandboxNet::hasIpv6);
     }
 
     /**
@@ -123,6 +162,9 @@ public final class OverlayEgressRules {
         out.add(List.of("iptables", "-N", CHAIN_PERBOX));
 
         for (SandboxNet net : nets(nets)) {
+            if (!net.hasIpv4()) {
+                continue;
+            }
             String subnet = net.subnetCidr();
             checkThenInsert(out, List.of("iptables", "-C", "INPUT", "-s", subnet, "-j", CHAIN_IN),
                     List.of("iptables", "-I", "INPUT", "-s", subnet, "-j", CHAIN_IN));
@@ -141,7 +183,7 @@ public final class OverlayEgressRules {
                 "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"));
         out.add(List.of("iptables", "-A", CHAIN_FWD, "-j", CHAIN_DMNF));
         out.add(List.of("iptables", "-A", CHAIN_FWD, "-j", CHAIN_PERBOX));
-        List<SandboxNet> nets_ = nets(nets);
+        List<SandboxNet> nets_ = nets(nets).stream().filter(SandboxNet::hasIpv4).toList();
         for (int i = 0; i < nets_.size(); i++) {
             for (int j = 0; j < nets_.size(); j++) {
                 if (i == j) {
@@ -213,12 +255,18 @@ public final class OverlayEgressRules {
     public static List<List<String>> addSubnetCommands(List<SandboxNet> added, List<SandboxNet> all) {
         List<List<String>> out = new ArrayList<>();
         for (SandboxNet net : nets(added)) {
+            if (!net.hasIpv4()) {
+                continue;
+            }
             String subnet = net.subnetCidr();
             checkThenInsert(out, List.of("iptables", "-C", "INPUT", "-s", subnet, "-j", CHAIN_IN),
                     List.of("iptables", "-I", "INPUT", "-s", subnet, "-j", CHAIN_IN));
             checkThenInsert(out, List.of("iptables", "-C", "FORWARD", "-s", subnet, "-j", CHAIN_FWD),
                     List.of("iptables", "-I", "FORWARD", "-s", subnet, "-j", CHAIN_FWD));
             for (SandboxNet other : nets(all)) {
+                if (!other.hasIpv4()) {
+                    continue;
+                }
                 String peer = other.subnetCidr();
                 if (peer.equals(subnet)) {
                     continue;
@@ -235,6 +283,132 @@ public final class OverlayEgressRules {
                     List.of("iptables", "-t", "nat", "-I", "POSTROUTING", "-s", subnet, "-j", CHAIN_NAT));
         }
         return List.copyOf(out);
+    }
+
+    /**
+     * Twin {@code ip6tables} reconcile commands ({@link #CHAIN6_IN} / {@link #CHAIN6_FWD}) when
+     * an IPv6 subnet or bridge interface exists. Drops {@code ::1/128}, {@code fe80::/10},
+     * {@code fc00::/7} (ULA + cloud metadata), and {@code ::ffff:0:0/96}.
+     */
+    public static List<List<String>> reconcileIpv6Commands(NetworkPlan first, List<SandboxNet> nets) {
+        Objects.requireNonNull(first, "first");
+        List<SandboxNet> v6Nets = nets(nets).stream().filter(SandboxNet::hasIpv6).toList();
+        if (v6Nets.isEmpty()) {
+            return List.of();
+        }
+        List<List<String>> out = new ArrayList<>();
+        out.add(List.of("ip6tables", "-N", CHAIN6_IN));
+        out.add(List.of("ip6tables", "-F", CHAIN6_IN));
+        out.add(List.of("ip6tables", "-N", CHAIN6_FWD));
+        out.add(List.of("ip6tables", "-F", CHAIN6_FWD));
+        out.add(List.of("ip6tables", "-N", CHAIN6_OUT));
+        out.add(List.of("ip6tables", "-F", CHAIN6_OUT));
+
+        for (SandboxNet net : v6Nets) {
+            appendIpv6Hooks(out, net);
+        }
+
+        for (String deny : IPV6_LOCAL_DENIES) {
+            out.add(List.of("ip6tables", "-A", CHAIN6_IN, "-d", deny, "-j", "DROP"));
+        }
+        out.add(List.of("ip6tables", "-A", CHAIN6_IN, "-j", "DROP"));
+
+        out.add(List.of("ip6tables", "-A", CHAIN6_FWD,
+                "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"));
+        for (int i = 0; i < v6Nets.size(); i++) {
+            String src = v6Nets.get(i).ipv6SubnetCidr();
+            if (src == null) {
+                continue;
+            }
+            for (int j = 0; j < v6Nets.size(); j++) {
+                if (i == j || v6Nets.get(j).ipv6SubnetCidr() == null) {
+                    continue;
+                }
+                out.add(List.of("ip6tables", "-A", CHAIN6_FWD,
+                        "-s", src, "-d", v6Nets.get(j).ipv6SubnetCidr(), "-j", "DROP"));
+            }
+        }
+        for (String deny : IPV6_LOCAL_DENIES) {
+            out.add(List.of("ip6tables", "-A", CHAIN6_FWD, "-d", deny, "-j", "DROP"));
+        }
+        out.add(List.of("ip6tables", "-A", CHAIN6_FWD, "-d", "ff00::/8", "-j", "DROP"));
+        out.add(List.of("ip6tables", "-A", CHAIN6_FWD, "-j", CHAIN6_OUT));
+        out.add(List.of("ip6tables", "-A", CHAIN6_FWD,
+                "-m", "comment", "--comment", "sq-host-egress", "-j", "ACCEPT"));
+        out.add(List.of("ip6tables", "-A", CHAIN6_FWD,
+                "-m", "comment", "--comment", "sq-sbx-fail-closed", "-j", "DROP"));
+
+        out.addAll(addNetworkIpv6Commands(first, v6Nets));
+        return List.copyOf(out);
+    }
+
+    /** Additive IPv6 hairpin DROP for one enrolled overlay network. */
+    public static List<List<String>> addNetworkIpv6Commands(NetworkPlan net, List<SandboxNet> nets) {
+        Objects.requireNonNull(net, "net");
+        if (!hasIpv6Target(nets)) {
+            return List.of();
+        }
+        return List.of(List.of("ip6tables", "-A", CHAIN6_OUT,
+                "-o", net.iface(),
+                "-m", "comment", "--comment", "sq-no-overlay-hairpin",
+                "-j", "DROP"));
+    }
+
+    /** Exact removal of one enrolled overlay network's IPv6 hairpin DROP. */
+    public static List<List<String>> removeNetworkIpv6Commands(NetworkPlan net, List<SandboxNet> nets) {
+        if (!hasIpv6Target(nets)) {
+            return List.of();
+        }
+        return List.of(List.of("ip6tables", "-D", CHAIN6_OUT,
+                "-o", net.iface(),
+                "-m", "comment", "--comment", "sq-no-overlay-hairpin",
+                "-j", "DROP"));
+    }
+
+    /** Incremental IPv6 hooks for sandbox networks discovered after initial bring-up. */
+    public static List<List<String>> addSubnetIpv6Commands(List<SandboxNet> added, List<SandboxNet> all) {
+        List<SandboxNet> v6Added = nets(added).stream().filter(SandboxNet::hasIpv6).toList();
+        if (v6Added.isEmpty()) {
+            return List.of();
+        }
+        List<List<String>> out = new ArrayList<>();
+        for (SandboxNet net : v6Added) {
+            appendIpv6Hooks(out, net);
+            String subnet = net.ipv6SubnetCidr();
+            if (subnet == null) {
+                continue;
+            }
+            for (SandboxNet other : nets(all)) {
+                String peer = other.ipv6SubnetCidr();
+                if (peer == null || peer.equals(subnet)) {
+                    continue;
+                }
+                checkThenInsert(out,
+                        List.of("ip6tables", "-C", CHAIN6_FWD, "-s", subnet, "-d", peer, "-j", "DROP"),
+                        List.of("ip6tables", "-I", CHAIN6_FWD, "1", "-s", subnet, "-d", peer, "-j", "DROP"));
+                checkThenInsert(out,
+                        List.of("ip6tables", "-C", CHAIN6_FWD, "-s", peer, "-d", subnet, "-j", "DROP"),
+                        List.of("ip6tables", "-I", CHAIN6_FWD, "1", "-s", peer, "-d", subnet, "-j", "DROP"));
+            }
+        }
+        return List.copyOf(out);
+    }
+
+    private static void appendIpv6Hooks(List<List<String>> out, SandboxNet net) {
+        if (net.ipv6SubnetCidr() != null) {
+            String s = net.ipv6SubnetCidr();
+            checkThenInsert(out, List.of("ip6tables", "-C", "INPUT", "-s", s, "-j", CHAIN6_IN),
+                    List.of("ip6tables", "-I", "INPUT", "-s", s, "-j", CHAIN6_IN));
+            checkThenInsert(out, List.of("ip6tables", "-C", "FORWARD", "-s", s, "-j", CHAIN6_FWD),
+                    List.of("ip6tables", "-I", "FORWARD", "-s", s, "-j", CHAIN6_FWD));
+        }
+        if (net.bridgeIface() != null) {
+            String dev = net.bridgeIface();
+            checkThenInsert(out, List.of("ip6tables", "-C", "INPUT", "-i", dev, "-j", CHAIN6_IN),
+                    List.of("ip6tables", "-I", "INPUT", "-i", dev, "-j", CHAIN6_IN));
+            checkThenInsert(out, List.of("ip6tables", "-C", "FORWARD", "-i", dev, "-j", CHAIN6_FWD),
+                    List.of("ip6tables", "-I", "FORWARD", "-i", dev, "-j", CHAIN6_FWD));
+        }
     }
 
     /**

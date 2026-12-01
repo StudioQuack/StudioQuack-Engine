@@ -124,7 +124,9 @@ public class NodeDto implements Serializable, Cloneable {
             return null;
         }
         for (ConnectionDto connection : connectionList) {
-            if(StringUtils.isNotEmpty(connection.getNodeId()) || StringUtils.isEmpty(connection.getNodeType())) continue;
+            if (StringUtils.isEmpty(connection.getNodeId()) || StringUtils.isEmpty(connection.getNodeType())) {
+                continue;
+            }
             if (connection.getNodeId().equals(nodeId) && connection.getNodeType().equals(nodeType)) {
                 return connection;
             }

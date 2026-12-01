@@ -948,4 +948,144 @@ class StatefulInstanceManagerTest {
         assertEquals(successor.containerId(), after.containerId(), "successor keeps serving");
         assertFalse(cli.sawCallContaining("stop", successor.containerName()));
     }
+
+    @Test
+    void recycleForImage_skips_platform_managed_builtin_node_library() {
+        StatefulInstanceManager.StartResult started = manager.start(
+                "env-1", "sq-local/sq-builtin-node-library:1.0.0", true,
+                StatefulCaps.uncapped(), "sq-builtin-node-library", null, null);
+        assertEquals(StatefulStatus.RUNNING, started.status());
+        long runs = runCallCount();
+
+        StatefulInstanceManager.RecycleResult recycled =
+                manager.recycleForImage("env-1", "sq-local/sq-builtin-node-library:1.0.0");
+
+        assertFalse(recycled.recycled(), "sq-builtin-node-library must not be bounced by recycleForImage");
+        assertEquals(runs, runCallCount());
+    }
+
+    @Test
+    void start_stamps_caps_label_and_passes_env_via_owner_only_env_file() {
+        StatefulCaps caps = new StatefulCaps(2, 1024, 2048, null);
+        StatefulInstanceManager.StartResult started = manager.start(
+                "env-1", "myenv/pg:1", true, caps, null, null, null,
+                java.util.Map.of("CUSTOM_VAR", "val1"));
+
+        assertEquals(StatefulStatus.RUNNING, started.status());
+        List<String> run = cli.firstCallWith("run");
+        assertNotNull(run);
+        assertTrue(run.contains(StatefulCaps.CAPS_LABEL + "=2:1024:2048"),
+                "user stateful container must carry serialized caps label: " + run);
+        assertTrue(run.contains("--env-file"), "container env must travel via --env-file: " + run);
+        assertFalse(run.contains("-e"), "bare -e flags must be replaced by --env-file: " + run);
+        assertTrue(cli.envs.stream().allMatch(java.util.Map::isEmpty),
+                "host ProcessBuilder child env must be empty: " + cli.envs);
+    }
+
+    @Test
+    void imageOpsRejectFlagInjectionAndInsertDoubleDash() {
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> manager.pullImage("env-1", "--tls-verify=false", "bad"));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> manager.deleteImage("env-1", "--all"));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> manager.imageExists("--help"));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> manager.loadImage("env-1", "--input=/etc/passwd", "bad"));
+
+        manager.pullImage("env-1", "library/redis:7", "Redis");
+        List<String> pullArgv = cli.firstCallWith("pull");
+        assertNotNull(pullArgv);
+        assertEquals("--", pullArgv.get(pullArgv.size() - 2));
+        assertEquals("library/redis:7", pullArgv.get(pullArgv.size() - 1));
+
+        manager.imageExists("library/redis:7");
+        List<String> existsArgv = cli.calls.stream()
+                .filter(a -> a.contains("image") && a.contains("exists")).findFirst().orElseThrow();
+        assertEquals("--", existsArgv.get(existsArgv.size() - 2));
+
+        manager.deleteImage("env-1", "library/redis:7");
+        List<String> rmiArgv = cli.firstCallWith("rmi");
+        assertNotNull(rmiArgv);
+        assertEquals("--", rmiArgv.get(rmiArgv.size() - 2));
+    }
+
+    @Test
+    void replaceWithCurrentImage_checks_startRefusal_when_egress_unavailable() {
+        java.util.concurrent.atomic.AtomicBoolean egressUp = new java.util.concurrent.atomic.AtomicBoolean(true);
+        com.studioquack.sqs.sandbox.egress.SandboxEgressManager enforced = StubSandboxEgressManager.enforced();
+        com.studioquack.sqs.sandbox.egress.SandboxEgressManager down = StubSandboxEgressManager.unavailable("overlay-down");
+        com.studioquack.sqs.sandbox.egress.SandboxEgressManager dynamicEgress =
+                org.mockito.Mockito.mock(com.studioquack.sqs.sandbox.egress.SandboxEgressManager.class);
+        org.mockito.Mockito.when(dynamicEgress.readiness()).thenAnswer(inv ->
+                egressUp.get() ? enforced.readiness() : down.readiness());
+
+        manager = new StatefulInstanceManager(cli, mapper, null, props, new OciImageBlobStore(props),
+                null, false, 10, dynamicEgress);
+        StatefulInstanceManager.StartResult started =
+                manager.start("env-1", "myenv/pg:1", true, StatefulCaps.defaults());
+        assertEquals(StatefulStatus.RUNNING, started.status());
+
+        egressUp.set(false);
+        StatefulInstanceManager.ImageReplaceResult replaced =
+                manager.replaceWithCurrentImage(started.instanceId(), Duration.ofMillis(50));
+
+        assertFalse(replaced.replaced(), "replaceWithCurrentImage must honour startRefusal");
+        assertTrue(replaced.reason().contains("overlay-down"), replaced.reason());
+    }
+
+    @Test
+    void releasesNetworkPinOnPostAssignLaunchAndSuccessorReplaceFailure() {
+        com.studioquack.sqs.sandbox.egress.SandboxEgressManager enforced = StubSandboxEgressManager.enforced();
+        com.studioquack.sqs.sandbox.egress.SandboxEgressManager egress =
+                org.mockito.Mockito.mock(com.studioquack.sqs.sandbox.egress.SandboxEgressManager.class);
+        org.mockito.Mockito.when(egress.readiness()).thenReturn(enforced.readiness());
+        org.mockito.Mockito.when(egress.assignContainerNetwork(org.mockito.ArgumentMatchers.anyString()))
+                .thenReturn("wg0");
+
+        cli.responder = argv -> {
+            String sub = argv.size() > 1 ? argv.get(1) : "";
+            if ("inspect".equals(sub)) {
+                String cid = argv.get(argv.size() - 1);
+                String ip = cid.endsWith("-2") ? "10.89.1.2" : "10.89.1.1";
+                return new OciCli.Result(0, "[{\"Id\":\"" + cid + "\",\"State\":{\"Status\":\"running\"},"
+                        + "\"NetworkSettings\":{\"Networks\":{\"sqs-stateful\":{\"IPAddress\":\"" + ip + "\"}}}}]",
+                        "", false);
+            }
+            return respond(argv);
+        };
+
+        // reverseRelay == null: passing reversePort=5432 fails AFTER assignInstanceNetwork in launch().
+        manager = new StatefulInstanceManager(cli, mapper, null, props, new OciImageBlobStore(props),
+                null, false, 10, egress);
+        StatefulInstanceManager.StartResult failedLaunch = manager.start(
+                "env-1", "myenv/pg:1", true, StatefulCaps.defaults(), null, null, null, null, 5432);
+        assertEquals(StatefulStatus.FAILED, failedLaunch.status());
+        org.mockito.Mockito.verify(egress).releaseContainerNetwork("10.89.1.1");
+
+        // Now start a healthy old instance (ip 10.89.1.2), mark publishedReversePort=5432 so
+        // replaceWithCurrentImage attempts publishReversePort on successor after assignInstanceNetwork,
+        // and verify successor's pin is released while old's pin stays intact.
+        org.mockito.Mockito.clearInvocations(egress);
+        runIdSeq.set(0);
+        StatefulInstanceManager.StartResult okOld = manager.start(
+                "env-1", "myenv/redis:7", true, StatefulCaps.defaults());
+        assertEquals(StatefulStatus.RUNNING, okOld.status());
+        StatefulInstance oldInst = manager.byInstanceId(okOld.instanceId()).orElseThrow();
+        com.studioquack.sqs.sandbox.reverse.OverlayReversePortRelay failingRelay =
+                org.mockito.Mockito.mock(com.studioquack.sqs.sandbox.reverse.OverlayReversePortRelay.class);
+        org.mockito.Mockito.doThrow(new IllegalStateException("relay bind failed"))
+                .when(failingRelay).publish(org.mockito.ArgumentMatchers.anyInt(),
+                        org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyInt(),
+                        org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any());
+        ReflectionTestUtils.setField(manager, "reverseRelay", failingRelay);
+        oldInst.setPublishedReversePort(5432);
+
+        StatefulInstanceManager.ImageReplaceResult failedReplace =
+                manager.replaceWithCurrentImage(okOld.instanceId(), Duration.ofMillis(50));
+        assertFalse(failedReplace.replaced());
+        org.mockito.Mockito.verify(egress).releaseContainerNetwork("10.89.1.2");
+        org.mockito.Mockito.verify(egress, org.mockito.Mockito.never()).releaseContainerNetwork("10.89.1.1");
+        assertEquals("10.89.1.1", oldInst.assignedBridgeIp(), "old instance pin must remain untouched");
+    }
 }

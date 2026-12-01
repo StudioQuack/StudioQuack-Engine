@@ -20,10 +20,15 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Lazy;
 
+import jakarta.annotation.PreDestroy;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
@@ -96,6 +101,10 @@ public class RunStatusEventBridge {
         private final ObjectProvider<SqsEngine> engines;
         /** Runs the StrongUuid key lookup. Null keeps the report on the caller thread. */
         private final Executor workflowIdLookup;
+        /** Per-run FIFO queue ensuring deferred RUNNING lookups can never finish after COMPLETED. */
+        private final Object runLaneLock = new Object();
+        private final Map<String, ArrayDeque<Runnable>> runLanes = new HashMap<>();
+        private final java.util.Set<String> activeRunLanes = new java.util.HashSet<>();
 
         RunStatusEventListener(RunStatusCallback callback, CancelledRunGuard cancelledRunGuard) {
             this(callback, cancelledRunGuard, null, null, null);
@@ -353,8 +362,16 @@ public class RunStatusEventBridge {
             return execution == null ? null : execution.getProcessInstanceBusinessKey();
         }
 
+        @PreDestroy
+        public void shutdown() {
+            if (workflowIdLookup instanceof ExecutorService es) {
+                es.close();
+            }
+        }
+
         /**
-         * Reports a run status. A {@code Process_<workflowId>} id is parsed here, on the engine thread.
+         * Reports a run status. A {@code Process_<workflowId>} id is parsed here, on the engine thread;
+         * deferred lookups and subsequent events for the same {@code businessKey} run strictly FIFO.
          */
         private void reportRun(String businessKey, RunStatusCallback.Status status, String detail,
                                boolean logsDurable, String correlationKey, boolean withCorrelation,
@@ -365,15 +382,62 @@ public class RunStatusEventBridge {
                     && workflowIdLookup != null
                     && processDefinitionId != null
                     && !processDefinitionId.isBlank();
-            if (!defer) {
+            if (!defer && !hasPendingRunLane(businessKey)) {
+                deliver(businessKey, status, detail, logsDurable, correlationKey, withCorrelation, cheap);
+                return;
+            }
+            if (workflowIdLookup == null) {
                 deliver(businessKey, status, detail, logsDurable, correlationKey, withCorrelation, cheap);
                 return;
             }
             String definitionId = processDefinitionId;
-            workflowIdLookup.execute(() -> {
-                String resolved = workflowIdFromEngine(definitionId);
+            enqueueForRun(businessKey, () -> {
+                String resolved = defer ? workflowIdFromEngine(definitionId) : cheap;
                 deliver(businessKey, status, detail, logsDurable, correlationKey, withCorrelation, resolved);
             });
+        }
+
+        private boolean hasPendingRunLane(String businessKey) {
+            if (businessKey == null) {
+                return false;
+            }
+            synchronized (runLaneLock) {
+                return activeRunLanes.contains(businessKey);
+            }
+        }
+
+        private void enqueueForRun(String businessKey, Runnable task) {
+            String laneKey = businessKey == null ? "" : businessKey;
+            boolean startWorker = false;
+            synchronized (runLaneLock) {
+                runLanes.computeIfAbsent(laneKey, k -> new ArrayDeque<>()).addLast(task);
+                if (activeRunLanes.add(laneKey)) {
+                    startWorker = true;
+                }
+            }
+            if (startWorker) {
+                workflowIdLookup.execute(() -> drainRunLane(laneKey));
+            }
+        }
+
+        private void drainRunLane(String laneKey) {
+            while (true) {
+                Runnable next;
+                synchronized (runLaneLock) {
+                    ArrayDeque<Runnable> q = runLanes.get(laneKey);
+                    next = q == null ? null : q.pollFirst();
+                    if (next == null) {
+                        runLanes.remove(laneKey);
+                        activeRunLanes.remove(laneKey);
+                        return;
+                    }
+                }
+                try {
+                    next.run();
+                } catch (RuntimeException ex) {
+                    log.warn("run-status bridge: lane task failed run={}: {}", laneKey, ex.toString());
+                }
+            }
         }
 
         private void deliver(String businessKey, RunStatusCallback.Status status, String detail,

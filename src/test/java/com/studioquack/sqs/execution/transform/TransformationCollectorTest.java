@@ -311,6 +311,48 @@ class TransformationCollectorTest {
         assertFalse(shiftSpecHasSource(spec.getJoltSpec(), "conditionExpression"));
     }
 
+    @Test
+    void functionPortTransforms_honorEffectiveLanguageAndPreserveMultiEdgeFanIn() {
+        NodeDto agent = TransformFixtures.simpleNode("agent", "in", "out");
+        NodeDto toolA = TransformFixtures.simpleNode("toolA", "inA", "outA");
+        NodeDto toolB = TransformFixtures.simpleNode("toolB", "inB", "outB");
+
+        EdgeTransformDto reqRow = TransformFixtures.transform("q", "query", "toolA", "inputSchema", null);
+        EdgeTransformDto respRow = TransformFixtures.transform("ans", "result", "agent", "outputSchema", null);
+        EdgeDto e1 = TransformFixtures.edgeWithScript("agent", "toolA", "FUNCTION-tools", "INPUT-inA",
+                new ArrayList<>(List.of(reqRow, respRow)), "target.query = source.q", "python");
+        e1.getData().setScriptContentOutput("target.result = source.ans");
+        e1.getData().setScriptLanguageOutput("python");
+        // Switching back to "jolt" must ignore leftover request/response scripts.
+        e1.getData().setTransformLanguage("jolt");
+
+        EdgeDto e2 = TransformFixtures.edgeWithScript("agent", "toolB", "FUNCTION-tools", "INPUT-inB",
+                new ArrayList<>(List.of(reqRow, respRow)), "target.query = source.q2", "javascript");
+        e2.getData().setScriptContentOutput("target.result = source.ans2");
+        e2.getData().setTransformLanguage("python");
+
+        ExecutionContext ctx = new ExecutionContext();
+        ctx.setWorkflowExecutionId("exec-fn");
+        ctx.setCurrentNodeId("agent");
+        ctx.setCurrentNode(agent);
+        ctx.setNodes(new ArrayList<>(List.of(agent, toolA, toolB)));
+        ctx.setEdges(new ArrayList<>(List.of(e1, e2)));
+        ctx.createCurrentNode();
+
+        var fnMap = collector.collectFunctionPortTransforms(ctx);
+        var tools = fnMap.get("tools");
+        assertNotNull(tools);
+        assertEquals(2, tools.getRequest().size(), "both fan-in edges preserved on request lane");
+        assertEquals("jolt", tools.getRequest().get(0).getKind());
+        assertEquals("script", tools.getRequest().get(1).getKind());
+        assertEquals("python", tools.getRequest().get(1).getLanguage());
+
+        assertEquals(2, tools.getResponse().size(), "both fan-in edges preserved on response lane");
+        assertEquals("jolt", tools.getResponse().get(0).getKind());
+        assertEquals("script", tools.getResponse().get(1).getKind());
+        assertEquals("python", tools.getResponse().get(1).getLanguage());
+    }
+
     private static TransformationSpecDto specBySource(List<TransformationSpecDto> specs, String sourceNodeId) {
         for (TransformationSpecDto spec : specs) {
             if (sourceNodeId.equals(spec.getSourceNodeId())) {

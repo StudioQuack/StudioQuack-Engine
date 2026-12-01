@@ -135,6 +135,26 @@ class StatefulShellCommandHandlersTest {
         assertEquals("{}", out.output());
     }
 
+    @Test
+    void open_refuses_env_mismatch_and_platform_managed_instances() {
+        com.studioquack.sqs.channel.config.SqsChannelProperties ch =
+                new com.studioquack.sqs.channel.config.SqsChannelProperties();
+        ch.setEnvId(ENV);
+        open.setChannelProperties(ch);
+
+        DaemonCommandOutcome envMismatch = open.handle(cmd(StatefulShellOpenCommandHandler.TYPE,
+                "{\"envId\":\"env-wrong\",\"instanceId\":\"" + INSTANCE_ID
+                        + "\",\"sessionId\":\"" + SESSION_ID + "\"}"));
+        assertEquals(DaemonCommandOutcome.STATUS_FAILED, envMismatch.status());
+        assertTrue(envMismatch.error().contains(CommandEnvGuard.ERROR_ENV_MISMATCH));
+
+        DaemonCommandOutcome libRefused = open.handle(cmd(StatefulShellOpenCommandHandler.TYPE,
+                "{\"envId\":\"" + ENV + "\",\"instanceId\":\"sq-builtin-node-library\","
+                        + "\"sessionId\":\"" + SESSION_ID + "\"}"));
+        assertEquals(DaemonCommandOutcome.STATUS_FAILED, libRefused.status());
+        assertTrue(libRefused.error().contains("platform-managed"));
+    }
+
     private static String payloadOpen() {
         return "{\"envId\":\"" + ENV + "\",\"instanceId\":\"" + INSTANCE_ID
                 + "\",\"sessionId\":\"" + SESSION_ID + "\",\"cols\":120,\"rows\":40}";

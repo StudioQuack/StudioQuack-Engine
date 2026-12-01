@@ -5,6 +5,8 @@ import com.studioquack.sqs.sandbox.oci.SandboxNetworks;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Host-side hard refusal of any sandbox argv that lets a workload pick its own network attachment
@@ -12,6 +14,10 @@ import java.util.Set;
  * network.
  */
 public final class SandboxNetworkGuard {
+
+    /** Strict loopback-only port publish: {@code 127.0.0.1:host:container} or {@code [::1]:host:container}. */
+    private static final Pattern LOOPBACK_PUBLISH =
+            Pattern.compile("^(127\\.0\\.0\\.1|\\[::1\\]):(\\d{1,5}):(\\d{1,5})(/(tcp|udp))?$");
 
     /** Networks a {@code podman run} sandbox may attach to. */
     private static final Set<String> RUN_NETWORKS = Set.of(
@@ -37,7 +43,7 @@ public final class SandboxNetworkGuard {
      * SandboxNetworks#BUILD}.
      */
     public static void validate(List<String> argv) {
-        scan(argv, RUN_NETWORKS, "run", -1);
+        scan(argv, RUN_NETWORKS, "run", -1, false);
     }
 
     /**
@@ -47,7 +53,7 @@ public final class SandboxNetworkGuard {
      * internal-namespace leak).
      */
     public static void validate(List<String> argv, int imageIndex) {
-        scan(argv, RUN_NETWORKS, "run", imageIndex);
+        scan(argv, RUN_NETWORKS, "run", imageIndex, false);
     }
 
     /**
@@ -58,7 +64,7 @@ public final class SandboxNetworkGuard {
     public static void validateBuildNetwork(List<String> argv) {
         // A build argv is fully daemon-built (no image positional, no attacker tail), so the
         // DNS-tail check does not apply — builds legitimately carry the daemon's --dns pins.
-        scan(argv, BUILD_NETWORKS, "build", Integer.MAX_VALUE);
+        scan(argv, BUILD_NETWORKS, "build", Integer.MAX_VALUE, false);
     }
 
     /**
@@ -66,7 +72,8 @@ public final class SandboxNetworkGuard {
      * self-hosted macOS/Windows install), containers already start on the default Podman bridge
      * (degraded posture) — and a rootless buildah RUN step cannot join a named netavark network at all
      * ({@code setup network: cannot use networks as rootless}), so the build argv must state NO
-     * network flag and ride the implicit default bridge.
+     * network flag and ride the implicit default bridge while still enforcing all shared pod/share,
+     * port-publish, and tail-zone guards.
      */
     public static void validateBuildNetwork(List<String> argv, boolean degraded) {
         if (!degraded) {
@@ -77,22 +84,11 @@ public final class SandboxNetworkGuard {
             throw new IllegalArgumentException(
                     "refused sandbox build argv: empty argv (fail closed)");
         }
-        for (String tok : argv) {
-            if (tok == null) {
-                continue;
-            }
-            if ("--network".equals(tok) || "--net".equals(tok)
-                    || tok.startsWith("--network=") || tok.startsWith("--net=")) {
-                throw new IllegalArgumentException(
-                        "refused sandbox build argv on a DEGRADED host: " + tok
-                                + " (a rootless build cannot join a named network; the implicit"
-                                + " default bridge must be left unstated)");
-            }
-        }
+        scan(argv, BUILD_NETWORKS, "build", Integer.MAX_VALUE, true);
     }
 
     private static void scan(List<String> argv, Set<String> allowedNetworks, String kind,
-                             int imageIndex) {
+                             int imageIndex, boolean degradedBuild) {
         if (argv == null || argv.isEmpty()) {
             throw new IllegalArgumentException(
                     "refused sandbox " + kind + " argv: missing --network (fail closed; "
@@ -108,12 +104,13 @@ public final class SandboxNetworkGuard {
                 continue;
             }
 
-            // DNS flags are daemon-only: before the image the builder's own pins pass; AT/AFTER the image
-            // boundary every token is workload-controlled, and podman's "last --dns wins" would let a tail
-            // override the pins. Refuse the whole family (space and = forms) there.
+            // DNS and host-mapping flags are daemon-only: before the image the builder's own pins
+            // pass; AT/AFTER the image boundary every token is workload-controlled, and podman's
+            // last-flag precedence would let a tail override the pins or poison /etc/hosts.
             boolean tailZone = imageIndex < 0 || i >= imageIndex;
             if (tailZone && ("--dns".equals(tok) || tok.startsWith("--dns=")
                     || "--dns-opt".equals(tok) || tok.startsWith("--dns-opt=")
+                    || "--dns-option".equals(tok) || tok.startsWith("--dns-option=")
                     || "--dns-search".equals(tok) || tok.startsWith("--dns-search="))) {
                 String flag = tok.contains("=") ? tok.substring(0, tok.indexOf('=')) : tok;
                 throw new IllegalArgumentException(
@@ -121,6 +118,21 @@ public final class SandboxNetworkGuard {
                                 + "(T-17 — the pinned --dns flags sit before the image; a "
                                 + "workload-supplied value would win podman's last-flag "
                                 + "precedence and re-open internal-DNS resolution)");
+            }
+            if (tailZone && ("--add-host".equals(tok) || tok.startsWith("--add-host=")
+                    || "--hosts-file".equals(tok) || tok.startsWith("--hosts-file="))) {
+                String flag = tok.contains("=") ? tok.substring(0, tok.indexOf('=')) : tok;
+                throw new IllegalArgumentException(
+                        "refused " + flag + ": host-file mapping is daemon-owned "
+                                + "(workload tail may not inject --add-host or --hosts-file)");
+            }
+
+            if (degradedBuild && ("--network".equals(tok) || "--net".equals(tok)
+                    || tok.startsWith("--network=") || tok.startsWith("--net="))) {
+                throw new IllegalArgumentException(
+                        "refused sandbox build argv on a DEGRADED host: " + tok
+                                + " (a rootless build cannot join a named network; the implicit"
+                                + " default bridge must be left unstated)");
             }
 
             // Net alias: podman accepts it; refuse so the guard cannot be bypassed by spelling.
@@ -158,12 +170,12 @@ public final class SandboxNetworkGuard {
             }
 
             // Port publishing: only loopback-pinned daemon-managed publishes.
-            if ("-P".equals(tok) || "--publish-all".equals(tok)) {
+            if ("--publish-all".equals(tok) || tok.startsWith("--publish-all=")) {
                 throw new IllegalArgumentException(
                         "refused " + tok + ": publish-all is never permitted "
                                 + "(D90 — internet is outbound-only)");
             }
-            if ("-p".equals(tok) || "--publish".equals(tok)) {
+            if ("--publish".equals(tok)) {
                 if (i + 1 >= argv.size()) {
                     throw new IllegalArgumentException(
                             "refused " + tok + " with no value (fail closed)");
@@ -171,12 +183,45 @@ public final class SandboxNetworkGuard {
                 refuseIfForbiddenPublish(argv.get(++i));
                 continue;
             }
-            if (tok.startsWith("-p=") || tok.startsWith("--publish=")) {
-                int eq = tok.indexOf('=');
-                refuseIfForbiddenPublish(tok.substring(eq + 1));
+            if (tok.startsWith("--publish=")) {
+                refuseIfForbiddenPublish(tok.substring("--publish=".length()));
+                continue;
+            }
+            // Short flags (including clustered booleans like -dP/-dp and attached values like -p8080:80).
+            if (tok.length() >= 2 && tok.charAt(0) == '-' && tok.charAt(1) != '-') {
+                for (int k = 1; k < tok.length(); k++) {
+                    char ch = tok.charAt(k);
+                    if (ch == '=') {
+                        break;
+                    }
+                    if (ch == 'P') {
+                        throw new IllegalArgumentException(
+                                "refused " + tok + ": publish-all is never permitted "
+                                        + "(D90 — internet is outbound-only)");
+                    }
+                    if (ch == 'p') {
+                        String spec;
+                        if (k + 1 == tok.length()) {
+                            if (i + 1 >= argv.size()) {
+                                throw new IllegalArgumentException(
+                                        "refused " + tok + " with no value (fail closed)");
+                            }
+                            spec = argv.get(++i);
+                        } else if (tok.charAt(k + 1) == '=') {
+                            spec = tok.substring(k + 2);
+                        } else {
+                            spec = tok.substring(k + 1);
+                        }
+                        refuseIfForbiddenPublish(spec);
+                        break;
+                    }
+                }
             }
         }
 
+        if (degradedBuild) {
+            return;
+        }
         if (networkCount == 0) {
             throw new IllegalArgumentException(
                     "refused sandbox " + kind + " argv: missing --network (fail closed; "
@@ -221,12 +266,20 @@ public final class SandboxNetworkGuard {
     }
 
     private static void refuseIfForbiddenPublish(String value) {
-        if (value != null && value.startsWith("127.0.0.1:")) {
-            return;
+        if (value != null) {
+            Matcher m = LOOPBACK_PUBLISH.matcher(value);
+            if (m.matches()) {
+                int hostPort = Integer.parseInt(m.group(2));
+                int containerPort = Integer.parseInt(m.group(3));
+                if (hostPort >= 1 && hostPort <= 65535 && containerPort >= 1 && containerPort <= 65535) {
+                    return;
+                }
+            }
         }
         String shown = value == null ? "<null>" : value;
         throw new IllegalArgumentException(
                 "refused port publish " + shown + ": only loopback-pinned publishes "
-                        + "(127.0.0.1:host:container) are permitted (D90 — internet is outbound-only)");
+                        + "(127.0.0.1:host:container or [::1]:host:container) are permitted "
+                        + "(D90 — internet is outbound-only)");
     }
 }

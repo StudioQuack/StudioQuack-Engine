@@ -18,26 +18,43 @@ _sq_json_escape() {
   _sq_e=${_sq_e//$'\n'/\\n}
   _sq_e=${_sq_e//$'\r'/\\r}
   _sq_e=${_sq_e//$'\t'/\\t}
-  echo "$_sq_e"
+  _sq_e=${_sq_e//$'\b'/\\b}
+  _sq_e=${_sq_e//$'\f'/\\f}
+  cat <<< "$_sq_e"
 }
 
 # _sq_emit <json-object> — write one structured event marker the daemon parses off stdout.
-_sq_emit() { echo "sqEvent:::$1"; }
+_sq_emit() { cat <<< "sqEvent:::$1"; }
 
 # sq_log <message> [level]
 sq_log() {
   _sq_emit "{\"kind\":\"log\",\"level\":\"$(_sq_json_escape "${2:-info}")\",\"message\":\"$(_sq_json_escape "$1")\"}"
 }
 
-# sq_metric <name> <value> — value is emitted raw so it stays a JSON number.
+# sq_metric <name> <value> — numeric/boolean/null values stay raw JSON scalars; arbitrary text is safely quoted.
 sq_metric() {
-  _sq_emit "{\"kind\":\"metric\",\"name\":\"$(_sq_json_escape "$1")\",\"value\":$2}"
+  local _sq_mval="${2:-null}"
+  local _sq_num_re='^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$'
+  if [[ "$_sq_mval" =~ $_sq_num_re ]] || [[ "$_sq_mval" == "true" ]] || [[ "$_sq_mval" == "false" ]] || [[ "$_sq_mval" == "null" ]]; then
+    _sq_emit "{\"kind\":\"metric\",\"name\":\"$(_sq_json_escape "$1")\",\"value\":$_sq_mval}"
+  else
+    _sq_emit "{\"kind\":\"metric\",\"name\":\"$(_sq_json_escape "$1")\",\"value\":\"$(_sq_json_escape "$_sq_mval")\"}"
+  fi
 }
 
-# sq_return_result <port> <value> — record one per-port output. This marker is the authoritative
-# result channel and its shape is parsed by the daemon; do not change it.
+# sq_return_result <port> <value> — record one per-port output. Single-line values stay raw;
+# multiline values (or values prefixed with sqJsonStr:) are JSON-string framed on a single line.
 sq_return_result() {
-  echo "portValue:$1:::result:$2"
+  local _sq_port="$1" _sq_val="${2:-}"
+  if [ -z "$_sq_port" ] || [[ "$_sq_port" == *$'\n'* ]] || [[ "$_sq_port" == *$'\r'* ]] || [[ "$_sq_port" == *":::result:"* ]]; then
+    echo "sq_return_result: invalid port name" >&2
+    return 1
+  fi
+  if [[ "$_sq_val" == *$'\n'* ]] || [[ "$_sq_val" == *$'\r'* ]] || [[ "$_sq_val" == sqJsonStr:* ]]; then
+    cat <<< "portValue:${_sq_port}:::result:sqJsonStr:\"$(_sq_json_escape "$_sq_val")\""
+  else
+    cat <<< "portValue:${_sq_port}:::result:${_sq_val}"
+  fi
 }
 
 # A failing bash node must NOT print an error as a port value — the next node would consume it as

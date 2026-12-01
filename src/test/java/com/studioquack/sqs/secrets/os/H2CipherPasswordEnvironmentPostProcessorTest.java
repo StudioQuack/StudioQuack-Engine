@@ -9,6 +9,7 @@ import java.nio.file.Path;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -78,5 +79,20 @@ class H2CipherPasswordEnvironmentPostProcessorTest {
 
         assertEquals("preFile preUser", env.getProperty("spring.datasource.password"),
                 "an existing two-token password is left untouched");
+    }
+
+    @Test
+    void fails_closed_when_cipher_url_has_unavailable_or_throwing_secret_manager(@TempDir Path tmp) {
+        H2CipherPasswordEnvironmentPostProcessor unavailableEpp =
+                new H2CipherPasswordEnvironmentPostProcessor(props -> new UnavailableSecretManager());
+        assertThrows(IllegalStateException.class,
+                () -> unavailableEpp.postProcessEnvironment(cipherEnv(tmp), null));
+
+        H2CipherPasswordEnvironmentPostProcessor throwingEpp =
+                new H2CipherPasswordEnvironmentPostProcessor(props -> {
+                    throw new SecretStoreUnavailableException("locked");
+                });
+        assertThrows(IllegalStateException.class,
+                () -> throwingEpp.postProcessEnvironment(cipherEnv(tmp), null));
     }
 }

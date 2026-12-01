@@ -58,10 +58,13 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
     private final com.studioquack.sqs.runtime.DispatchCancellationRegistry dispatchCancellationRegistry;
     private final long defaultWallMs;
     private final double maxCpus;
+    private final double defaultWarmCpus;
+    private final int defaultWarmMemoryMb;
     private final String depCacheRoot;
     private final String callerEnvId;
     private final String egressProxyUrl;
     private final String egressNoProxy;
+    private volatile boolean egressProxyFailClosed;
     /**
      * Advisory egress-proxy health. Null only in tests built without one: a null probe keeps the
      * legacy always-inject behaviour so pre-gate tests stay unchanged.
@@ -123,10 +126,14 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
         // An agent parked on a long LLM wait can raise the env or set 0 to restore unbounded.
         this.defaultWallMs = environment.getProperty("sqs.sandbox.default-wall-ms", Long.class, 86_400_000L);
         this.maxCpus = environment.getProperty("sqs.sandbox.max-cpus", Double.class, 1.0);
+        this.defaultWarmCpus = environment.getProperty("sqs.sandbox.warmpool.default-cpus", Double.class, 0.0);
+        this.defaultWarmMemoryMb = environment.getProperty("sqs.sandbox.warmpool.default-memory-mb", Integer.class, 0);
         this.depCacheRoot = environment.getProperty("sqs.sandbox.dep-cache-root", "");
         this.callerEnvId = environment.getProperty("sqs.env-id", "");
         this.egressProxyUrl = environment.getProperty("sqs.sandbox.egress-proxy.url", "").trim();
         this.egressNoProxy = environment.getProperty("sqs.sandbox.egress-proxy.no-proxy", "").trim();
+        this.egressProxyFailClosed = environment.getProperty(
+                "sqs.sandbox.egress-proxy.fail-closed", Boolean.class, false);
         // Step 3 — same helper-broker config keys OciWarmer reads, so a cold job gets the identical broker
         // posture (enabled/timeout) a warm slot would have. HelperRouter is null on a mock/test double
         // that never stubs it; ColdContainerLauncher treats that the same as "broker disabled".
@@ -141,6 +148,11 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
                         environment.getProperty(
                                 com.studioquack.sqs.sandbox.egress.SandboxDns.CONFIG_KEY,
                                 com.studioquack.sqs.sandbox.egress.SandboxDns.DEFAULT_SERVERS)));
+    }
+
+    @org.springframework.beans.factory.annotation.Value("${sqs.sandbox.egress-proxy.fail-closed:false}")
+    void setEgressProxyFailClosed(boolean egressProxyFailClosed) {
+        this.egressProxyFailClosed = egressProxyFailClosed;
     }
 
     @Override
@@ -209,6 +221,16 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
                 log.debug("sandbox.egress.degraded reason={}", readiness.reason());
             }
         }
+        if (resolvedEgress != EgressPolicy.NONE && egressProxyFailClosed
+                && !egressProxyUrl.isBlank()
+                && egressProxyProbe != null && !egressProxyProbe.shouldInject()) {
+            egressProxyProbe.noteInjectionSkipped();
+            String reason = egressProxyProbe.snapshot().reason();
+            return SandboxJobResponse.failure(-1, "", "sandbox egress proxy unavailable",
+                    Map.of(), SandboxJobResponse.ERROR_SANDBOX_FAILED,
+                    "sandbox egress proxy unavailable (" + reason + ") with fail-closed=true",
+                    elapsedMs(start), null, SandboxJobResponse.FailureKind.INFRA);
+        }
 
         String helperToken = null;
         WarmSlot slot = null;
@@ -227,11 +249,16 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
                 dispatchCancellationRegistry.bindHelperRevoke(job.jobId(), () -> helperRouter.revoke(token));
             }
             long acquireStart = System.nanoTime();
-            // Image-keyed acquire: entrypoint mode passes the JOB's caps (used only when the image has no
-            // registered warm-target caps — the pool's registered caps win); language mode passes null (shared
-            // language slots stay as today). A null language is legal in entrypoint mode (build-mode node, no
-            // templateScript) — the pool key is the image.
-            slot = warmPool.acquire(image, lang == null ? null : lang.wire(), entrypointMode ? jobCaps(job) : null).orElse(null);
+            // Posture-gated acquire: only acquire from the warm pool when resolvedEgress, isolationTier,
+            // and resource caps match the warm slot posture; otherwise launch a cold container configured
+            // with this job's exact isolation tier, network, and cgroup/tmpfs caps.
+            if (canAcquireFromWarmPool(job, image, resolvedEgress)) {
+                String langWire = lang == null ? null : lang.wire();
+                WarmTargetEntry.Caps acquireCaps = entrypointMode ? jobCaps(job) : null;
+                slot = resolvedEgress == EgressPolicy.NONE
+                        ? warmPool.acquire(image, langWire, acquireCaps, EgressPolicy.NONE).orElse(null)
+                        : warmPool.acquire(image, langWire, acquireCaps).orElse(null);
+            }
             long warmAcquireMs = elapsedMs(acquireStart);
             boolean warm = slot != null && slot.hasContainer();
 
@@ -499,6 +526,37 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
                 deadlineFor(job.limits()).toMillis(), entrypointMode);
     }
 
+    private boolean canAcquireFromWarmPool(SandboxJobRequest job, String image, EgressPolicy resolvedEgress) {
+        if (warmPool == null) {
+            return false;
+        }
+        if (resolvedEgress != EgressPolicy.OPEN && resolvedEgress != EgressPolicy.NONE) {
+            return false;
+        }
+        IsolationTier effectiveTier = runtime.resolveEffective(job.isolationTier());
+        IsolationTier poolDefaultTier = runtime.resolveEffective(null);
+        if (!java.util.Objects.equals(effectiveTier, poolDefaultTier)) {
+            return false;
+        }
+        WarmTargetEntry.Caps registered = warmPool.capsFor(image);
+        double poolCpus = (registered != null && registered.cpusOrZero() > 0)
+                ? registered.cpusOrZero() : defaultWarmCpus;
+        int poolRamMb = (registered != null && registered.ramMbOrZero() > 0)
+                ? registered.ramMbOrZero() : defaultWarmMemoryMb;
+        int poolDiskMb = (registered != null && registered.diskMbOrZero() > 0)
+                ? registered.diskMbOrZero() : 0;
+        if (job.cpus() > 0 && Double.compare(job.cpus(), poolCpus) != 0) {
+            return false;
+        }
+        if (job.limits().ramMb() > 0 && job.limits().ramMb() != poolRamMb) {
+            return false;
+        }
+        if (job.diskMb() > 0 && job.diskMb() != poolDiskMb) {
+            return false;
+        }
+        return true;
+    }
+
     /**
      * Job-supplied caps for an entrypoint-image warm acquire. Null when every dimension is unset
      * ({@code <= 0}) so the pool keeps its registered / uncapped posture; otherwise each positive
@@ -586,6 +644,22 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
     private Map<String, String> containerEnv(SandboxJobRequest job, String helperToken, SandboxLanguage lang,
                                              WarmSlot slot) {
         Map<String, String> env = new LinkedHashMap<>();
+        // Apply user/job environment variables FIRST, filtering out reserved platform prefixes
+        // and syntactically invalid keys, then stamp daemon-owned variables LAST so user env
+        // cannot clobber helper sockets, bearers, import paths, or egress proxy controls.
+        if (job.env() != null) {
+            for (Map.Entry<String, String> e : job.env().entrySet()) {
+                String k = e.getKey();
+                if (!com.studioquack.sqs.sandbox.runtime.ContainerEnv.isValidKey(k)) {
+                    continue;
+                }
+                String upper = k.toUpperCase(java.util.Locale.ROOT);
+                if (upper.startsWith("SQ_HELPER_") || upper.startsWith("SQVM_")) {
+                    continue;
+                }
+                env.put(k, e.getValue() == null ? "" : e.getValue());
+            }
+        }
         if (helperToken != null) {
             // Router is in-JVM and always up — bearer injection is unconditional when a token exists.
             env.put("SQ_HELPER_BEARER", helperToken);
@@ -603,20 +677,18 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
         } else if (!callerEnvId.isBlank()) {
             env.put("SQ_HELPER_CALLER_ENV_ID", callerEnvId);
         }
-        // Make the RO-mounted shared dep cache importable (Go the control plane parity). Without
+        // Make the RO-mounted shared dep cache importable (control plane parity). Without
         // PYTHONPATH / NODE_PATH the interpreter can't see /opt/sq/deps/<bucket>, so scripts fail to
         // import pre-installed packages (and appear to need a re-install).
         applyDepImportEnv(env, lang);
-        if (job.env() != null) {
-            env.putAll(job.env());
-        }
         // Context delivery for entrypoint images; the helper env (SQ_HELPER_SOCKET + bearers) is
         // unchanged.
         if (slot != null && slot.isEntrypointImage()
                 && job.contextBase64() != null && !job.contextBase64().isBlank()) {
             env.put("SQ_CONTEXT", job.contextBase64());
         }
-        applyEgressProxyEnv(env);
+        boolean networked = (job.egress() == null ? EgressPolicy.DEFAULT : job.egress()) != EgressPolicy.NONE;
+        applyEgressProxyEnv(env, networked);
         return env;
     }
 
@@ -625,12 +697,16 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
      * this host's real IP. Applied AFTER {@code job.env()} on purpose: the proxy is a platform
      * control, so a job-supplied variable must not be able to unset it.
      */
-    private void applyEgressProxyEnv(Map<String, String> env) {
+    private void applyEgressProxyEnv(Map<String, String> env, boolean networked) {
         if (egressProxyUrl.isBlank()) {
             return;
         }
         if (egressProxyProbe != null && !egressProxyProbe.shouldInject()) {
             egressProxyProbe.noteInjectionSkipped();
+            if (egressProxyFailClosed && networked) {
+                throw new IllegalStateException("sandbox egress proxy unavailable ("
+                        + egressProxyProbe.snapshot().reason() + ") with fail-closed=true");
+            }
             log.debug("sandbox.egress.proxy: DOWN ({}) — dispatching with direct egress, "
                     + "no proxy env injected", egressProxyProbe.snapshot().reason());
             return;
@@ -850,11 +926,16 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
         }
         HelperJob job = found.get();
         for (Map<String, Object> event : events) {
-            Map<String, Object> entry = new LinkedHashMap<>(event);
-            Object kind = entry.remove("kind");
-            if (kind instanceof String throwKind && helperRouter.foldStdoutEvent(job, throwKind, entry)) {
+            Map<String, Object> rawEntry = new LinkedHashMap<>(event);
+            Object kind = rawEntry.remove("kind");
+            if (kind instanceof String throwKind && helperRouter.foldStdoutEvent(job, throwKind, rawEntry)) {
                 continue;
             }
+            Object scrubbed = redactor == null ? rawEntry : redactor.redactTree(rawEntry, job.secretLiterals());
+            @SuppressWarnings("unchecked")
+            Map<String, Object> entry = scrubbed instanceof Map<?, ?> m
+                    ? new LinkedHashMap<>((Map<String, Object>) m)
+                    : rawEntry;
             entry.putIfAbsent("at", java.time.format.DateTimeFormatter.ISO_INSTANT
                     .format(java.time.Instant.now()));
             if ("metric".equals(kind)) {

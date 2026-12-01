@@ -61,7 +61,9 @@ public final class SandboxLogIoRedactor {
         // Output: schema-filter may have emptied {@code value} while {@code unfilteredValue}
         // still holds what the node produced. Input: {@code value} is already post-transform,
         // and the inherited producer envelope is dropped rather than shipped alongside it.
-        Object projected = side == IoLane.OUTPUT ? projectUnfilteredIo(payload) : stripUnfilteredIo(payload);
+        Object projected = sanitizeRawByteArrays(
+                side == IoLane.OUTPUT ? projectUnfilteredIo(payload) : stripUnfilteredIo(payload),
+                newIdentitySet());
         try {
             Object copy = objectMapper.convertValue(projected, Object.class);
             stripDataFields(copy);
@@ -175,7 +177,7 @@ public final class SandboxLogIoRedactor {
             return node;
         }
         if (node instanceof byte[] bytes) {
-            return bytes.clone();
+            return "[omitted-bytes:" + bytes.length + "]";
         }
         if (!seen.add(node)) {
             return truncatedMarker(0);
@@ -312,6 +314,56 @@ public final class SandboxLogIoRedactor {
                 stripDataFields(element);
             }
         }
+    }
+
+    private static Object sanitizeRawByteArrays(Object node, Set<Object> seen) {
+        if (node == null) {
+            return null;
+        }
+        if (node instanceof byte[] bytes) {
+            return "[omitted-bytes:" + bytes.length + "]";
+        }
+        if (node instanceof String || node instanceof Number || node instanceof Boolean || node instanceof Character) {
+            return node;
+        }
+        if (!seen.add(node)) {
+            return node;
+        }
+        if (node instanceof InOutValueDto io) {
+            Object val = io.getValue();
+            Object sanitized = sanitizeRawByteArrays(val, seen);
+            if (sanitized != val) {
+                InOutValueDto copy = io.clone();
+                copy.setValue(sanitized);
+                return copy;
+            }
+            return io;
+        }
+        if (node instanceof Map<?, ?> map) {
+            boolean changed = false;
+            Map<Object, Object> copy = new LinkedHashMap<>(map.size());
+            for (Map.Entry<?, ?> e : map.entrySet()) {
+                Object sv = sanitizeRawByteArrays(e.getValue(), seen);
+                if (sv != e.getValue()) {
+                    changed = true;
+                }
+                copy.put(e.getKey(), sv);
+            }
+            return changed ? copy : map;
+        }
+        if (node instanceof List<?> list) {
+            boolean changed = false;
+            List<Object> copy = new ArrayList<>(list.size());
+            for (Object item : list) {
+                Object si = sanitizeRawByteArrays(item, seen);
+                if (si != item) {
+                    changed = true;
+                }
+                copy.add(si);
+            }
+            return changed ? copy : list;
+        }
+        return node;
     }
 
     private static Set<Object> newIdentitySet() {

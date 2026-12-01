@@ -2612,4 +2612,56 @@ class BpmnGenerationServiceTest {
         assertTrue(ex.getMessage().contains("cancel.end.event"),
                 "the failure names the unsupported type; msg=" + ex.getMessage());
     }
+
+    @Test
+    void colliding_sanitized_error_end_codes_receive_distinct_errorRef_ids_and_keep_runtime_codes() {
+        NodeDto s1 = node("s1", "start.event", null);
+        NodeDto gw = node("gw1", "exclusive.gateway", null, "gateway");
+        NodeDto errDash = node("err1", "error.end.event", null, "end");
+        ParameterDto c1 = new ParameterDto();
+        c1.setShortCode("code");
+        c1.setValue("HTTP-400");
+        errDash.getData().setConfigurationParameters(List.of(c1));
+
+        NodeDto errColon = node("err2", "error.end.event", null, "end");
+        ParameterDto c2 = new ParameterDto();
+        c2.setShortCode("code");
+        c2.setValue("HTTP:400");
+        errColon.getData().setConfigurationParameters(List.of(c2));
+
+        EdgeDto eGw1 = edge("gw1", "err1");
+        EdgeDataDto d1 = new EdgeDataDto();
+        d1.setCondition("true");
+        eGw1.setData(d1);
+
+        EdgeDto eGw2 = edge("gw1", "err2");
+        EdgeDataDto d2 = new EdgeDataDto();
+        d2.setIsDefaultFlow(true);
+        eGw2.setData(d2);
+
+        String xml = newService().generateBpmnXml("wfErrCollide", "Err Collide",
+                List.of(s1, gw, errDash, errColon),
+                List.of(edge("s1", "gw1"), eGw1, eGw2));
+
+        assertTrue(xml.contains("errorCode=\"HTTP-400\""), "first runtime errorCode preserved; xml=" + xml);
+        assertTrue(xml.contains("errorCode=\"HTTP:400\""), "second runtime errorCode preserved; xml=" + xml);
+        assertDeployableBpmn(xml);
+    }
+
+    @Test
+    void gateway_juel_single_quoted_target_escapes_backslash_quote_crlf_and_strips_nul() {
+        NodeDto s1 = node("s1", "start.event", null);
+        NodeDto gw = node("gw1", "exclusive.gateway", null, "gateway");
+        NodeDto tgt = node("t\\a'b\r\n\0c", "end.event", null, "end");
+        EdgeDto eGw = edge("gw1", "t\\a'b\r\n\0c");
+        EdgeDataDto d = new EdgeDataDto();
+        d.setCondition("$(wf.flag) == true");
+        eGw.setData(d);
+
+        String xml = newService().generateBpmnXml("wfJuelEsc", "JUEL Esc",
+                List.of(s1, gw, tgt),
+                List.of(edge("s1", "gw1"), eGw));
+        assertTrue(xml.contains("== 't\\\\a\\'bc'}"), "escaped JUEL target literal; xml=" + xml);
+        assertFalse(xml.contains("\0"));
+    }
 }

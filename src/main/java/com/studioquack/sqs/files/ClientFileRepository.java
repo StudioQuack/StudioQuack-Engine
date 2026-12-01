@@ -16,8 +16,19 @@ public interface ClientFileRepository extends JpaRepository<ClientFileEntity, St
 
     List<ClientFileEntity> findByScopeAndScopeKey(String scope, String scopeKey);
 
+    @Query("select f.id from ClientFileEntity f where f.scope = :scope and f.scopeKey = :scopeKey")
+    List<String> findIdsByScopeAndScopeKey(@Param("scope") String scope, @Param("scopeKey") String scopeKey);
+
+    @Query("select f.id from ClientFileEntity f where f.scope = :scope and f.scopeKey in :scopeKeys")
+    List<String> findIdsByScopeAndScopeKeyIn(@Param("scope") String scope, @Param("scopeKeys") Collection<String> scopeKeys);
+
+    @Query("select f.id from ClientFileEntity f where f.createdAt < :cutoff")
+    List<String> findIdsByCreatedAtBefore(@Param("cutoff") OffsetDateTime cutoff);
+
     /** Reclaims everything for one run, or one workflow's superseded deployment. */
-    long deleteByScopeAndScopeKey(String scope, String scopeKey);
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("delete from ClientFileEntity f where f.scope = :scope and f.scopeKey = :scopeKey")
+    int deleteByScopeAndScopeKey(@Param("scope") String scope, @Param("scopeKey") String scopeKey);
 
     /**
      * Bulk SQL delete for RUN-scoped files alongside terminated-run log purges.
@@ -29,5 +40,7 @@ public interface ClientFileRepository extends JpaRepository<ClientFileEntity, St
     int deleteByScopeAndScopeKeyIn(@Param("scope") String scope, @Param("scopeKeys") Collection<String> scopeKeys);
 
     /** Backstop sweep for rows whose owning run never reported a terminal state. */
-    long deleteByCreatedAtBefore(OffsetDateTime cutoff);
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("delete from ClientFileEntity f where f.createdAt < :cutoff")
+    int deleteByCreatedAtBefore(@Param("cutoff") OffsetDateTime cutoff);
 }

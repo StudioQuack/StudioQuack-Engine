@@ -60,5 +60,18 @@ class ReleaseHttpClientTest {
                 URI.create("https://api.example.com/releases/client/sqs/linux/x.jar"), Duration.ofSeconds(5)).build();
         assertFalse(anonymous.headers().firstValue(ReleaseHttpClient.ENV_ID_HEADER).isPresent(),
                 "self-hosted artifacts stay anonymous");
+
+        ReleaseHttpClient pinnedOrigin = ReleaseHttpClient.forTests(
+                props, HttpClient.newHttpClient(), "https://api.example.com");
+        var foreignOrigin = pinnedOrigin.get(
+                URI.create("https://cdn.other.example/releases/client/sqs-pro/linux/x.jar"),
+                Duration.ofSeconds(5)).build();
+        assertFalse(foreignOrigin.headers().firstValue("Authorization").isPresent(),
+                "credentials must never attach to an origin other than sqs.backend.base-url");
+        var plainHttp = pinnedOrigin.get(
+                URI.create("http://api.example.com/releases/client/sqs-pro/linux/x.jar"),
+                Duration.ofSeconds(5)).build();
+        assertFalse(plainHttp.headers().firstValue("Authorization").isPresent(),
+                "credentials must never attach to plain http://");
     }
 }

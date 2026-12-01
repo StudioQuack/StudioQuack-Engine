@@ -61,11 +61,10 @@ public class H2CipherPasswordEnvironmentPostProcessor implements EnvironmentPost
                     .orElseGet(OsSecretManagerProperties::new);
 
             OsSecretManager mgr = secretManagerFactory.apply(osProps);
-            if (!mgr.available()) {
-                log.warn("H2 datasource requests CIPHER=AES but no OS secret manager is available to "
-                        + "custody the file password. Either install the platform secret tool or remove "
-                        + "CIPHER=AES from spring.datasource.url. Leaving the password untouched.");
-                return;
+            if (mgr == null || !mgr.available()) {
+                throw new IllegalStateException(
+                        "Failed to resolve H2 CIPHER password from OS secret manager: backend '"
+                                + (mgr == null ? "null" : mgr.name()) + "' is not available");
             }
 
             String filePw = getOrCreate(mgr, service(osProps, H2_FILE_PURPOSE), osProps.getAccount());
@@ -78,10 +77,10 @@ public class H2CipherPasswordEnvironmentPostProcessor implements EnvironmentPost
             environment.getPropertySources().addFirst(new MapPropertySource(PROPERTY_SOURCE_NAME, injected));
             log.info("H2 at-rest encryption ENABLED (CIPHER=AES); file password sourced from OS secret "
                     + "manager '{}'.", mgr.name());
+        } catch (IllegalStateException e) {
+            throw e;
         } catch (Throwable t) {
-            // Never fail the boot from here — degrade to the operator-configured password.
-            log.warn("H2 cipher password wiring skipped ({}). spring.datasource.password left as-is.",
-                    t.getMessage());
+            throw new IllegalStateException("Failed to resolve H2 CIPHER password from OS secret manager", t);
         }
     }
 

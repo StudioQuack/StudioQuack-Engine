@@ -6,11 +6,13 @@ import com.studioquack.common.dto.flow.ConversationFileRefDto;
 import com.studioquack.sqs.status.ConversationOutputCallback;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -86,29 +88,47 @@ public class ConversationStore {
         return (int) repository.countByConversationId(conversationId);
     }
 
-    /** The conversation in order — the Duckbot start node's view of "what has been said". */
+    public static final String ERROR_USER_ID_REQUIRED = "Error_UserIdRequired";
+    public static final int DEFAULT_USER_HISTORY_LIMIT = 500;
+    public static final int MAX_INTERNAL_HISTORY_TURNS = 1000;
+
+    /** The conversation in order — the Duckbot start node's view of "what has been said" (bounded). */
     @Transactional(readOnly = true)
     public List<ConversationMessageEntity> history(String conversationId) {
         if (conversationId == null || conversationId.isBlank()) {
             return List.of();
         }
-        return repository.findByConversationIdOrderByCreatedAtAsc(conversationId);
+        List<ConversationMessageEntity> latestDesc = repository.findByConversationIdOrderByCreatedAtDesc(
+                conversationId, PageRequest.of(0, MAX_INTERNAL_HISTORY_TURNS));
+        if (latestDesc == null || latestDesc.isEmpty()) {
+            return repository.findByConversationIdOrderByCreatedAtAsc(conversationId);
+        }
+        List<ConversationMessageEntity> chronological = new ArrayList<>(latestDesc);
+        Collections.reverse(chronological);
+        return chronological;
     }
 
     /**
-     * For requests originating from a person, as opposed to the engine reading its own run's thread. A
-     * conversation id behaves like a bearer token and this store holds the only copy, so ownership is
-     * re-checked here rather than trusted from the caller.
+     * Scoped user history read (fail-closed on blank {@code userId}, bounded at {@code <= 500} turns).
      */
     @Transactional(readOnly = true)
     public List<ConversationMessageEntity> historyForUser(String conversationId, String userId) {
+        return historyForUser(conversationId, userId, DEFAULT_USER_HISTORY_LIMIT);
+    }
+
+    @Transactional(readOnly = true)
+    public List<ConversationMessageEntity> historyForUser(String conversationId, String userId, int limit) {
+        if (userId == null || userId.isBlank()) {
+            throw new IllegalArgumentException(ERROR_USER_ID_REQUIRED);
+        }
         if (conversationId == null || conversationId.isBlank()) {
             return List.of();
         }
-        if (userId == null || userId.isBlank()) {
-            return history(conversationId);
-        }
-        return repository.findByConversationIdAndUserIdOrderByCreatedAtAsc(conversationId, userId);
+        int boundedLimit = limit <= 0
+                ? DEFAULT_USER_HISTORY_LIMIT
+                : Math.min(limit, DEFAULT_USER_HISTORY_LIMIT);
+        return repository.findByConversationIdAndUserIdOrderByCreatedAtAsc(
+                conversationId, userId.trim(), PageRequest.of(0, boundedLimit));
     }
 
     /** Attachments of a stored message, or an empty list when it had none / the JSON is unreadable. */
@@ -154,6 +174,12 @@ public class ConversationStore {
     @Transactional
     public int supersedeTurn(String conversationId, String messageKey, int turnOrdinal,
                              String previousPrompt, boolean dropLaterUserTurns) {
+        return supersedeTurn(conversationId, null, messageKey, turnOrdinal, previousPrompt, dropLaterUserTurns);
+    }
+
+    @Transactional
+    public int supersedeTurn(String conversationId, String userId, String messageKey, int turnOrdinal,
+                             String previousPrompt, boolean dropLaterUserTurns) {
         if (conversationId == null || conversationId.isBlank() || turnOrdinal < 1 || previousPrompt == null) {
             return 0;
         }
@@ -173,8 +199,15 @@ public class ConversationStore {
                     conversationId, start < 0 ? "turn-not-found" : "content-drift");
             return 0;
         }
+        ConversationMessageEntity targetTurn = thread.get(start);
+        if (userId != null && !userId.isBlank()
+                && targetTurn.getUserId() != null && !targetTurn.getUserId().isBlank()
+                && !userId.trim().equals(targetTurn.getUserId().trim())) {
+            log.warn("conversation.supersede skipped conversationId={} reason=user-mismatch", conversationId);
+            return 0;
+        }
         List<ConversationMessageEntity> superseded = new ArrayList<>();
-        superseded.add(thread.get(start));
+        superseded.add(targetTurn);
         for (int i = start + 1; i < thread.size(); i++) {
             ConversationMessageEntity row = thread.get(i);
             if (dropLaterUserTurns || !"user".equals(row.getRole())) {
@@ -186,26 +219,31 @@ public class ConversationStore {
         return superseded.size();
     }
 
-    /** User deleted the conversation in the Duckbot modal. @return rows removed. */
+    /** Internal/admin deletion of an entire conversation by id. @return rows removed. */
     @Transactional
     public long deleteConversation(String conversationId) {
-        return deleteConversationForUser(conversationId, null);
-    }
-
-    /**
-     * Deletes a conversation, refusing to touch one that belongs to someone else when {@code userId}
-     * is supplied. A blank user is the unscoped engine/admin path.
-     */
-    @Transactional
-    public long deleteConversationForUser(String conversationId, String userId) {
         if (conversationId == null || conversationId.isBlank()) {
             return 0;
         }
-        long removed = (userId == null || userId.isBlank())
-                ? repository.deleteByConversationId(conversationId)
-                : repository.deleteByConversationIdAndUserId(conversationId, userId);
-        log.info("conversation.deleted conversationId={} messages={} scoped={}",
-                conversationId, removed, userId != null && !userId.isBlank());
+        long removed = repository.deleteByConversationId(conversationId);
+        log.info("conversation.deleted conversationId={} messages={} scoped=false", conversationId, removed);
+        return removed;
+    }
+
+    /**
+     * Deletes a user's conversation, failing closed when {@code userId} is blank so missing caller
+     * identity can never fall back to an unscoped thread wipe.
+     */
+    @Transactional
+    public long deleteConversationForUser(String conversationId, String userId) {
+        if (userId == null || userId.isBlank()) {
+            throw new IllegalArgumentException(ERROR_USER_ID_REQUIRED);
+        }
+        if (conversationId == null || conversationId.isBlank()) {
+            return 0;
+        }
+        long removed = repository.deleteByConversationIdAndUserId(conversationId, userId.trim());
+        log.info("conversation.deleted conversationId={} messages={} scoped=true", conversationId, removed);
         return removed;
     }
 

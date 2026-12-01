@@ -2,29 +2,50 @@ package com.studioquack.sqs.runtime;
 
 import com.studioquack.sqs.aimodel.LlmStreamCancellationRegistry;
 import com.studioquack.sqs.engine.SqsEngine;
-import lombok.RequiredArgsConstructor;
 import org.activiti.engine.runtime.ProcessInstance;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
+
+import java.util.HashSet;
+import java.util.Set;
 
 /**
  * Kills one run on this engine: marks it cancelled so late logs and statuses from its in-flight
- * nodes are suppressed, aborts its LLM streams, reaps its sandbox dispatches and deletes the
- * process instance. The engine's {@code PROCESS_CANCELLED} then reports the run CANCELED to the
- * control plane; history keeps it. Used by the control plane's {@code cancel-instance} and by an
- * in-place update, which kills the runs still working when it hands over.
- *
- * <p>Idempotent: a run that is already gone answers {@code terminated=false} after still reaping
- * any dispatch this daemon tracks for it — a process instance can vanish from the engine (deleted,
- * ended) while its background sandbox thread or container is still live.
+ * nodes are suppressed, recursively terminates any active child sub-PIs, aborts its LLM streams,
+ * reaps its sandbox dispatches, discards pending wait-states, and deletes the process instance.
  */
 @Component
-@RequiredArgsConstructor
 public class RunTerminationService {
 
     private final SqsEngine sqsEngine;
     private final DispatchCancellationRegistry dispatchCancellationRegistry;
     private final CancelledRunGuard cancelledRunGuard;
     private final LlmStreamCancellationRegistry llmStreamCancellationRegistry;
+    private final SubProcessCompletionRegistry subProcessCompletionRegistry;
+    private final DispatchExecutionRegistry dispatchExecutionRegistry;
+
+    public RunTerminationService(SqsEngine sqsEngine,
+                                 DispatchCancellationRegistry dispatchCancellationRegistry,
+                                 CancelledRunGuard cancelledRunGuard,
+                                 LlmStreamCancellationRegistry llmStreamCancellationRegistry) {
+        this(sqsEngine, dispatchCancellationRegistry, cancelledRunGuard,
+                llmStreamCancellationRegistry, null, null);
+    }
+
+    @Autowired
+    public RunTerminationService(SqsEngine sqsEngine,
+                                 DispatchCancellationRegistry dispatchCancellationRegistry,
+                                 CancelledRunGuard cancelledRunGuard,
+                                 LlmStreamCancellationRegistry llmStreamCancellationRegistry,
+                                 @Autowired(required = false) SubProcessCompletionRegistry subProcessCompletionRegistry,
+                                 @Autowired(required = false) DispatchExecutionRegistry dispatchExecutionRegistry) {
+        this.sqsEngine = sqsEngine;
+        this.dispatchCancellationRegistry = dispatchCancellationRegistry;
+        this.cancelledRunGuard = cancelledRunGuard;
+        this.llmStreamCancellationRegistry = llmStreamCancellationRegistry;
+        this.subProcessCompletionRegistry = subProcessCompletionRegistry;
+        this.dispatchExecutionRegistry = dispatchExecutionRegistry;
+    }
 
     /** What one kill did; {@code terminated} is false when the run was already gone. */
     public record Outcome(String processInstanceId, boolean terminated, int reapedDispatches, int abortedStreams) {
@@ -36,36 +57,86 @@ public class RunTerminationService {
      * @param reason recorded as the delete reason in the engine history
      */
     public Outcome terminate(String runId, String reason) {
-        String pid = sqsEngine.resolveProcessInstanceId(runId);
-        if (!sqsEngine.isProcessInstanceActive(pid)) {
-            int reaped = dispatchCancellationRegistry.cancelRun(pid);
-            // The PI is gone but its host-side LLM stream may still be pumping tokens (the container
-            // reap raced it). runId doubles as the business key when the run was addressed by
-            // workflowExecutionId — abort is a no-op when nothing matches.
-            int aborted = abortLlmStreams(pid, runId);
-            return new Outcome(pid, false, reaped, aborted);
+        return terminateRecursive(runId, reason, new HashSet<>());
+    }
+
+    private Outcome terminateRecursive(String runId, String reason, Set<String> visited) {
+        if (runId == null || runId.isBlank() || !visited.add(runId)) {
+            return new Outcome(runId, false, 0, 0);
         }
-        // Mark the run cancelled BEFORE reaping/deleting so any late sandbox log/status the
-        // in-flight dispatch(es) still produce is suppressed rather than resurrecting the run.
-        ProcessInstance instance = sqsEngine.findProcessInstance(pid);
+        String pid = sqsEngine.resolveProcessInstanceId(runId);
+        if (pid != null && !pid.isBlank()) {
+            visited.add(pid);
+        }
+
+        // Unconditionally mark cancelled BEFORE reaping/deleting — even when the PI already ended —
+        // so late logs/statuses from in-flight sandbox workers cannot resurrect or leak after cancel.
+        boolean active = sqsEngine.isProcessInstanceActive(pid);
+        ProcessInstance instance = active ? sqsEngine.findProcessInstance(pid) : null;
         String businessKey = instance == null ? null : instance.getBusinessKey();
         if (businessKey != null && !businessKey.isBlank()) {
-            cancelledRunGuard.markCancelled(businessKey);
+            visited.add(businessKey);
+            if (!businessKey.equals(runId)) {
+                cancelledRunGuard.markCancelled(businessKey);
+            }
         }
-        // Abort the run's in-flight LLM provider streams BEFORE the container reap: closing the
-        // upstream read makes the local LLM server stop generating, so no late answer can be
-        // produced (and nothing can land in the conversation history) after the kill.
-        int aborted = abortLlmStreams(businessKey, runId);
-        int reaped = dispatchCancellationRegistry.cancelRun(pid);
+        cancelledRunGuard.markCancelled(runId);
+        if (pid != null && !pid.isBlank() && !pid.equals(runId) && !pid.equals(businessKey)) {
+            cancelledRunGuard.markCancelled(pid);
+        }
+
+        int totalReaped = 0;
+        int totalAborted = 0;
+
+        // Recursively terminate active child sub-PIs registered under this run.
+        if (subProcessCompletionRegistry != null) {
+            Set<String> childKeys = new HashSet<>();
+            childKeys.addAll(subProcessCompletionRegistry.directChildRunIds(runId));
+            if (businessKey != null && !businessKey.isBlank()) {
+                childKeys.addAll(subProcessCompletionRegistry.directChildRunIds(businessKey));
+            }
+            for (String childRunId : childKeys) {
+                subProcessCompletionRegistry.cancel(childRunId, reason);
+                Outcome childOutcome = terminateRecursive(childRunId, reason, visited);
+                totalReaped += childOutcome.reapedDispatches();
+                totalAborted += childOutcome.abortedStreams();
+            }
+        }
+
+        if (!active) {
+            totalReaped += dispatchCancellationRegistry.cancelRun(pid);
+            totalAborted += abortLlmStreams(pid, runId);
+            discardWaitStates(reason, pid, runId, businessKey);
+            return new Outcome(pid, false, totalReaped, totalAborted);
+        }
+
+        totalAborted += abortLlmStreams(businessKey, runId);
+        totalReaped += dispatchCancellationRegistry.cancelRun(pid);
+        discardWaitStates(reason, pid, runId, businessKey);
         sqsEngine.deleteProcessInstance(pid, reason);
-        return new Outcome(pid, true, reaped, aborted);
+        return new Outcome(pid, true, totalReaped, totalAborted);
+    }
+
+    private void discardWaitStates(String reason, String... keys) {
+        if (dispatchExecutionRegistry == null) {
+            return;
+        }
+        Set<String> seen = new HashSet<>();
+        for (String k : keys) {
+            if (k != null && !k.isBlank() && seen.add(k)) {
+                dispatchExecutionRegistry.discardRun(k, reason);
+            }
+        }
     }
 
     /** Aborts in-flight LLM streams under every key the run may be addressed by (null-safe). */
     private int abortLlmStreams(String... runKeys) {
         int aborted = 0;
+        Set<String> seen = new HashSet<>();
         for (String key : runKeys) {
-            aborted += llmStreamCancellationRegistry.abortRun(key);
+            if (key != null && !key.isBlank() && seen.add(key)) {
+                aborted += llmStreamCancellationRegistry.abortRun(key);
+            }
         }
         return aborted;
     }

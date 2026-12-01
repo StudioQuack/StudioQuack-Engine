@@ -63,14 +63,13 @@ public class DuckbotBridge {
  * Jackson's default 20 000 000-character string limit; staying under it here means one oversized
  * attachment is dropped with a warning instead of failing the answer it was attached to.
  */
-    private static final long MAX_ANSWER_FILE_BASE64_CHARS = 2_147_483_648L;
+    private static final long MAX_ANSWER_FILE_BASE64_CHARS = 18_000_000L;
 
     /**
-     * Ceiling on the bytes we will try to read as a JSON file envelope. Above it the value is treated
-     * as the file it claims to be: parsing a 100 MiB blob on the chance it is an envelope costs more
-     * than the mistake it would catch.
+     * Ceiling on the bytes we will try to read as a JSON file envelope (2 MiB). Above it the value
+     * is treated as the binary file it claims to be rather than parsed into a JSON AST.
      */
-    private static final long MAX_ENVELOPE_BYTES = 2_147_483_648L;
+    private static final long MAX_ENVELOPE_BYTES = 2_097_152L;
 
     /** How deep an envelope may nest before we stop unwrapping and deliver what we have. */
     private static final int MAX_ENVELOPE_DEPTH = 3;
@@ -80,7 +79,7 @@ public class DuckbotBridge {
      * Separate from {@link #MAX_ENVELOPE_DEPTH}: one is unwrap recursion on spilled blobs, the other is
      * structural search inside a single parsed JSON tree (e.g. {@code result.output_files}).
      */
-    private static final int MAX_CONTENT_SEARCH_DEPTH = 4;
+    private static final int MAX_CONTENT_SEARCH_DEPTH = 16;
 
     /**
      * Duckbot end node's own text input port ({@code msg}). Only Duckbot's
@@ -239,7 +238,7 @@ public class DuckbotBridge {
             PromptEditSupersede edit = ai.getPromptEdit();
             if (edit != null) {
                 // Before the append, so the edited prompt is never the row being superseded.
-                conversationStore.supersedeTurn(ai.getConversationId(), ai.getAgentMessageKey(),
+                conversationStore.supersedeTurn(ai.getConversationId(), ctx.getUserId(), ai.getAgentMessageKey(),
                         edit.getTurnOrdinal(), stripLeadingAgentAddress(edit.getPreviousPrompt()),
                         edit.isDropLaterUserTurns());
             }
@@ -1247,7 +1246,7 @@ public class DuckbotBridge {
         if (parsed instanceof List<?> list) {
             List<Map<String, Object>> blocks = new ArrayList<>();
             for (Object entry : list) {
-                blocks.addAll(contentBlocksIn(entry, depth));
+                blocks.addAll(contentBlocksIn(entry, depth + 1));
             }
             return blocks;
         }
@@ -1298,7 +1297,7 @@ public class DuckbotBridge {
         if (parsed instanceof List<?> list) {
             List<Map<String, Object>> blocks = new ArrayList<>();
             for (Object entry : list) {
-                blocks.addAll(voiceBlocksFromParsed(entry, depth));
+                blocks.addAll(voiceBlocksFromParsed(entry, depth + 1));
             }
             return blocks;
         }
@@ -1649,7 +1648,7 @@ public class DuckbotBridge {
         }
         if (parsed instanceof List<?> list) {
             for (Object entry : list) {
-                String text = envelopeMessageText(entry, depth);
+                String text = envelopeMessageText(entry, depth + 1);
                 if (StringUtils.isNotBlank(text)) {
                     return text;
                 }

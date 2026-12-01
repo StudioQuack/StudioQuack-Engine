@@ -818,4 +818,73 @@ class StatefulSandboxExecutionTest {
         verify(instances).beginDispatch("cid-live-1");
         verify(instances).endDispatch("cid-live-1");
     }
+
+    @Test
+    void parallel_branch_finishing_keeps_run_refcounted_for_sibling_reentrant_child() throws Exception {
+        props.setStatefulDispatchParallelism(2);
+        props.setStatefulQueueMaxDepth(64);
+        props.setStatefulQueueWaitTimeoutMs(50L);
+        StatefulInstance inst = runningInstance();
+        inst.setDispatchCapable(true);
+
+        CountDownLatch branch1Inside = new CountDownLatch(1);
+        CountDownLatch releaseBranch1 = new CountDownLatch(1);
+        CountDownLatch branch2Inside = new CountDownLatch(1);
+        CountDownLatch releaseBranch2 = new CountDownLatch(1);
+
+        cli.responder = argv -> {
+            String body = new String(cli.lastStdin, StandardCharsets.UTF_8);
+            if (body.contains("job-b1")) {
+                branch1Inside.countDown();
+                try {
+                    releaseBranch1.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return new OciCli.Result(0, "{\"b\":1}", "", false);
+            }
+            if (body.contains("job-b2")) {
+                branch2Inside.countDown();
+                try {
+                    releaseBranch2.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return new OciCli.Result(0, "{\"b\":2}", "", false);
+            }
+            return new OciCli.Result(0, "{\"child\":true}", "", false);
+        };
+
+        SandboxJobRequest b1 = SandboxJobRequest.builder("job-b1", SandboxLanguage.PYTHON, "")
+                .envId("env-1").currentNodeId("n-b1").workflowExecutionId("wfe-parallel")
+                .ociImageRef("myenv/pg:1").stateful(true).build();
+        SandboxJobRequest b2 = SandboxJobRequest.builder("job-b2", SandboxLanguage.PYTHON, "")
+                .envId("env-1").currentNodeId("n-b2").workflowExecutionId("wfe-parallel")
+                .ociImageRef("myenv/pg:1").stateful(true).build();
+
+        Thread t1 = new Thread(() -> exec.execute(b1, inst), "branch-1");
+        Thread t2 = new Thread(() -> exec.execute(b2, inst), "branch-2");
+        t1.start();
+        t2.start();
+        assertTrue(branch1Inside.await(5, TimeUnit.SECONDS));
+        assertTrue(branch2Inside.await(5, TimeUnit.SECONDS));
+
+        // Finish branch 1 while branch 2 of the SAME run is still inside the container.
+        releaseBranch1.countDown();
+        t1.join(5_000L);
+
+        when(subProcessRegistry.hasAncestorIn(org.mockito.ArgumentMatchers.eq("wfe-child"), any())).thenAnswer(inv -> {
+            java.util.Set<String> active = inv.getArgument(1);
+            return active != null && active.contains("wfe-parallel");
+        });
+        SandboxJobRequest child = SandboxJobRequest.builder("job-child", SandboxLanguage.PYTHON, "")
+                .envId("env-1").currentNodeId("n-child").workflowExecutionId("wfe-child")
+                .ociImageRef("myenv/pg:1").stateful(true).build();
+        SandboxJobResponse childResp = exec.execute(child, inst);
+        assertTrue(childResp.ok(), "sibling branch's run must remain ref-counted in inFlightRunsByInstance");
+        assertEquals(true, childResp.outputVariables().get("child"));
+
+        releaseBranch2.countDown();
+        t2.join(5_000L);
+    }
 }

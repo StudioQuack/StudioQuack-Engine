@@ -5,9 +5,13 @@ import com.studioquack.sqs.channel.net.MeshTls;
 import com.studioquack.sqs.channel.overlay.OverlayPeerListener;
 import com.studioquack.sqs.channel.overlay.PeerCallAuthenticator;
 import org.bouncycastle.asn1.x500.X500Name;
+import org.bouncycastle.asn1.x509.BasicConstraints;
+import org.bouncycastle.asn1.x509.ExtendedKeyUsage;
 import org.bouncycastle.asn1.x509.Extension;
 import org.bouncycastle.asn1.x509.GeneralName;
 import org.bouncycastle.asn1.x509.GeneralNames;
+import org.bouncycastle.asn1.x509.KeyPurposeId;
+import org.bouncycastle.asn1.x509.KeyUsage;
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
 import org.bouncycastle.operator.ContentSigner;
@@ -108,12 +112,20 @@ class OverlayPeerListenerTlsTest {
         Date notBefore = new Date(now - 60_000L);
         Date notAfter = new Date(now + 3_600_000L);
         ContentSigner caSigner = new JcaContentSignerBuilder("SHA256withRSA").build(caKey.getPrivate());
-        X509Certificate ca = new JcaX509CertificateConverter().getCertificate(
-                new JcaX509v3CertificateBuilder(caDn, BigInteger.valueOf(now),
-                        notBefore, notAfter, caDn, caKey.getPublic())
-                        .build(caSigner));
+        JcaX509v3CertificateBuilder caBuilder = new JcaX509v3CertificateBuilder(
+                caDn, BigInteger.valueOf(now), notBefore, notAfter, caDn, caKey.getPublic());
+        caBuilder.addExtension(Extension.basicConstraints, true, new BasicConstraints(true));
+        caBuilder.addExtension(Extension.keyUsage, true,
+                new KeyUsage(KeyUsage.keyCertSign | KeyUsage.cRLSign));
+        X509Certificate ca = new JcaX509CertificateConverter().getCertificate(caBuilder.build(caSigner));
+
         JcaX509v3CertificateBuilder leafBuilder = new JcaX509v3CertificateBuilder(
                 caDn, BigInteger.valueOf(now + 1), notBefore, notAfter, leafDn, leafKey.getPublic());
+        leafBuilder.addExtension(Extension.basicConstraints, true, new BasicConstraints(false));
+        leafBuilder.addExtension(Extension.keyUsage, true,
+                new KeyUsage(KeyUsage.digitalSignature | KeyUsage.keyEncipherment));
+        leafBuilder.addExtension(Extension.extendedKeyUsage, false,
+                new ExtendedKeyUsage(new KeyPurposeId[]{KeyPurposeId.id_kp_serverAuth, KeyPurposeId.id_kp_clientAuth}));
         leafBuilder.addExtension(Extension.subjectAlternativeName, false,
                 new GeneralNames(new GeneralName(GeneralName.dNSName, hostname)));
         X509Certificate leaf = new JcaX509CertificateConverter().getCertificate(leafBuilder.build(caSigner));

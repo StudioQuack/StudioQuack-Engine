@@ -17,7 +17,9 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
 
 /**
  * Self-hosted execution halt: this engine executes only while the control plane can meter it.
@@ -60,10 +62,11 @@ public class ExecutionHaltGuard {
     private final ObjectProvider<ProcessEngine> processEngine;
     private final ObjectProvider<WorkIntakeGate> intakeGate;
     private final boolean enabled;
-    private final long offlineAfterMs;
+    private final long offlineAfterNanos;
 
-    /** Epoch ms of the last 2xx heartbeat; 0 until the first one, so a cold boot starts OFFLINE. */
-    private volatile long lastContactMs;
+    /** Monotonic nanoTime of the last 2xx heartbeat; valid only once {@link #contactSeen} is true. */
+    private volatile boolean contactSeen;
+    private volatile long lastContactNanos;
     /** A log refused for quota; the next beat's snapshot is authoritative again and clears it. */
     private volatile boolean quotaRefusedByBackend;
     private volatile Mode lastEnforced;
@@ -77,7 +80,7 @@ public class ExecutionHaltGuard {
     });
     private final AtomicBoolean enforcePending = new AtomicBoolean();
 
-    private final Clock clock;
+    private final LongSupplier nanoTicker;
 
     @Autowired
     public ExecutionHaltGuard(NodeExecutionMeter meter,
@@ -85,7 +88,22 @@ public class ExecutionHaltGuard {
                               ObjectProvider<WorkIntakeGate> intakeGate,
                               @Value("${sqs.execution-halt.enabled:${sqs.channel.enabled:false}}") boolean enabled,
                               @Value("${sqs.execution-halt.offline-after:PT5M}") Duration offlineAfter) {
-        this(meter, processEngine, intakeGate, enabled, offlineAfter, Clock.systemUTC());
+        this(meter, processEngine, intakeGate, enabled, offlineAfter, System::nanoTime);
+    }
+
+    public ExecutionHaltGuard(NodeExecutionMeter meter,
+                              ObjectProvider<ProcessEngine> processEngine,
+                              ObjectProvider<WorkIntakeGate> intakeGate,
+                              boolean enabled,
+                              Duration offlineAfter,
+                              LongSupplier nanoTicker) {
+        this.meter = meter;
+        this.processEngine = processEngine;
+        this.intakeGate = intakeGate;
+        this.enabled = enabled;
+        long effectiveMs = Math.max(Duration.ofMinutes(1).toMillis(), offlineAfter.toMillis());
+        this.offlineAfterNanos = TimeUnit.MILLISECONDS.toNanos(effectiveMs);
+        this.nanoTicker = nanoTicker != null ? nanoTicker : System::nanoTime;
     }
 
     ExecutionHaltGuard(NodeExecutionMeter meter,
@@ -94,12 +112,8 @@ public class ExecutionHaltGuard {
                        boolean enabled,
                        Duration offlineAfter,
                        Clock clock) {
-        this.meter = meter;
-        this.processEngine = processEngine;
-        this.intakeGate = intakeGate;
-        this.enabled = enabled;
-        this.offlineAfterMs = Math.max(Duration.ofMinutes(1).toMillis(), offlineAfter.toMillis());
-        this.clock = clock;
+        this(meter, processEngine, intakeGate, enabled, offlineAfter,
+                clock == null ? System::nanoTime : () -> TimeUnit.MILLISECONDS.toNanos(clock.millis()));
     }
 
     public boolean isEnabled() {
@@ -111,13 +125,12 @@ public class ExecutionHaltGuard {
             return Mode.ACTIVE;
         }
         // Precedence: LIMITS_EXCEEDED > OFFLINE > ACTIVE once an exhausted allowance is known.
-        // On cold boot (before any snapshot arrives) meter.admitNewRun() is true, so contact == 0L
+        // On cold boot (before any snapshot arrives) meter.admitNewRun() is true, so !contactSeen
         // keeps the engine fail-closed in OFFLINE until the control plane's first snapshot lands.
         if (quotaRefusedByBackend || (meter != null && !meter.admitNewRun())) {
             return Mode.LIMITS_EXCEEDED;
         }
-        long contact = lastContactMs;
-        if (contact == 0L || clock.millis() - contact > offlineAfterMs) {
+        if (!contactSeen || (nanoTicker.getAsLong() - lastContactNanos) > offlineAfterNanos) {
             return Mode.OFFLINE;
         }
         return Mode.ACTIVE;
@@ -142,7 +155,8 @@ public class ExecutionHaltGuard {
 
     /** A 2xx heartbeat landed; its quota snapshot is already applied to the meter. */
     public void onControlPlaneContact() {
-        lastContactMs = clock.millis();
+        lastContactNanos = nanoTicker.getAsLong();
+        contactSeen = true;
         quotaRefusedByBackend = false;
         requestEnforce();
     }
@@ -162,13 +176,35 @@ public class ExecutionHaltGuard {
  * established: before the first beat the allowance is unknown and the engine stays OFFLINE.
  */
     public void onOverlayContact() {
-        if (lastContactMs == 0L) {
+        if (!contactSeen) {
             return;
         }
-        lastContactMs = clock.millis();
+        lastContactNanos = nanoTicker.getAsLong();
         if (mode() != lastEnforced) {
             requestEnforce();
         }
+    }
+
+    /**
+     * Resumes Activiti job acquisition ONLY when this guard is currently {@link Mode#ACTIVE}
+     * (and no update holds intake closed). Prevents aborted/no-op updates from restarting job
+     * acquisition while the engine is {@link Mode#OFFLINE} or {@link Mode#LIMITS_EXCEEDED}.
+     */
+    public void resumeIfActive() {
+        if (!enabled) {
+            AsyncExecutor executor = asyncExecutor();
+            if (executor != null && !executor.isActive() && !updateInProgress()) {
+                executor.start();
+            }
+            return;
+        }
+        if (mode() == Mode.ACTIVE && !updateInProgress()) {
+            AsyncExecutor executor = asyncExecutor();
+            if (executor != null && !executor.isActive()) {
+                executor.start();
+            }
+        }
+        requestEnforce();
     }
 
     /** A sandbox-log POST came back non-2xx. Only a quota refusal changes the mode. */

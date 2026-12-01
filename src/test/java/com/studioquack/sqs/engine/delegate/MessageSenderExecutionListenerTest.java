@@ -792,6 +792,29 @@ class MessageSenderExecutionListenerTest {
         return node;
     }
 
+    @Test
+    void parseRetryPolicy_preservesDefaultsAndClampsExtremes() {
+        var defaults = MessageSenderExecutionListener.parseRetryPolicy(null);
+        assertEquals(3, defaults.maxAttempts);
+        assertEquals(500L, defaults.backoffMs);
+        assertEquals(2.0d, defaults.backoffMultiplier);
+        assertEquals(30_000L, defaults.maxBackoffMs);
+
+        var high = MessageSenderExecutionListener.parseRetryPolicy(
+                "{\"maxAttempts\":999999,\"backoffMs\":999999,\"backoffMultiplier\":99.5,\"maxBackoffMs\":999999}");
+        assertEquals(10, high.maxAttempts);
+        assertEquals(10_000L, high.backoffMs);
+        assertEquals(5.0d, high.backoffMultiplier);
+        assertEquals(30_000L, high.maxBackoffMs);
+
+        var low = MessageSenderExecutionListener.parseRetryPolicy(
+                "{\"maxAttempts\":-5,\"backoffMs\":-10,\"backoffMultiplier\":0.1,\"maxBackoffMs\":-1}");
+        assertEquals(1, low.maxAttempts);
+        assertEquals(0L, low.backoffMs);
+        assertEquals(1.0d, low.backoffMultiplier);
+        assertEquals(0L, low.maxBackoffMs);
+    }
+
     private EdgeDto edge(String source, String target) {
         EdgeDto edge = new EdgeDto();
         edge.setId("e_" + source + "_" + target);

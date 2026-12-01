@@ -42,7 +42,7 @@ public class LoadModelCommandHandler implements DaemonCommandHandler {
 
     @Override
     public DaemonCommandOutcome handle(DaemonCommand command) {
-        String model = extractModel(command == null ? null : command.payload());
+        String model = extractModel(objectMapper, command == null ? null : command.payload());
         if (model == null) {
             return DaemonCommandOutcome.failed("load-model: missing 'model' in payload");
         }
@@ -80,15 +80,21 @@ public class LoadModelCommandHandler implements DaemonCommandHandler {
         }
     }
 
+    private static final ObjectMapper FALLBACK_MAPPER = new ObjectMapper();
+
     /**
      * The {@code model} field of the JSON payload, or {@code null} when absent/blank/unparseable.
      */
     static String extractModel(String payload) {
+        return extractModel(FALLBACK_MAPPER, payload);
+    }
+
+    static String extractModel(ObjectMapper mapper, String payload) {
         if (payload == null || payload.isBlank()) {
             return null;
         }
         try {
-            JsonNode node = new ObjectMapper().readTree(payload);
+            JsonNode node = (mapper != null ? mapper : FALLBACK_MAPPER).readTree(payload);
             JsonNode model = node == null ? null : node.get("model");
             return model != null && model.isTextual() && !model.asText().isBlank()
                     ? model.asText() : null;

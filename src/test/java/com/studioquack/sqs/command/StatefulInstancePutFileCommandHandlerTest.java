@@ -179,6 +179,22 @@ class StatefulInstancePutFileCommandHandlerTest {
         assertTrue(cli.calls.isEmpty());
     }
 
+    @Test
+    void denies_env_mismatch_and_builtin_library() throws Exception {
+        ObjectNode wrongEnv = validPayload(FILE_NAME, TEMPLATE_ID, "hi".getBytes(StandardCharsets.UTF_8));
+        wrongEnv.put("envId", "env-other");
+        DaemonCommandOutcome mismatch = handler.handle(cmd(wrongEnv));
+        assertFailed(mismatch);
+        assertTrue(mismatch.error().contains(CommandEnvGuard.ERROR_ENV_MISMATCH), () -> mismatch.error());
+
+        ObjectNode libPayload = validPayload(FILE_NAME, TEMPLATE_ID, "hi".getBytes(StandardCharsets.UTF_8));
+        libPayload.put("instanceId", "sq-builtin-node-library");
+        DaemonCommandOutcome libDenied = handler.handle(cmd(libPayload));
+        assertFailed(libDenied);
+        assertTrue(libDenied.error().contains("platform-managed"), () -> libDenied.error());
+        assertTrue(cli.calls.isEmpty());
+    }
+
     // --- helpers -----------------------------------------------------------
 
     private void assertBasenameDenied(String badName) throws Exception {

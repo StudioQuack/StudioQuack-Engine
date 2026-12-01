@@ -5,10 +5,14 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studioquack.sqs.channel.command.DaemonCommand;
 import com.studioquack.sqs.channel.command.DaemonCommandHandler;
 import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
+import com.studioquack.sqs.channel.config.SqsChannelProperties;
+import com.studioquack.sqs.sandbox.oci.HardeningArgs;
+import com.studioquack.sqs.sandbox.stateful.StatefulInstance;
 import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager;
 import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager.DeleteResult;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
@@ -29,6 +33,13 @@ public class DeleteOciImageCommandHandler implements DaemonCommandHandler {
     private final ObjectMapper objectMapper;
     private final StatefulInstanceManager manager;
 
+    private SqsChannelProperties channel;
+
+    @Autowired(required = false)
+    public void setChannelProperties(SqsChannelProperties channel) {
+        this.channel = channel;
+    }
+
     @Override
     public String type() {
         return TYPE;
@@ -42,10 +53,25 @@ public class DeleteOciImageCommandHandler implements DaemonCommandHandler {
         } catch (Exception parse) {
             return DaemonCommandOutcome.failed("delete-oci-image: malformed payload: " + message(parse));
         }
-        String envId = text(payload, "envId");
-        String ref = text(payload, "ref");
-        if (ref == null || ref.isBlank()) {
+        final String envId;
+        try {
+            envId = CommandEnvGuard.resolveAndVerifyEnvId(
+                    text(payload, "envId"), channel == null ? null : channel.getEnvId());
+        } catch (IllegalArgumentException mismatch) {
+            return DaemonCommandOutcome.failed("delete-oci-image: " + mismatch.getMessage());
+        }
+        String refRaw = text(payload, "ref");
+        if (refRaw == null || refRaw.isBlank()) {
             return DaemonCommandOutcome.failed("delete-oci-image: payload missing 'ref'");
+        }
+        final String ref;
+        try {
+            ref = HardeningArgs.requireSafeImageRef(refRaw);
+        } catch (IllegalArgumentException badRef) {
+            return DaemonCommandOutcome.failed("delete-oci-image: " + badRef.getMessage());
+        }
+        if (StatefulInstance.isPlatformManagedImageRef(ref)) {
+            return DaemonCommandOutcome.failed("delete-oci-image: platform-managed image ref refused");
         }
         try {
             DeleteResult result = manager.deleteImage(envId, ref);

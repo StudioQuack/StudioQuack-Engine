@@ -99,13 +99,22 @@ public final class ContainerfilePolicy {
             directives = false;
             StringBuilder logical = new StringBuilder();
             int startLine = phys.number;
+            boolean inContinuation = false;
             while (true) {
                 if (i >= lines.size()) {
                     throw new Violation(startLine, "unterminated line continuation");
                 }
                 String piece = lines.get(i).text;
-                if (continues(piece, escape)) {
-                    logical.append(piece, 0, piece.length() - 1);
+                if (inContinuation && (piece.isBlank() || isComment(piece))) {
+                    // Buildah skips blank and comment lines inside an active continuation without
+                    // ending the continued instruction.
+                    i++;
+                    continue;
+                }
+                int prefixEnd = continuationPrefixEnd(piece, escape);
+                if (prefixEnd >= 0) {
+                    logical.append(piece, 0, prefixEnd);
+                    inContinuation = true;
                     i++;
                     if (i >= lines.size()) {
                         throw new Violation(startLine, "unterminated line continuation");
@@ -356,12 +365,24 @@ public final class ContainerfilePolicy {
         return found;
     }
 
-    private static boolean continues(String piece, char escape) {
+    private static boolean continues(String rawLine, char escape) {
+        return continuationPrefixEnd(rawLine, escape) >= 0;
+    }
+
+    /**
+     * Index of the trailing continuation {@code escape} after stripping trailing spaces and tabs,
+     * or {@code -1} when {@code rawLine} does not continue onto the next physical line.
+     */
+    private static int continuationPrefixEnd(String rawLine, char escape) {
+        int end = rawLine.length();
+        while (end > 0 && (rawLine.charAt(end - 1) == ' ' || rawLine.charAt(end - 1) == '\t')) {
+            end--;
+        }
         int count = 0;
-        for (int k = piece.length() - 1; k >= 0 && piece.charAt(k) == escape; k--) {
+        for (int k = end - 1; k >= 0 && rawLine.charAt(k) == escape; k--) {
             count++;
         }
-        return (count % 2) == 1;
+        return (count % 2) == 1 ? end - 1 : -1;
     }
 
     private static boolean isComment(String text) {

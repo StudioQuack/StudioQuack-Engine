@@ -214,6 +214,57 @@ class TestSandboxRunServiceTest {
         assertEquals(Boolean.FALSE, body.get("run_attempted"));
     }
 
+    @Test
+    void sh012_wiresIsolationFloor_andRedactsStreamsBuildLogAndChildLogs() throws Exception {
+        com.studioquack.sqs.sandbox.oci.SeccompProfile.configure(tempDir);
+        com.studioquack.sqs.sandbox.runtime.ContainerRuntime enforcedRuntime =
+                new com.studioquack.sqs.sandbox.runtime.ContainerRuntime(mapper, "auto", true);
+        @SuppressWarnings("unchecked")
+        var reportRef = (java.util.concurrent.atomic.AtomicReference<com.studioquack.sqs.sandbox.runtime.CapabilityReport>)
+                org.springframework.test.util.ReflectionTestUtils.getField(enforcedRuntime, "report");
+        reportRef.set(new com.studioquack.sqs.sandbox.runtime.CapabilityReport(
+                true, com.studioquack.sqs.sandbox.runtime.OciRuntimeKind.PODMAN, "/usr/bin/podman",
+                "5.0.0",
+                List.of(com.studioquack.sqs.sandbox.runtime.DetectedOciRuntime.of("runsc", "runsc", "test")),
+                true, true, null,
+                com.studioquack.sqs.sandbox.IsolationTier.BEST,
+                com.studioquack.sqs.sandbox.IsolationTier.BEST, "runsc", ""));
+
+        String secret = "top-secret-db-pw-9911";
+        when(buildService.buildSync(anyString(), anyString(), anyString(), anyInt()))
+                .thenReturn(new SyncBuildResult(true, "STEP leaked " + secret, ""));
+        runningFlag.set(0);
+        cli.responder = argv -> {
+            if (argv.contains("logs")) {
+                return new OciCli.Result(0, "out " + secret + "\n", "err " + secret + "\n", false);
+            }
+            return scripted(argv);
+        };
+
+        TestSandboxRunService svc = new TestSandboxRunService(
+                cli, store, buildService, router, StubSandboxEgressManager.enforced(),
+                SandboxOwnership.unowned(), props, mapper, null,
+                (cliPath, cid, r) -> null, enforcedRuntime,
+                new com.studioquack.sqs.sandbox.redactor.Redactor());
+
+        HelperJob callerJob = HelperJob.builder("caller-sec", "python")
+                .executionContext(Map.of("envId", "env-1"))
+                .secretLiterals(java.util.Set.of(secret))
+                .build();
+        RoutedResponse resp = svc.buildRun(callerJob, happyBody());
+        Map<String, Object> body = envelope(resp);
+
+        List<String> runArgv = cli.firstCallWith("run");
+        assertNotNull(runArgv);
+        assertTrue(runArgv.contains("--runtime=runsc") || (runArgv.contains("--runtime") && runArgv.contains("runsc")),
+                "gVisor runtime flag wired: " + runArgv);
+        assertTrue(runArgv.stream().anyMatch(a -> a.startsWith("seccomp=")),
+                "seccomp profile wired: " + runArgv);
+        assertFalse(String.valueOf(body.get("build_log")).contains(secret));
+        assertFalse(String.valueOf(body.get("stdout")).contains(secret));
+        assertFalse(String.valueOf(body.get("stderr")).contains(secret));
+    }
+
     /* ------------------------------------------------------------------ */
 
     private TestSandboxRunService newService(BrokerStarter starter) {

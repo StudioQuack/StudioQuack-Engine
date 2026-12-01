@@ -52,11 +52,15 @@ public final class RotatingKeyManager extends X509ExtendedKeyManager {
     private X509ExtendedKeyManager current() {
         X509Certificate leaf = leafSource.get();
         X509ExtendedKeyManager d = delegate;
-        if (d != null && builtFor == leaf) {
+        if (leaf != null && d != null && builtFor == leaf) {
             return d;
         }
+        if (leaf == null && d == null && builtFor == null) {
+            return null;
+        }
         synchronized (this) {
-            if (delegate == null || builtFor != leaf) {
+            leaf = leafSource.get();
+            if (builtFor != leaf || (leaf != null && delegate == null)) {
                 delegate = build(leaf);
                 builtFor = leaf;
             }

@@ -10,7 +10,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** The thin launcher invoked PER REQUEST against an already-running stateful instance. */
 @Slf4j
@@ -28,8 +28,8 @@ public class StatefulLauncher {
 
     private final OciCli cli;
     private final StatefulRuntimeProperties props;
-    /** The thread blocked in the current {@link #invoke} so a cancel can interrupt it. */
-    private final AtomicReference<Thread> invokeThread = new AtomicReference<>();
+    /** Active invoke threads keyed by {@code containerId + ":" + requestId} so cancels only interrupt their own request. */
+    private final ConcurrentHashMap<String, Thread> invokeThreadsByRequestKey = new ConcurrentHashMap<>();
 
     public StatefulLauncher(OciCli cli, StatefulRuntimeProperties props) {
         this.cli = cli;
@@ -52,7 +52,7 @@ public class StatefulLauncher {
      */
     public LauncherOutcome invoke(StatefulInstance instance, String requestJson,
                                   String helperSocketPath, String helperToken, String envId) {
-        return invoke(instance, requestJson, helperSocketPath, helperToken, envId, false, null);
+        return invoke(instance, null, requestJson, helperSocketPath, helperToken, envId, false, null);
     }
 
     /**
@@ -60,6 +60,16 @@ public class StatefulLauncher {
      * @param activityClock Nanoseconds of last helper-channel activity; ignored when not streamin.
      */
     public LauncherOutcome invoke(StatefulInstance instance, String requestJson,
+                                  String helperSocketPath, String helperToken, String envId,
+                                  boolean streaming, java.util.function.LongSupplier activityClock) {
+        return invoke(instance, null, requestJson, helperSocketPath, helperToken, envId, streaming, activityClock);
+    }
+
+    /**
+     * Invokes the launcher while registering the calling thread under {@code containerId + ":" + requestId}
+     * so concurrent requests on dispatch-capable instances never overwrite or misdirect cancellations.
+     */
+    public LauncherOutcome invoke(StatefulInstance instance, String requestId, String requestJson,
                                   String helperSocketPath, String helperToken, String envId,
                                   boolean streaming, java.util.function.LongSupplier activityClock) {
         Map<String, String> env = execEnv(helperSocketPath, helperToken, envId);
@@ -70,7 +80,9 @@ public class StatefulLauncher {
         // which truncated image-bearing responses mid-JSON and surfaced as silent empty outputs.
         int responseCap = (int) Math.min(Integer.MAX_VALUE,
                 Math.max(1024, props.getStatefulResponseMaxBytes()));
-        invokeThread.set(Thread.currentThread());
+        String key = requestKey(instance, requestId);
+        Thread current = Thread.currentThread();
+        invokeThreadsByRequestKey.put(key, current);
         try {
             OciCli.Result r;
             if (streaming) {
@@ -87,19 +99,36 @@ public class StatefulLauncher {
             }
             return new LauncherOutcome(r.exitCode(), r.stdout(), r.stderr(), r.timedOut());
         } finally {
-            invokeThread.compareAndSet(Thread.currentThread(), null);
+            invokeThreadsByRequestKey.remove(key, current);
         }
     }
 
     /**
-     * Interrupts the thread blocked in {@link #invoke} so {@code CliRunner} destroys the {@code podman
-     * exec} process. Best-effort; never throws.
+     * Interrupts the thread blocked in {@link #invoke} for {@code (instance, requestId)} so {@code CliRunner}
+     * destroys only that request's {@code podman exec} process. Best-effort; never throws.
      */
-    public void abortInFlight() {
-        Thread t = invokeThread.get();
+    public void abortInFlight(StatefulInstance instance, String requestId) {
+        Thread t = invokeThreadsByRequestKey.get(requestKey(instance, requestId));
         if (t != null) {
             t.interrupt();
         }
+    }
+
+    /**
+     * Backward-compatible abort for callers without a request key: interrupts all currently tracked invokes.
+     */
+    public void abortInFlight() {
+        for (Thread t : invokeThreadsByRequestKey.values()) {
+            if (t != null) {
+                t.interrupt();
+            }
+        }
+    }
+
+    static String requestKey(StatefulInstance instance, String requestId) {
+        String cid = (instance == null || instance.containerId() == null) ? "" : instance.containerId();
+        String rid = requestId == null ? "" : requestId;
+        return cid + ":" + rid;
     }
 
     /**

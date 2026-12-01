@@ -96,6 +96,25 @@ class StageOciBuildFileCommandHandlerTest {
         assertTrue(out.error().contains("buildId"), () -> out.error());
     }
 
+    @Test
+    void enforcesContainerfilePolicyCaseInsensitivelyAndEnvGuard() throws Exception {
+        byte[] forbidden = "FROM alpine\nRUN --network=host id\n".getBytes(StandardCharsets.UTF_8);
+        unsealBytes = forbidden;
+        StageOciBuildFileCommandHandler handler = handlerWithFixedUnseal();
+
+        assertFailed(handler.handle(cmd(validPayload("containerfile", forbidden))));
+        assertFailed(handler.handle(cmd(validPayload("dockerfile", forbidden))));
+        assertEquals(0, contextStore.entryCount(BUILD_ID));
+
+        byte[] clean = "FROM scratch\n".getBytes(StandardCharsets.UTF_8);
+        unsealBytes = clean;
+        ObjectNode wrongEnv = validPayload("a.txt", clean);
+        wrongEnv.put("envId", "env-mismatch");
+        DaemonCommandOutcome envOut = handler.handle(cmd(wrongEnv));
+        assertFailed(envOut);
+        assertTrue(envOut.error().contains(CommandEnvGuard.ERROR_ENV_MISMATCH));
+    }
+
     // --- helpers -----------------------------------------------------------
 
     private StageOciBuildFileCommandHandler handlerWithFixedUnseal() {

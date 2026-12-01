@@ -61,6 +61,9 @@ public class GatewayRouteResolver {
      */
     public static final String DEAD_END_SENTINEL = "__dead_end__";
 
+    /** Maximum length of a serialized gateway routing scalar stored in {@code route__*}. */
+    public static final int MAX_ROUTE_TOKEN_LENGTH = 512;
+
     /** Optional for unit tests that only exercise the legacy scalar path. */
     private final ExpressionResolver expressionResolver;
 
@@ -126,8 +129,10 @@ public class GatewayRouteResolver {
                 continue;
             }
             typedGateways.add(gatewayId);
-            Object token = resolveTypedConditionToken(outgoing, ctx, gatewayNode);
-            tokens.put(gatewayId, token);
+            String token = sanitizeRouteTokenValue(resolveTypedConditionToken(outgoing, ctx, gatewayNode));
+            if (token != null) {
+                tokens.put(gatewayId, token);
+            }
         }
 
         // Legacy scalar resolution for gateways without typed outgoing conditions.
@@ -143,7 +148,10 @@ public class GatewayRouteResolver {
             String target = out.getTargetNodeId();
             if (target != null && gatewayIds.contains(target) && out.getValue() != null
                     && !typedGateways.contains(target)) {
-                tokens.put(target, out.getValue());
+                String sanitized = sanitizeRouteTokenValue(out.getValue());
+                if (sanitized != null) {
+                    tokens.put(target, sanitized);
+                }
             }
         }
 
@@ -157,8 +165,9 @@ public class GatewayRouteResolver {
             if (value == null && toGateways.size() == 1 && singleOutputValue(outputs) != null) {
                 value = singleOutputValue(outputs); // 3) single-output → single-gateway fallback
             }
-            if (value != null) {
-                tokens.put(gatewayId, value);
+            String sanitized = sanitizeRouteTokenValue(value);
+            if (sanitized != null) {
+                tokens.put(gatewayId, sanitized);
             }
         }
 
@@ -371,6 +380,39 @@ public class GatewayRouteResolver {
             found = out.getValue();
         }
         return found;
+    }
+
+    /**
+     * Coerces scalar {@link Boolean}/{@link Number} route values via {@link String#valueOf(Object)},
+     * accepts {@link CharSequence} values up to {@link #MAX_ROUTE_TOKEN_LENGTH} chars, and drops
+     * structured/binary/oversized payloads ({@code Map}, {@code Collection}, arrays, or strings
+     * exceeding {@link #MAX_ROUTE_TOKEN_LENGTH}) so PHI/payloads never enter {@code ACT_HI_VARINST}.
+     */
+    static String sanitizeRouteTokenValue(Object raw) {
+        if (raw == null) {
+            return null;
+        }
+        if (raw instanceof Map<?, ?> || raw instanceof java.util.Collection<?> || raw.getClass().isArray()) {
+            log.warn("gateway.route: dropping non-scalar route token value of type {}",
+                    raw.getClass().getSimpleName());
+            return null;
+        }
+        if (raw instanceof Boolean || raw instanceof Number) {
+            String s = String.valueOf(raw);
+            return s.length() <= MAX_ROUTE_TOKEN_LENGTH ? s : null;
+        }
+        if (raw instanceof CharSequence cs) {
+            String s = cs.toString();
+            if (s.length() > MAX_ROUTE_TOKEN_LENGTH) {
+                log.warn("gateway.route: dropping oversized route token ({} chars > {})",
+                        s.length(), MAX_ROUTE_TOKEN_LENGTH);
+                return null;
+            }
+            return s;
+        }
+        log.warn("gateway.route: dropping unsupported route token value of type {}",
+                raw.getClass().getSimpleName());
+        return null;
     }
 
     /** Handle wire format is {@code "{PORTTYPE}-{portValue}"}; return the portValue after the dash. */

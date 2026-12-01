@@ -119,6 +119,16 @@ class StatefulShellSessionManagerTest {
     }
 
     @Test
+    void open_refuses_platform_managed_builtin_node_library() {
+        StatefulInstance byId = runningInstance("sq-builtin-node-library", "myenv/app:1");
+        assertFalse(manager.open("env-1", "sq-builtin-node-library", "sid-lib1", 80, 24, byId, cli).ok());
+
+        StatefulInstance byImage = runningInstance("inst-lib", "sq-local/sq-builtin-node-library:1.0.0");
+        assertFalse(manager.open("env-1", "inst-lib", "sid-lib2", 80, 24, byImage, cli).ok());
+        assertEquals(0, startedArgv.size());
+    }
+
+    @Test
     void writeInput_unknown_session_throws() {
         IllegalStateException ex = assertThrows(IllegalStateException.class,
                 () -> manager.writeInput("missing", "echo hi\n"));
@@ -148,6 +158,7 @@ class StatefulShellSessionManagerTest {
         assertEquals(inst.containerName(), argv.get(3));
         assertEquals("/bin/sh", argv.get(4));
         assertEquals("-c", argv.get(5));
+        assertTrue(argv.get(6).contains("umask 077; set -C; rm -f"), argv.get(6));
         assertTrue(argv.get(6).contains(StatefulShellSessionManager.pidFileFor(sid)), argv.get(6));
         assertTrue(argv.get(6).contains("exec /bin/sh"), argv.get(6));
     }
@@ -228,6 +239,7 @@ class StatefulShellSessionManagerTest {
         assertTrue(awaitArgv(argv -> argv.size() >= 5
                         && "exec".equals(argv.get(1))
                         && !argv.contains("-i")
+                        && plantedScript(argv.get(argv.size() - 1)).contains("sed 's/^.*)//'")
                         && plantedScript(argv.get(argv.size() - 1)).contains("kill -INT"),
                 2, TimeUnit.SECONDS),
                 "interrupt must start a non-interactive side-exec; argvAfter=" + startedArgv.subList(argvBefore, startedArgv.size()));
@@ -276,6 +288,48 @@ class StatefulShellSessionManagerTest {
         assertFalse(frames.stream().anyMatch(f ->
                 "stdout".equals(f.get("stream"))
                         && String.valueOf(f.get("data")).contains("__SQ_CMD_DONE__")));
+    }
+
+    @Test
+    void splitMultibyteUtf8AndPromptIdleFlushWithoutCorruption() throws Exception {
+        StatefulInstance inst = runningInstance("inst-1", "myenv/app:1");
+        String sid = "sid-utf8";
+        assertTrue(manager.open("env-1", "inst-1", sid, 80, 24, inst, cli).ok());
+
+        // 4-byte UTF-8 duck emoji (F0 9F A6 86) split across two separate reads, with no trailing newline.
+        byte[] duck = "prompt 🦆> ".getBytes(StandardCharsets.UTF_8);
+        int split = "prompt ".length() + 2; // split right inside the 4-byte emoji
+        lastProcess.stdout.push(java.util.Arrays.copyOfRange(duck, 0, split));
+        Thread.sleep(70L); // force separate batch read across BATCH_WINDOW
+        lastProcess.stdout.push(java.util.Arrays.copyOfRange(duck, split, duck.length));
+
+        assertTrue(awaitFrames(f -> "stdout".equals(f.get("stream"))
+                        && frames.stream()
+                        .filter(x -> "stdout".equals(x.get("stream")))
+                        .map(x -> String.valueOf(x.get("data")))
+                        .reduce("", String::concat)
+                        .equals("prompt 🦆> "),
+                2, TimeUnit.SECONDS), "split UTF-8 must reassemble cleanly and flush on idle");
+    }
+
+    @Test
+    void closeInternalCleansSessionMapEvenWhenCallbackThrows() {
+        StatefulShellSessionManager throwingMgr = new StatefulShellSessionManager(
+                new Redactor(),
+                (env, sid, frame) -> {
+                    throw new RuntimeException("simulated callback crash");
+                },
+                argv -> new FakeShellProcess());
+        try {
+            StatefulInstance inst = runningInstance("inst-1", "myenv/app:1");
+            assertTrue(throwingMgr.open("env-1", "inst-1", "sid-crash", 80, 24, inst, cli).ok());
+            assertTrue(throwingMgr.hasSession("sid-crash"));
+
+            throwingMgr.close("sid-crash", StatefulShellSessionManager.REASON_CLOSED_BY_USER);
+            assertFalse(throwingMgr.hasSession("sid-crash"), "session must be removed even on callback throw");
+        } finally {
+            throwingMgr.shutdown();
+        }
     }
 
     private boolean awaitFrames(java.util.function.Predicate<Map<String, Object>> pred,

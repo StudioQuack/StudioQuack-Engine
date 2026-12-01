@@ -104,6 +104,8 @@ final class StreamDuplexPost implements Closeable {
         }
     }
 
+    static final int MAX_RESPONSE_HEADERS = 128;
+
     /**
      * Blocks until the status line and response headers arrive. Must run on the SSE
      * reader thread before {@link #bodyReader()}.
@@ -117,10 +119,14 @@ final class StreamDuplexPost implements Closeable {
         }
         int status = parseStatus(statusLine);
         chunkedResponse = false;
+        int headerCount = 0;
         while (true) {
             String header = readCrLfLine(in);
             if (header == null || header.isEmpty()) {
                 break;
+            }
+            if (++headerCount > MAX_RESPONSE_HEADERS) {
+                throw new IOException("Too many HTTP response headers (>" + MAX_RESPONSE_HEADERS + ")");
             }
             int colon = header.indexOf(':');
             if (colon <= 0) {
@@ -263,6 +269,9 @@ final class StreamDuplexPost implements Closeable {
                 size = Integer.parseInt(hex, 16);
             } catch (NumberFormatException e) {
                 return false;
+            }
+            if (size < 0) {
+                throw new IOException("Invalid negative chunk size");
             }
             if (size == 0) {
                 readCrLfLine(in);

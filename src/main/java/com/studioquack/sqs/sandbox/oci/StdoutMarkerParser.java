@@ -19,6 +19,7 @@ public final class StdoutMarkerParser {
 
     private static final String PORT_PREFIX = "portValue:";
     private static final String RESULT_SEP = ":::result:";
+    public static final String JSON_STR_PREFIX = "sqJsonStr:";
     private static final String EVENT_PREFIX = "sqEvent:::";
     private static final ObjectMapper MAPPER = new ObjectMapper()
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
@@ -50,10 +51,24 @@ public final class StdoutMarkerParser {
                 continue;
             }
             String port = rest.substring(0, idx).trim();
-            if (port.isEmpty()) {
+            if (port.isEmpty() || port.indexOf('\r') >= 0 || port.indexOf('\n') >= 0
+                    || port.contains(RESULT_SEP)) {
                 continue;
             }
-            out.put(port, rest.substring(idx + RESULT_SEP.length()));
+            String rawValue = rest.substring(idx + RESULT_SEP.length());
+            if (rawValue.startsWith(JSON_STR_PREFIX)) {
+                try {
+                    String decoded = MAPPER.readValue(
+                            rawValue.substring(JSON_STR_PREFIX.length()), String.class);
+                    if (decoded != null) {
+                        out.put(port, decoded);
+                    }
+                } catch (Exception ignored) {
+                    // Malformed sqJsonStr marker from untrusted stdout — ignore line safely.
+                }
+            } else {
+                out.put(port, rawValue);
+            }
         }
         return out;
     }

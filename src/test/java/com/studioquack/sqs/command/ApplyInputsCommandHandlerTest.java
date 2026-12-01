@@ -98,7 +98,7 @@ class ApplyInputsCommandHandlerTest {
     }
 
     @Test
-    void applyInputs_fallsBackToTheSingleTargetNodeId_whenNothingIsHeld() {
+    void applyInputs_refusesSingleTargetNodeId_whenNothingIsHeld() {
         SqsEngine engine = liveEngine("pi-a");
         OperatorInputOverrideStore store = mock(OperatorInputOverrideStore.class);
 
@@ -108,8 +108,9 @@ class ApplyInputsCommandHandlerTest {
                         + "{\"targetNodeId\":\"nodeY\",\"portValue\":\"a\"},"
                         + "{\"targetNodeId\":\"nodeY\",\"portValue\":\"b\"}]}"));
 
-        assertTrue(out.succeeded());
-        verify(store).saveOverride(eq(WFE), eq("nodeY"), anyList());
+        assertFalse(out.succeeded());
+        assertTrue(out.error().contains("no failed step is held on run pi-a"), out.error());
+        verify(store, never()).saveOverride(anyString(), anyString(), anyList());
     }
 
     @Test
@@ -231,7 +232,7 @@ class ApplyInputsCommandHandlerTest {
     }
 
     @Test
-    void applyInputs_outputsOnly_fallsBackToTheSingleTargetNodeId_whenNothingIsHeld() {
+    void applyInputs_outputsOnly_refusesWhenNothingIsHeld() {
         SqsEngine engine = liveEngine("pi-a");
         OperatorInputOverrideStore store = mock(OperatorInputOverrideStore.class);
 
@@ -240,8 +241,9 @@ class ApplyInputsCommandHandlerTest {
                 "{\"processInstanceId\":\"pi-a\",\"outputs\":["
                         + "{\"targetNodeId\":\"nodeY\",\"portValue\":\"result\",\"value\":1}]}"));
 
-        assertTrue(out.succeeded());
-        verify(store).saveOutputsOverride(eq(WFE), eq("nodeY"), anyList());
+        assertFalse(out.succeeded());
+        assertTrue(out.error().contains("no failed step is held on run pi-a"), out.error());
+        verify(store, never()).saveOutputsOverride(anyString(), anyString(), anyList());
     }
 
     private static DaemonCommand cmd(String payload) {

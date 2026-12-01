@@ -9,9 +9,12 @@ import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.Locale;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -149,13 +152,41 @@ public class UpdateProbation {
         Path staged = null;
         if (isWindows()) {
             staged = sibling(jar, ".new");
-            Files.copy(previous, staged, StandardCopyOption.REPLACE_EXISTING);
+            stageCopyAtomically(previous, staged);
         } else {
-            Files.move(jar, sibling(jar, FAILED_JAR), StandardCopyOption.REPLACE_EXISTING);
-            Files.move(previous, jar, StandardCopyOption.REPLACE_EXISTING);
+            if (Files.isRegularFile(jar)) {
+                stageCopyAtomically(jar, sibling(jar, FAILED_JAR));
+            }
+            stageCopyAtomically(previous, jar);
+            deleteQuietly(previous);
         }
         if (lifecycle != null) {
             lifecycle.relaunch(jar, staged, 3_000L, "update-rollback");
+        }
+    }
+
+    /**
+     * Copies {@code source} to a sibling staging file, fsyncs, and atomically replaces {@code target}
+     * so {@code target} is never momentarily absent on disk.
+     */
+    private static void stageCopyAtomically(Path source, Path target) throws IOException {
+        Path tmp = target.resolveSibling(target.getFileName().toString() + ".rollback.tmp");
+        boolean moved = false;
+        try {
+            Files.copy(source, tmp, StandardCopyOption.REPLACE_EXISTING);
+            try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.WRITE)) {
+                ch.force(true);
+            }
+            try {
+                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException ignored) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            moved = true;
+        } finally {
+            if (!moved) {
+                deleteQuietly(tmp);
+            }
         }
     }
 

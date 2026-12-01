@@ -49,7 +49,7 @@ class OverlayReverseListenerTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     @Test
-    void postJobs_runsDispatchExecutor_verbatim_and_returns_sqvmJobResponse() throws Exception {
+    void postJobs_disabledByDefault_returns404_andWhenEnabledRunsDispatchExecutor() throws Exception {
         AtomicReference<String> seenRequest = new AtomicReference<>();
         AtomicReference<java.time.Duration> seenDeadline = new AtomicReference<>();
         DispatchExecutor executor = (requestJson, deadline) -> {
@@ -62,6 +62,10 @@ class OverlayReverseListenerTest {
         listener.start();
         try {
             String requestJson = "{\"jobKey\":42,\"envId\":\"env-1\",\"language\":\"python\",\"script\":\"print(1)\"}";
+            HttpResponse<String> disabledResp = post(listener.boundPort(), "/sqvm/v1/jobs", requestJson, null);
+            assertEquals(404, disabledResp.statusCode(), "dormant /sqvm/v1/jobs must return 404 by default");
+
+            listener.setLegacyJobsEndpointEnabled(true);
             HttpResponse<String> resp = post(listener.boundPort(), "/sqvm/v1/jobs", requestJson, null);
 
             assertEquals(200, resp.statusCode());
@@ -77,8 +81,9 @@ class OverlayReverseListenerTest {
     }
 
     @Test
-    void postJobs_withoutExecutor_returns_503() throws Exception {
+    void postJobs_withoutExecutor_returns_503_whenEnabled() throws Exception {
         OverlayReverseListener listener = testListener(null, null);
+        listener.setLegacyJobsEndpointEnabled(true);
         listener.start();
         try {
             HttpResponse<String> resp = post(listener.boundPort(), "/sqvm/v1/jobs", "{}", null);
@@ -286,6 +291,7 @@ class OverlayReverseListenerTest {
     @Test
     void start_withHybridNamedGroups_stillServes() throws Exception {
         OverlayReverseListener listener = testListener((r, d) -> "{}", null);
+        listener.setLegacyJobsEndpointEnabled(true);
         listener.start();
         try {
             assertTrue(listener.isRunning());
@@ -300,6 +306,7 @@ class OverlayReverseListenerTest {
     @Test
     void rebind_sameHost_keepsServing_andRefusesWildcard() throws Exception {
         OverlayReverseListener listener = testListener((r, d) -> "{\"status\":\"COMPLETED\"}", null);
+        listener.setLegacyJobsEndpointEnabled(true);
         listener.start();
         try {
             assertEquals("127.0.0.1", listener.bindHost());
@@ -312,6 +319,61 @@ class OverlayReverseListenerTest {
             assertEquals("127.0.0.1", listener.bindHost());
         } finally {
             listener.stop();
+        }
+    }
+
+    @Test
+    void postOciBlob_rejectsMultiSegmentRef_andMalformedQueryReturns400() throws Exception {
+        OciImageBlobIngestService ingest = new OciImageBlobIngestService(null, null, null, null) {
+            @Override
+            public Result ingest(String ref, String envId, String displayName,
+                                 InputStream body, String presentedBearer) {
+                return new Result(200, Map.of("ref", ref));
+            }
+        };
+        OverlayReverseListener listener = testListener(null, ingest);
+        listener.start();
+        try {
+            HttpResponse<String> multiSeg = post(listener.boundPort(),
+                    "/sqvm/v1/oci-images/nested/ref/blob?envId=env-1", "TAR", "tok");
+            assertEquals(400, multiSeg.statusCode());
+
+            HttpResponse<String> encodedSlash = post(listener.boundPort(),
+                    "/sqvm/v1/oci-images/..%2Fescape/blob?envId=env-1", "TAR", "tok");
+            assertEquals(400, encodedSlash.statusCode());
+
+            int badQueryStatus = rawTlsPostStatus(listener.boundPort(),
+                    "/sqvm/v1/oci-images/my-image/blob?displayName=%ZZ");
+            assertEquals(400, badQueryStatus);
+        } finally {
+            listener.stop();
+        }
+    }
+
+    private static int rawTlsPostStatus(int port, String rawTarget) throws Exception {
+        TrustManager[] trustAll = {new X509ExtendedTrustManager() {
+            @Override public void checkClientTrusted(X509Certificate[] c, String a) { }
+            @Override public void checkClientTrusted(X509Certificate[] c, String a, Socket s) { }
+            @Override public void checkClientTrusted(X509Certificate[] c, String a, SSLEngine e) { }
+            @Override public void checkServerTrusted(X509Certificate[] c, String a) { }
+            @Override public void checkServerTrusted(X509Certificate[] c, String a, Socket s) { }
+            @Override public void checkServerTrusted(X509Certificate[] c, String a, SSLEngine e) { }
+            @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+        }};
+        SSLContext ctx = SSLContext.getInstance("TLS");
+        ctx.init(null, trustAll, new SecureRandom());
+        try (Socket s = ctx.getSocketFactory().createSocket("127.0.0.1", port)) {
+            s.setSoTimeout(5_000);
+            String req = "POST " + rawTarget + " HTTP/1.1\r\n"
+                    + "Host: 127.0.0.1:" + port + "\r\n"
+                    + "Authorization: Bearer tok\r\n"
+                    + "Content-Length: 3\r\n"
+                    + "Connection: close\r\n\r\nTAR";
+            s.getOutputStream().write(req.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            s.getOutputStream().flush();
+            String statusLine = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(s.getInputStream(), java.nio.charset.StandardCharsets.UTF_8)).readLine();
+            return Integer.parseInt(statusLine.split(" ")[1]);
         }
     }
 

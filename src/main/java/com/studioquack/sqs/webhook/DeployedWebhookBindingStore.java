@@ -14,6 +14,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -59,6 +61,7 @@ public class DeployedWebhookBindingStore {
     private final ObjectMapper objectMapper;
 
     private final Object cacheLock = new Object();
+    private long cacheEpoch;
     private final Map<String, List<DeployedWebhookBindingEntity>> cache =
             new LinkedHashMap<>(64, 0.75f, true) {
                 @Override
@@ -173,15 +176,19 @@ public class DeployedWebhookBindingStore {
             return List.of();
         }
         String key = webhookKeyRef.trim();
+        final long epochBefore;
         synchronized (cacheLock) {
             List<DeployedWebhookBindingEntity> hit = cache.get(key);
             if (hit != null) {
                 return hit;
             }
+            epochBefore = cacheEpoch;
         }
         List<DeployedWebhookBindingEntity> loaded = List.copyOf(repository.findByWebhookKeyRef(key));
         synchronized (cacheLock) {
-            cache.put(key, loaded);
+            if (cacheEpoch == epochBefore) {
+                cache.put(key, loaded);
+            }
         }
         return loaded;
     }
@@ -196,6 +203,7 @@ public class DeployedWebhookBindingStore {
     /** Clears the in-memory lookup cache (e.g. after external DB changes or in tests). */
     public void clearCache() {
         synchronized (cacheLock) {
+            cacheEpoch++;
             cache.clear();
         }
     }
@@ -204,7 +212,28 @@ public class DeployedWebhookBindingStore {
         if (keys == null || keys.isEmpty()) {
             return;
         }
+        Set<String> snapshot = Set.copyOf(keys);
+        evictNow(snapshot);
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    evictNow(snapshot);
+                }
+
+                @Override
+                public void afterCompletion(int status) {
+                    if (status != STATUS_COMMITTED) {
+                        evictNow(snapshot);
+                    }
+                }
+            });
+        }
+    }
+
+    private void evictNow(Set<String> keys) {
         synchronized (cacheLock) {
+            cacheEpoch++;
             for (String k : keys) {
                 cache.remove(k);
             }

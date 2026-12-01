@@ -84,6 +84,29 @@ class ContainerfilePolicyTest {
                 "RUN [\"echo\", \"--network=host\"]\n"));
     }
 
+    @Test
+    void sh001_continuation_comments_blank_lines_and_trailing_spaces_are_caught_while_syntax_directive_passes() {
+        // # syntax= must remain allowed.
+        assertDoesNotThrow(() -> ContainerfilePolicy.validate("""
+                # syntax=docker/dockerfile:1
+                FROM scratch
+                RUN --mount=type=cache,target=/cache \\   
+                    # comment inside continuation
+                    
+                    echo ok
+                """));
+        // Trailing spaces after backslash must still continue and catch forbidden flags.
+        assertLine("FROM scratch\nRUN \\   \t\n  --network=host echo hi\n", "not allowed");
+        // Comment and blank lines inside a continued RUN must not terminate continuation.
+        assertLine("""
+                FROM scratch
+                RUN \\
+                # sneaky comment
+                   
+                --mount=type=bind,source=/etc,target=/mnt echo pwn
+                """, "not allowed");
+    }
+
     private static void assertLine(String file, String reason) {
         ContainerfilePolicy.Violation v = assertThrows(ContainerfilePolicy.Violation.class,
                 () -> ContainerfilePolicy.validate(file.startsWith("FROM") || file.startsWith("#")

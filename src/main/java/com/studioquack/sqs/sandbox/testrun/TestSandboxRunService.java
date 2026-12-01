@@ -20,9 +20,12 @@ import com.studioquack.sqs.sandbox.oci.OciImageBuildService;
 import com.studioquack.sqs.sandbox.oci.OciImageBuildService.SyncBuildResult;
 import com.studioquack.sqs.sandbox.oci.SandboxNetworkEnsure;
 import com.studioquack.sqs.sandbox.oci.SandboxNetworks;
+import com.studioquack.sqs.sandbox.oci.SeccompProfile;
 import com.studioquack.sqs.sandbox.oci.ShExec;
 import com.studioquack.sqs.sandbox.oci.SandboxOwnership;
 import com.studioquack.sqs.sandbox.oci.StdoutMarkerParser;
+import com.studioquack.sqs.sandbox.redactor.Redactor;
+import com.studioquack.sqs.sandbox.runtime.ContainerRuntime;
 import com.studioquack.sqs.sandbox.stateful.OciCli;
 import com.studioquack.sqs.sandbox.stateful.StatefulLauncher;
 import com.studioquack.sqs.sandbox.testrun.TestSandboxRunCodec.StagedFile;
@@ -35,10 +38,13 @@ import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -90,10 +96,27 @@ public class TestSandboxRunService {
     private final TestBuildProperties props;
     private final List<String> dnsServers;
     private final BrokerStarter brokerStarter;
+    private final ContainerRuntime runtime;
+    private final Redactor redactor;
     private final Semaphore permits;
     private final TestSandboxRunCodec codec;
 
-    /** Production + test constructor. {@code environment} null → {@link SandboxDns#defaults()}. */
+    /** Back-compat test constructor (no {@link ContainerRuntime} / default {@link Redactor}). */
+    public TestSandboxRunService(OciCli cli,
+                                 OciBuildContextStore contextStore,
+                                 OciImageBuildService buildService,
+                                 HelperRequestRouter helperRouter,
+                                 @Nullable SandboxEgressManager egressManager,
+                                 SandboxOwnership ownership,
+                                 TestBuildProperties props,
+                                 ObjectMapper mapper,
+                                 @Nullable Environment environment,
+                                 @Nullable BrokerStarter brokerStarter) {
+        this(cli, contextStore, buildService, helperRouter, egressManager, ownership,
+                props, mapper, environment, brokerStarter, null, new Redactor());
+    }
+
+    /** Production + full test constructor. {@code environment} null → {@link SandboxDns#defaults()}. */
     @Autowired
     public TestSandboxRunService(OciCli cli,
                                  OciBuildContextStore contextStore,
@@ -104,7 +127,9 @@ public class TestSandboxRunService {
                                  TestBuildProperties props,
                                  ObjectMapper mapper,
                                  @Nullable Environment environment,
-                                 @Nullable BrokerStarter brokerStarter) {
+                                 @Nullable BrokerStarter brokerStarter,
+                                 @Nullable ContainerRuntime runtime,
+                                 @Nullable Redactor redactor) {
         this.cli = cli;
         this.contextStore = contextStore;
         this.buildService = buildService;
@@ -117,6 +142,8 @@ public class TestSandboxRunService {
                 : SandboxDns.parse(environment.getProperty(
                         SandboxDns.CONFIG_KEY, SandboxDns.DEFAULT_SERVERS));
         this.brokerStarter = brokerStarter != null ? brokerStarter : new DefaultBrokerStarter(cli);
+        this.runtime = runtime;
+        this.redactor = redactor != null ? redactor : new Redactor();
         this.permits = new Semaphore(props == null ? 2 : Math.max(0, props.getMaxConcurrent()));
         this.codec = new TestSandboxRunCodec(mapper, props);
     }
@@ -162,6 +189,7 @@ public class TestSandboxRunService {
         String ref = null;
         HelperPipeChannel channel = null;
         boolean imageBuilt = false;
+        Set<String> literals = redactLiterals(caller, null, null);
         try {
             JsonNode root = codec.parseObject(body);
             if (root == null) {
@@ -181,6 +209,7 @@ public class TestSandboxRunService {
 
             HelperJob child = codec.childJob(buildId, root, caller);
             childToken = helperRouter.register(child);
+            literals = redactLiterals(caller, child, childToken);
             log.info("testbuild: registered child buildId={} files={}", buildId, files.size());
 
             String callerEnvId = TestSandboxRunCodec.str(TestSandboxRunCodec.ecGet(caller, "envId"));
@@ -188,12 +217,16 @@ public class TestSandboxRunService {
             SyncBuildResult sync = buildService.buildSync(callerEnvId, buildId, ref, buildWallSecs);
             log.info("testbuild: built buildId={} ref={} success={}", buildId, ref, sync.success());
             if (!sync.success()) {
-                return codec.envelope(false, codec.cap(sync.log()), false, false, false, null, "", "", -1,
-                        List.of(), List.of(), null, sync.error() == null ? "" : sync.error());
+                return codec.envelope(false, redactCap(sync.log(), literals), false, false, false, null, "", "", -1,
+                        List.of(), List.of(), null, redact(sync.error(), literals));
             }
             imageBuilt = true;
 
-            RoutedResponse gated = egressGate(sync);
+            RoutedResponse isolationGated = isolationGate(sync, literals);
+            if (isolationGated != null) {
+                return isolationGated;
+            }
+            RoutedResponse gated = egressGate(sync, literals);
             if (gated != null) {
                 return gated;
             }
@@ -204,7 +237,7 @@ public class TestSandboxRunService {
             });
 
             HardeningArgs hardened = hardeningArgs(ref, childToken, callerEnvId, timeoutSeconds);
-            // Bearer values ride the podman child environment, not -e NAME=value.
+            // Bearer values ride the container env-file, not -e NAME=value.
             OciCli.Result created = cli.run(hardened.toArgv(), null, CREATE_TIMEOUT, hardened.containerEnv());
             // `run -d` stderr is the runtime's own: a cgroup controller crun cannot open is
             // dropped and the create retried, at most once per controller.
@@ -212,8 +245,8 @@ public class TestSandboxRunService {
                 created = cli.run(hardened.toArgv(), null, CREATE_TIMEOUT, hardened.containerEnv());
             }
             if (!created.ok() || created.out().isBlank()) {
-                return codec.envelope(true, codec.cap(sync.log()), true, false, false, null, "", "", -1,
-                        List.of(), List.of(), null, created.firstErrLine());
+                return codec.envelope(true, redactCap(sync.log(), literals), true, false, false, null, "", "", -1,
+                        List.of(), List.of(), null, redact(created.firstErrLine(), literals));
             }
             containerId = created.out();
             log.info("testbuild: started buildId={} ref={} container={}",
@@ -229,12 +262,12 @@ public class TestSandboxRunService {
 
             ListenOutcome listen = waitForListen(containerId, timeoutSeconds);
             if (listen.timedOutRunning()) {
-                String logs = codec.cap(cli.run(List.of(cli.cliPath(), "logs", containerId),
-                        Duration.ofSeconds(timeoutSeconds)).stdout());
-                return codec.envelope(true, codec.cap(sync.log()), true, false, brokerReady, null, logs, "", -1,
+                String logs = redactCap(cli.run(List.of(cli.cliPath(), "logs", containerId),
+                        Duration.ofSeconds(timeoutSeconds)).stdout(), literals);
+                return codec.envelope(true, redactCap(sync.log(), literals), true, false, brokerReady, null, logs, "", -1,
                         TestSandboxRunCodec.copyList(child.mockInvocations()),
-                        TestSandboxRunCodec.copyList(child.logs()),
-                        TestSandboxRunCodec.failureMap(child),
+                        redactLogs(child.logs(), literals),
+                        redactMap(TestSandboxRunCodec.failureMap(child), literals),
                         "app did not listen within timeout");
             }
 
@@ -245,8 +278,8 @@ public class TestSandboxRunService {
             if (!listen.listening()) {
                 OciCli.Result logs = cli.run(List.of(cli.cliPath(), "logs", containerId),
                         Duration.ofSeconds(Math.max(1, timeoutSeconds)));
-                stdout = codec.cap(logs.stdout());
-                stderr = codec.cap(logs.stderr());
+                stdout = redactCap(logs.stdout(), literals);
+                stderr = redactCap(logs.stderr(), literals);
                 exitCode = inspectExitCode(containerId);
                 output = new LinkedHashMap<>(StdoutMarkerParser.parse(logs.stdout()));
             } else {
@@ -257,36 +290,49 @@ public class TestSandboxRunService {
                         ShExec.plantAndRun(StatefulLauncher.bootstrap(), "sq_launcher"));
                 OciCli.Result invoked = cli.run(argv, requestJson.getBytes(StandardCharsets.UTF_8),
                         Duration.ofSeconds(Math.max(1, timeoutSeconds)));
-                stdout = codec.cap(invoked.stdout());
-                stderr = codec.cap(invoked.stderr());
+                stdout = redactCap(invoked.stdout(), literals);
+                stderr = redactCap(invoked.stderr(), literals);
                 exitCode = invoked.ok() ? 0 : invoked.exitCode();
                 output = codec.parseResponseBody(invoked.stdout());
             }
             output = mergeOutputs(childToken, output);
-            return codec.envelope(true, codec.cap(sync.log()), true, listen.listening(), brokerReady, output,
+            return codec.envelope(true, redactCap(sync.log(), literals), true, listen.listening(), brokerReady, output,
                     stdout, stderr, exitCode,
                     TestSandboxRunCodec.copyList(child.mockInvocations()),
-                    TestSandboxRunCodec.copyList(child.logs()),
-                    TestSandboxRunCodec.failureMap(child), "");
+                    redactLogs(child.logs(), literals),
+                    redactMap(TestSandboxRunCodec.failureMap(child), literals), "");
         } catch (IllegalArgumentException e) {
-            return codec.json400(e.getMessage() == null ? "invalid request" : e.getMessage());
+            return codec.json400(e.getMessage() == null ? "invalid request" : redact(e.getMessage(), literals));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return codec.envelope(imageBuilt, "", imageBuilt, false, false, null, "", "", -1,
                     List.of(), List.of(), null, "test build-run interrupted");
         } catch (Exception e) {
+            String redactedMsg = redact(TestSandboxRunCodec.str(e.getMessage()), literals);
             log.warn("testbuild: infra failure buildId={} ref={} container={}: {}",
                     buildId, ref, TestSandboxRunCodec.shortId(containerId),
-                    e.getClass().getSimpleName() + ": " + TestSandboxRunCodec.str(e.getMessage()));
+                    e.getClass().getSimpleName() + ": " + redactedMsg);
             return codec.envelope(imageBuilt, "", imageBuilt, false, false, null, "", "", -1,
-                    List.of(), List.of(), null, TestSandboxRunCodec.str(e.getMessage()));
+                    List.of(), List.of(), null, redactedMsg);
         } finally {
             cleanup(childToken, channel, containerId, ref, buildId);
             permits.release();
         }
     }
 
-    private RoutedResponse egressGate(SyncBuildResult sync) {
+    private RoutedResponse isolationGate(SyncBuildResult sync, Set<String> literals) {
+        if (runtime == null) {
+            return null;
+        }
+        Optional<String> shortfall = runtime.isolationShortfall(null);
+        if (shortfall.isEmpty()) {
+            return null;
+        }
+        return codec.envelope(true, redactCap(sync.log(), literals), false, false, false, null, "", "", -1,
+                List.of(), List.of(), null, redact(shortfall.get(), literals));
+    }
+
+    private RoutedResponse egressGate(SyncBuildResult sync, Set<String> literals) {
         if (egressManager == null) {
             return null;
         }
@@ -294,19 +340,23 @@ public class TestSandboxRunService {
         if (readiness == null || readiness.internetAllowed()) {
             return null;
         }
-        return codec.envelope(true, codec.cap(sync.log()), false, false, false, null, "", "", -1,
+        return codec.envelope(true, redactCap(sync.log(), literals), false, false, false, null, "", "", -1,
                 List.of(), List.of(), null,
-                TestSandboxRunCodec.str(readiness.refusalMessage()));
+                redact(TestSandboxRunCodec.str(readiness.refusalMessage()), literals));
     }
 
     private HardeningArgs hardeningArgs(String ref, String childToken, String callerEnvId, int timeoutSeconds) {
         int ramMb = TestSandboxRunCodec.parseRamMb(props.getRunMemory());
         double cpus = props.getRunCpus() > 0 ? props.getRunCpus() : 1.0;
+        boolean isolationEnforced = runtime != null && runtime.isolationEnforced();
         return HardeningArgs.builder(cli.cliPath(), null, ref)
                 .detached(true)
                 .autoRemove(false)
                 .ownership(ownership)
                 .role(HardeningArgs.ROLE_JOB)
+                .runtimeFlag(runtime == null ? null : runtime.runtimeFlagFor(null))
+                .seccompProfilePath(SeccompProfile.profilePath(isolationEnforced))
+                .seccompRequired(isolationEnforced)
                 .egress(EgressPolicy.OPEN)
                 .limits(SandboxLimits.of(ramMb, timeoutSeconds * 1000L))
                 .cpus(cpus)
@@ -319,6 +369,56 @@ public class TestSandboxRunService {
                 .env("SQVM_HELPER_TOKEN", childToken)
                 .env("SQ_HELPER_CALLER_ENV_ID", callerEnvId)
                 .build();
+    }
+
+    private Set<String> redactLiterals(@Nullable HelperJob caller, @Nullable HelperJob child,
+                                       @Nullable String childToken) {
+        LinkedHashSet<String> out = new LinkedHashSet<>();
+        if (caller != null && caller.secretLiterals() != null) {
+            out.addAll(caller.secretLiterals());
+        }
+        if (child != null && child.secretLiterals() != null) {
+            out.addAll(child.secretLiterals());
+        }
+        if (childToken != null && !childToken.isBlank()) {
+            out.add(childToken);
+        }
+        return out.isEmpty() ? Set.of() : Set.copyOf(out);
+    }
+
+    private String redact(@Nullable String value, Set<String> literals) {
+        if (value == null || value.isEmpty()) {
+            return "";
+        }
+        String scrubbed = redactor.redact(value, literals);
+        return scrubbed == null ? "" : scrubbed;
+    }
+
+    private String redactCap(@Nullable String value, Set<String> literals) {
+        return codec.cap(redact(value, literals));
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Map<String, Object>> redactLogs(@Nullable List<Map<String, Object>> rawLogs, Set<String> literals) {
+        List<Map<String, Object>> copied = TestSandboxRunCodec.copyList(rawLogs);
+        if (copied.isEmpty()) {
+            return copied;
+        }
+        List<Map<String, Object>> out = new ArrayList<>(copied.size());
+        for (Map<String, Object> entry : copied) {
+            Object scrubbed = redactor.redactTree(entry, literals);
+            out.add(scrubbed instanceof Map<?, ?> m ? (Map<String, Object>) m : entry);
+        }
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> redactMap(@Nullable Map<String, Object> map, Set<String> literals) {
+        if (map == null) {
+            return null;
+        }
+        Object scrubbed = redactor.redactTree(map, literals);
+        return scrubbed instanceof Map<?, ?> m ? (Map<String, Object>) m : map;
     }
 
     private ListenOutcome waitForListen(String cid, int timeoutSeconds) throws InterruptedException {
@@ -389,7 +489,8 @@ public class TestSandboxRunService {
             cli.run(List.of(cli.cliPath(), "rm", "-f", containerId), RM_TIMEOUT);
         }
         if (ref != null && !ref.isBlank()) {
-            cli.run(List.of(cli.cliPath(), "rmi", "-f", ref), RMI_TIMEOUT);
+            String safeRef = HardeningArgs.requireSafeImageRef(ref);
+            cli.run(List.of(cli.cliPath(), "rmi", "-f", "--", safeRef), RMI_TIMEOUT);
         }
         if (buildId != null) {
             contextStore.deleteContext(buildId);

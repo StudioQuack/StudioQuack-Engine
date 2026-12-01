@@ -61,21 +61,30 @@ public class DispatchResultCoordinator {
                     dispatchId, cancellationRegistry.cancelReason(dispatchId));
             return false;
         }
-        // Sandbox wait is over — do not let a racing cancel interrupt this H2 resume.
-        cancellationRegistry.markEnginePhase(dispatchId);
         DispatchExecutionRegistry.WaitState state = registry.find(dispatchId).orElse(null);
         if (state == null) {
             log.debug("deliverSuccess: no wait-state for dispatchId={} (already resolved?) — no-op", dispatchId);
             return false;
         }
+        cancellationRegistry.markPollingPhase(dispatchId);
         String executionId = resolveParkedExecution(state);
+        // ReceiveTask poll finished — enter engine phase before touching Activiti/H2.
+        cancellationRegistry.markEnginePhase(dispatchId);
+        if (cancellationRegistry.isCancelled(dispatchId)) {
+            log.debug("deliverSuccess: dispatchId={} cancelled during park poll — refusing resume", dispatchId);
+            return false;
+        }
         if (executionId == null) {
             log.warn("deliverSuccess: ReceiveTask {} for pi={} not parked within budget; leaving PENDING "
                     + "for the orphan sweeper.", state.waitActivityId(), state.processInstanceId());
             return false;
         }
+        if (registry.claim(dispatchId).isEmpty()) {
+            log.debug("deliverSuccess: dispatchId={} already claimed by another thread — no-op", dispatchId);
+            return false;
+        }
         engineTriggerService.complete(executionId, engineVars, routeTokens);
-        registry.complete(dispatchId);
+        registry.markResolvedDurable(dispatchId);
         log.info("dispatch.resume.ok dispatchId={} node={} exec={}",
                 dispatchId, state.nodeId(), executionId);
         return true;
@@ -102,21 +111,30 @@ public class DispatchResultCoordinator {
                     dispatchId, cancellationRegistry.cancelReason(dispatchId));
             return false;
         }
-        // Sandbox wait is over — do not let a racing cancel interrupt this H2 resume.
-        cancellationRegistry.markEnginePhase(dispatchId);
         DispatchExecutionRegistry.WaitState state = registry.find(dispatchId).orElse(null);
         if (state == null) {
             log.debug("deliverFailure: no wait-state for dispatchId={} — no-op", dispatchId);
             return false;
         }
+        cancellationRegistry.markPollingPhase(dispatchId);
         String executionId = resolveParkedExecution(state);
+        // ReceiveTask poll finished — enter engine phase before touching Activiti/H2.
+        cancellationRegistry.markEnginePhase(dispatchId);
+        if (cancellationRegistry.isCancelled(dispatchId)) {
+            log.debug("deliverFailure: dispatchId={} cancelled during park poll — refusing resume", dispatchId);
+            return false;
+        }
         if (executionId == null) {
             log.warn("deliverFailure: ReceiveTask {} for pi={} not parked within budget; leaving PENDING.",
                     state.waitActivityId(), state.processInstanceId());
             return false;
         }
+        if (registry.claim(dispatchId).isEmpty()) {
+            log.debug("deliverFailure: dispatchId={} already claimed by another thread — no-op", dispatchId);
+            return false;
+        }
         engineTriggerService.fail(executionId, errorCode, errorMessage, failureKind, exitCode);
-        registry.complete(dispatchId);
+        registry.markResolvedDurable(dispatchId);
         log.info("dispatch.resume.fail dispatchId={} node={} code={} kind={} exec={}",
                 dispatchId, state.nodeId(), errorCode, failureKind, executionId);
         return true;

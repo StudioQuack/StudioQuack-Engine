@@ -67,6 +67,25 @@ class RedactorTest {
     }
 
     @Test
+    void secret_literals_run_before_regexes_and_longest_first() {
+        String dsnSecret = "postgres://admin:S3cr3t@10.0.0.5:5432/prod";
+        String emailSecret = "svc-secret@internal.example.com";
+        String digitSecret = "apiKey_12345678901_end";
+        String logLine = "conn=" + dsnSecret + " mail=" + emailSecret + " k=" + digitSecret + " peer=192.168.1.9";
+        String scrubbed = redactor.redact(logLine, List.of(dsnSecret, emailSecret, digitSecret));
+
+        assertFalse(scrubbed.contains("S3cr3t"), scrubbed);
+        assertFalse(scrubbed.contains("svc-secret"), scrubbed);
+        assertFalse(scrubbed.contains("apiKey_"), scrubbed);
+        assertEquals("conn=[redacted-secret] mail=[redacted-secret] k=[redacted-secret] peer=[redacted-ip]",
+                scrubbed);
+
+        assertEquals("val=[redacted-secret]",
+                redactor.redact("val=tok_abcdef", List.of("tok", "tok_abcdef")),
+                "longer superstring secret must replace before shorter prefix secret");
+    }
+
+    @Test
     void empty_and_null_short_circuit() {
         assertEquals("", redactor.redact(""));
         assertEquals(null, redactor.redact(null));

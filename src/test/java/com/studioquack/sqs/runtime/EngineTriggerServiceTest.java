@@ -95,4 +95,21 @@ class EngineTriggerServiceTest {
         assertThrows(IllegalStateException.class,
                 () -> svc.complete("exec-1", Map.of(EngineVariableNames.STUDIOQUACK_REF, ref)));
     }
+
+    @Test
+    void fail_redacts_and_truncates_error_message_at_512_chars() {
+        SqsEngine engine = mock(SqsEngine.class);
+        EngineTriggerService svc = new EngineTriggerService(engine);
+
+        String raw = "Authorization: Bearer sk-abcdefghijklmnopqrstuvwxyz123456 " + "z".repeat(700);
+        svc.fail("exec-redact", "SANDBOX_FAILED", raw);
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Map<String, Object>> vars = ArgumentCaptor.forClass(Map.class);
+        verify(engine).trigger(org.mockito.ArgumentMatchers.eq("exec-redact"), vars.capture());
+        String stored = (String) vars.getValue().get(EngineVariableNames.ERROR_MESSAGE);
+        org.junit.jupiter.api.Assertions.assertNotNull(stored);
+        org.junit.jupiter.api.Assertions.assertTrue(stored.length() <= EngineTriggerService.MAX_ERROR_MESSAGE_LENGTH);
+        org.junit.jupiter.api.Assertions.assertFalse(stored.contains("sk-abcdefghijklmnopqrstuvwxyz123456"));
+    }
 }

@@ -34,7 +34,7 @@ public class NetHandshakeException extends RuntimeException {
     }
 
     public boolean envNotFound() {
-        return status == 404 || ERROR_ENV_NOT_FOUND.equals(errorCode);
+        return status == 404 && ERROR_ENV_NOT_FOUND.equals(errorCode);
     }
 
     public boolean networkUnavailable() {

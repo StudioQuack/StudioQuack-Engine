@@ -16,6 +16,7 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -112,6 +113,20 @@ class KemIkmStoreSealedTest {
         assertArrayEquals(ikm, loaded.get());
         // …and the legacy reader (no custody wired, e.g. an old binary) reads the same file.
         assertArrayEquals(ikm, KemIkmStore.under(dataDir).load().orElseThrow());
+    }
+
+    @Test
+    void plaintextDowngradeAfterSealedMarker_throwsSecurityExceptionFailClosed() throws Exception {
+        DaemonFileCustody custody = custody(new InMemorySecretManager(), ENV_A);
+        KemIkmStore store = KemIkmStore.under(dataDir, custody.kemIkm(dataDir));
+        store.save(ikm());
+        assertTrue(Files.exists(store.path().resolveSibling("ikm.b64.sealed")),
+                "sealing must write <file>.sealed anti-downgrade marker");
+
+        // Attacker replaces sealed ikm.b64 with unsealed base64url bytes while .sealed marker exists.
+        Files.writeString(store.path(), "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoxMjM0NTY");
+        assertThrows(SecurityException.class, store::load,
+                "unsealed bytes after .sealed marker must fail closed");
     }
 
     // --- helpers ------------------------------------------------------------------------------

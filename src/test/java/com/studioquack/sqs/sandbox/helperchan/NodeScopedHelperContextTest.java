@@ -41,4 +41,28 @@ class NodeScopedHelperContextTest {
         assertTrue(ec.toString().contains("sec_0000000000000000000000bb"),
                 "source map must stay intact for execute()");
     }
+
+    @Test
+    void scrubs_nested_currentNode_and_whitespace_padded_secret_handles() {
+        Map<String, Object> nestedFakeCurrentNode = new LinkedHashMap<>();
+        nestedFakeCurrentNode.put("$secretRef", "sec_111111111111111111111111:v1");
+        nestedFakeCurrentNode.put("paddedCompact", "  $secretRef:sec_222222222222222222222222:v2  ");
+        nestedFakeCurrentNode.put("paddedBare", "\nsec_333333333333333333333333\t");
+
+        Map<String, Object> nodeB = new LinkedHashMap<>();
+        nodeB.put("id", "nodeB");
+        nodeB.put("currentNode", nestedFakeCurrentNode);
+
+        Map<String, Object> ec = new LinkedHashMap<>();
+        ec.put("currentNode", Map.of("apiKey", "resolved-plaintext-for-nodeA"));
+        ec.put("nodes", List.of(nodeB));
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> out = (Map<String, Object>) NodeScopedHelperContext.project(ec);
+        String flat = out.toString();
+        assertTrue(flat.contains("resolved-plaintext-for-nodeA"));
+        assertFalse(flat.contains("sec_111111111111111111111111"), flat);
+        assertFalse(flat.contains("sec_222222222222222222222222"), flat);
+        assertFalse(flat.contains("sec_333333333333333333333333"), flat);
+    }
 }

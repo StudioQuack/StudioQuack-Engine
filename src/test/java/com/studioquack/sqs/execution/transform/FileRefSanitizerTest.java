@@ -84,4 +84,30 @@ class FileRefSanitizerTest {
         assertEquals("sq-file", got.get("source"));
         assertNull(got.get("data"));
     }
+
+    @Test
+    void stripInlineFileBytes_copiesOnWriteForUnmodifiableMapsAndCapsDepth() {
+        Map<String, Object> immutableOuter = Map.of(
+                "docs", java.util.List.of(Map.of(
+                        "fileId", "sq-file:imm-1",
+                        "data", "INLINE_BYTES")));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> out = (Map<String, Object>) FileRefSanitizer.stripInlineFileBytes(immutableOuter);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> inner = (Map<String, Object>) ((java.util.List<?>) out.get("docs")).get(0);
+        assertEquals("sq-file:imm-1", inner.get("fileId"));
+        assertNull(inner.get("data"));
+
+        // Nesting past MAX_DEPTH (32) must never StackOverflow.
+        Map<String, Object> deep = new LinkedHashMap<>();
+        Map<String, Object> cursor = deep;
+        for (int i = 0; i < 60; i++) {
+            Map<String, Object> child = new LinkedHashMap<>();
+            cursor.put("n", child);
+            cursor = child;
+        }
+        cursor.put("fileId", "sq-file:deep");
+        cursor.put("data", "preserved-past-depth-cap");
+        org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> FileRefSanitizer.stripInlineFileBytes(deep));
+    }
 }

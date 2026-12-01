@@ -51,6 +51,10 @@ public class DurableJobQueue {
         public String workflowExecutionId;
     }
 
+    private static final long TERMINAL_RETENTION_MS = 604_800_000L; // 7 days
+    private static final int COMPACT_OP_INTERVAL = 500;
+    private static final int MAX_STREAM_WAL_CHARS = 128 * 1024;
+
     private final ObjectMapper mapper;
     private final Path walPath;
     /** Normalized enrolled env id ({@code ""} when channel not configured). */
@@ -61,14 +65,20 @@ public class DurableJobQueue {
     private final Deque<String> readyOrder = new ArrayDeque<>();
     private final Object lock = new Object();
     private volatile WriteAheadLog wal;
+    private int writesSinceCompact;
 
     @Autowired
     public DurableJobQueue(ObjectMapper mapper,
                            @Value("${sqs.sandbox.wal-path:}") String walPathProp,
-                           @Value("${sqs.channel.env-id:}") String environmentId) {
+                           @Value("${sqs.channel.env-id:}") String environmentId,
+                           @Value("${sqs.data-dir:${SQS_DATA_DIR:./data}}") String dataDir) {
         this.mapper = mapper;
-        this.walPath = resolvePath(walPathProp);
+        this.walPath = resolvePath(walPathProp, dataDir);
         this.currentEnvironmentId = normalizeEnvId(environmentId);
+    }
+
+    public DurableJobQueue(ObjectMapper mapper, String walPathProp, String environmentId) {
+        this(mapper, walPathProp, environmentId, null);
     }
 
     private DurableJobQueue(Path walPath, ObjectMapper mapper, String environmentId) {
@@ -107,21 +117,39 @@ public class DurableJobQueue {
         this.wal = new WriteAheadLog(walPath, mapper);
         List<WalRecord> records = wal.replay(msg -> log.warn("job-queue: {}", msg));
         int requeued = 0;
+        boolean legacySecretsScrubbed = false;
+        long cutoff = System.currentTimeMillis() - TERMINAL_RETENTION_MS;
+        int expiredRemoved = 0;
         synchronized (lock) {
             for (WalRecord r : records) {
+                if (r.source() != null && r.source().contains("__SQ_CONTEXT__")) {
+                    legacySecretsScrubbed = true;
+                }
                 Job job = foldInto(all.computeIfAbsent(r.jobId(), k -> newJob(r)), r);
                 all.put(r.jobId(), job);
             }
+            List<String> expiredIds = new ArrayList<>();
             // A job left RUNNING by a crash is re-queued for a fresh lease (sweeper owns dedup).
             for (Job job : all.values()) {
                 if (job.state == JobState.QUEUED || job.state == JobState.RUNNING) {
                     job.state = JobState.QUEUED;
                     readyOrder.addLast(job.id);
                     requeued++;
+                } else if (job.state != null && job.state.terminal()
+                        && job.finishedAt > 0 && job.finishedAt < cutoff) {
+                    expiredIds.add(job.id);
                 }
             }
+            for (String id : expiredIds) {
+                all.remove(id);
+                expiredRemoved++;
+            }
+            if (legacySecretsScrubbed || expiredRemoved > 0 || records.size() > (all.size() * 3 + 64)) {
+                compactLocked();
+            }
         }
-        log.info("job-queue: WAL replayed path={} jobs={} requeued={}", walPath, all.size(), requeued);
+        log.info("job-queue: WAL replayed path={} jobs={} requeued={} scrubbedLegacySecrets={}",
+                walPath, all.size(), requeued, legacySecretsScrubbed);
     }
 
     @PreDestroy
@@ -147,13 +175,15 @@ public class DurableJobQueue {
      */
     public String submit(String jobId, String language, String source, String workflowExecutionId) {
         long now = System.currentTimeMillis();
-        appendSafe(WalRecord.submit(jobId, language, source, currentEnvironmentId,
-                workflowExecutionId, now));
+        String safeSource = (source != null && source.contains("__SQ_CONTEXT__")) ? null : source;
+        WalRecord submitRecord = WalRecord.submit(jobId, language, safeSource, currentEnvironmentId,
+                workflowExecutionId, now);
         synchronized (lock) {
+            appendSubmitLocked(submitRecord);
             Job job = new Job();
             job.id = jobId;
             job.language = language;
-            job.source = source;
+            job.source = safeSource;
             job.state = JobState.QUEUED;
             job.enqueuedAt = now;
             job.environmentId = currentEnvironmentId;
@@ -196,18 +226,18 @@ public class DurableJobQueue {
                     readyOrder.addLast(id); // not our language — keep it queued
                     continue;
                 }
+                appendLocked(WalRecord.lease(id, now));
                 job.state = JobState.RUNNING;
                 job.startedAt = now;
-                appendSafe(WalRecord.lease(id, now));
-                return Optional.of(job);
+                return Optional.of(copyJob(job));
             }
         }
         return Optional.empty();
     }
 
     /**
-     * Leases one known job id. Dispatch delegates use this form so concurrent submissions cannot
-     * accidentally mark a different FIFO job as RUNNING.
+     * Leases one known job id within the current install scope. Dispatch delegates use this form so
+     * concurrent submissions cannot accidentally mark a different FIFO job as RUNNING.
      */
     public Optional<Job> leaseById(String jobId) {
         if (jobId == null || jobId.isBlank()) {
@@ -216,14 +246,14 @@ public class DurableJobQueue {
         long now = System.currentTimeMillis();
         synchronized (lock) {
             Job job = all.get(jobId);
-            if (job == null || job.state != JobState.QUEUED) {
+            if (job == null || job.state != JobState.QUEUED || !isLeasableByCurrentInstall(job)) {
                 return Optional.empty();
             }
+            appendLocked(WalRecord.lease(jobId, now));
             job.state = JobState.RUNNING;
             job.startedAt = now;
             readyOrder.remove(jobId);
-            appendSafe(WalRecord.lease(jobId, now));
-            return Optional.of(job);
+            return Optional.of(copyJob(job));
         }
     }
 
@@ -231,20 +261,25 @@ public class DurableJobQueue {
     public void finish(String jobId, JobState state, int exitCode, String stdout, String stderr,
                        String errorMsg, Map<String, String> outputs) {
         long now = System.currentTimeMillis();
+        Map<String, String> copiedOutputs = outputs == null ? null : Map.copyOf(outputs);
         synchronized (lock) {
             Job job = all.get(jobId);
             if (job == null || job.state.terminal()) {
                 return; // Idempotent finish.
             }
+            appendLocked(WalRecord.finish(
+                    jobId, state, exitCode,
+                    capForWal(stdout), capForWal(stderr), capForWal(errorMsg),
+                    copiedOutputs, now));
             job.state = state;
             job.exitCode = exitCode;
             job.stdout = stdout;
             job.stderr = stderr;
             job.errorMsg = errorMsg;
-            job.outputs = outputs;
+            job.outputs = copiedOutputs;
             job.finishedAt = now;
+            maybeCompactAfterTerminalLocked();
         }
-        appendSafe(WalRecord.finish(jobId, state, exitCode, stdout, stderr, errorMsg, outputs, now));
     }
 
     /** Cancels a queued/running job (idempotent for terminal jobs). */
@@ -255,30 +290,38 @@ public class DurableJobQueue {
             if (job == null || job.state.terminal()) {
                 return;
             }
+            appendLocked(WalRecord.cancel(jobId, capForWal(reason), now));
             job.state = JobState.CANCELLED;
             job.errorMsg = reason;
             job.finishedAt = now;
             readyOrder.remove(jobId);
+            maybeCompactAfterTerminalLocked();
         }
-        appendSafe(WalRecord.cancel(jobId, reason, now));
     }
 
-    /** @return the derived job by id. */
+    /** @return a defensive snapshot of the derived job by id if visible to the current install. */
     public Optional<Job> get(String jobId) {
-        return Optional.ofNullable(all.get(jobId));
+        if (jobId == null || jobId.isBlank()) {
+            return Optional.empty();
+        }
+        synchronized (lock) {
+            Job job = all.get(jobId);
+            if (job == null || !isLeasableByCurrentInstall(job)) {
+                return Optional.empty();
+            }
+            return Optional.of(copyJob(job));
+        }
     }
 
     /**
-     * Snapshot of jobs belonging to the current install.
-     * Filters the in-memory {@code all} map by env id (no secondary index — map is already
-     * fully loaded from the WAL).
+     * Snapshot of jobs belonging to the current install (defensive copies).
      */
     public List<Job> snapshot() {
         synchronized (lock) {
             List<Job> out = new ArrayList<>();
             for (Job j : all.values()) {
                 if (belongsToCurrentInstall(j)) {
-                    out.add(j);
+                    out.add(copyJob(j));
                 }
             }
             return out;
@@ -352,7 +395,22 @@ public class DurableJobQueue {
         return environmentId == null || environmentId.isBlank() ? "" : environmentId;
     }
 
-    private void appendSafe(WalRecord record) {
+    private void appendSubmitLocked(WalRecord record) {
+        WriteAheadLog w = this.wal;
+        if (w == null) {
+            return; // WAL disabled this boot — in-memory only
+        }
+        try {
+            w.append(record);
+        } catch (IOException e) {
+            if (e.getMessage() != null && e.getMessage().contains("record too large")) {
+                throw new IllegalArgumentException("job-queue: submit record exceeds WAL limit", e);
+            }
+            log.warn("job-queue: WAL append failed op={} job={}: {}", record.op(), record.jobId(), e.getMessage());
+        }
+    }
+
+    private void appendLocked(WalRecord record) {
         WriteAheadLog w = this.wal;
         if (w == null) {
             return; // WAL disabled this boot — in-memory only
@@ -364,6 +422,80 @@ public class DurableJobQueue {
         }
     }
 
+    private void maybeCompactAfterTerminalLocked() {
+        if (++writesSinceCompact >= COMPACT_OP_INTERVAL) {
+            writesSinceCompact = 0;
+            compactLocked();
+        }
+    }
+
+    private void compactLocked() {
+        WriteAheadLog w = this.wal;
+        if (w == null) {
+            return;
+        }
+        long cutoff = System.currentTimeMillis() - TERMINAL_RETENTION_MS;
+        List<String> expiredIds = new ArrayList<>();
+        List<WalRecord> compacted = new ArrayList<>(all.size());
+        for (Job j : all.values()) {
+            if (j.state != null && j.state.terminal() && j.finishedAt > 0 && j.finishedAt < cutoff) {
+                expiredIds.add(j.id);
+                continue;
+            }
+            String safeSource = (j.source != null && j.source.contains("__SQ_CONTEXT__")) ? null : j.source;
+            compacted.add(new WalRecord(
+                    WalRecord.OP_SUBMIT,
+                    j.id,
+                    j.language,
+                    safeSource,
+                    j.state,
+                    j.exitCode,
+                    capForWal(j.stdout),
+                    capForWal(j.stderr),
+                    capForWal(j.errorMsg),
+                    j.outputs,
+                    j.enqueuedAt > 0 ? j.enqueuedAt : null,
+                    j.startedAt > 0 ? j.startedAt : null,
+                    j.finishedAt > 0 ? j.finishedAt : null,
+                    j.environmentId,
+                    j.workflowExecutionId));
+        }
+        for (String id : expiredIds) {
+            all.remove(id);
+        }
+        try {
+            w.rewrite(compacted);
+        } catch (IOException e) {
+            log.warn("job-queue: WAL compaction failed ({})", e.getMessage());
+        }
+    }
+
+    private static String capForWal(String s) {
+        if (s == null || s.length() <= MAX_STREAM_WAL_CHARS) {
+            return s;
+        }
+        return s.substring(0, MAX_STREAM_WAL_CHARS);
+    }
+
+    private static Job copyJob(Job src) {
+        Job c = new Job();
+        c.id = src.id;
+        c.language = src.language;
+        c.source = src.source;
+        c.state = src.state;
+        c.exitCode = src.exitCode;
+        c.stdout = src.stdout;
+        c.stderr = src.stderr;
+        c.errorMsg = src.errorMsg;
+        c.outputs = src.outputs == null ? null : Map.copyOf(src.outputs);
+        c.enqueuedAt = src.enqueuedAt;
+        c.startedAt = src.startedAt;
+        c.finishedAt = src.finishedAt;
+        c.environmentId = src.environmentId;
+        c.workflowExecutionId = src.workflowExecutionId;
+        return c;
+    }
+
     private static Job newJob(WalRecord r) {
         Job j = new Job();
         j.id = r.jobId();
@@ -371,13 +503,13 @@ public class DurableJobQueue {
         return j;
     }
 
-    /** Applies one WAL record onto the derived job (fold). */
+    /** Applies one WAL record onto the derived job (fold), scrubbing any legacy {@code __SQ_CONTEXT__}. */
     private static Job foldInto(Job j, WalRecord r) {
         if (r.language() != null) {
             j.language = r.language();
         }
         if (r.source() != null) {
-            j.source = r.source();
+            j.source = r.source().contains("__SQ_CONTEXT__") ? null : r.source();
         }
         if (r.state() != null) {
             j.state = r.state();
@@ -417,12 +549,13 @@ public class DurableJobQueue {
         return j;
     }
 
-    private static Path resolvePath(String prop) {
+    private static Path resolvePath(String prop, String configuredDataDir) {
         if (prop != null && !prop.isBlank()) {
-            return Path.of(prop);
+            return Path.of(prop.trim()).toAbsolutePath().normalize();
         }
-        String dataDir = System.getenv().getOrDefault("SQS_DATA_DIR",
-                System.getProperty("java.io.tmpdir", "."));
-        return Path.of(dataDir, "sqs-jobs.wal");
+        String base = (configuredDataDir != null && !configuredDataDir.isBlank())
+                ? configuredDataDir.trim()
+                : System.getenv().getOrDefault("SQS_DATA_DIR", "./data");
+        return Path.of(base).toAbsolutePath().normalize().resolve("wal").resolve("sqs-jobs.wal");
     }
 }

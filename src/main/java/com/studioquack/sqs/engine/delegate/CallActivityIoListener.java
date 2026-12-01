@@ -194,7 +194,7 @@ public class CallActivityIoListener implements ExecutionListener {
             return;
         }
         Map<String, Object> envelope = new LinkedHashMap<>();
-        String childPiId = latestChildInstanceId(engine, execution.getProcessInstanceId());
+        String childPiId = resolveChildInstanceId(execution, engine, nodeId);
         if (childPiId != null) {
             envelope.put(FIELD_CHILD_PI, childPiId);
         }
@@ -246,13 +246,67 @@ public class CallActivityIoListener implements ExecutionListener {
         return null;
     }
 
-    /** The latest child instance of this parent — the one whose completion resumed the token. */
-    private String latestChildInstanceId(SqsEngine engine, String parentProcessInstanceId) {
+    /**
+     * Resolves the child historic process instance spawned by THIS call-activity execution
+     * ({@code superProcessInstanceId} + call-activity {@code executionId} / execution-local key pin)
+     * so concurrent parallel call activities never cross-read one another's child instance.
+     */
+    private String resolveChildInstanceId(DelegateExecution execution, SqsEngine engine, String nodeId) {
+        String parentProcessInstanceId = execution.getProcessInstanceId();
+        if (StringUtils.isBlank(parentProcessInstanceId)) {
+            return null;
+        }
+        // 1) Correlate directly via the call-activity HistoricActivityInstance for this executionId.
+        String callExecutionId = execution.getId();
+        String activityId = execution.getCurrentActivityId();
+        if (StringUtils.isNotBlank(callExecutionId) && StringUtils.isNotBlank(activityId)) {
+            try {
+                var actQuery = engine.historicActivityInstances(parentProcessInstanceId);
+                if (actQuery != null) {
+                    var activities = actQuery
+                            .executionId(callExecutionId)
+                            .activityId(activityId)
+                            .orderByHistoricActivityInstanceStartTime().desc()
+                            .listPage(0, 2);
+                    if (activities != null) {
+                        for (var act : activities) {
+                            if (act != null && StringUtils.isNotBlank(act.getCalledProcessInstanceId())) {
+                                String calledId = act.getCalledProcessInstanceId();
+                                var verified = engine.historicProcessInstances()
+                                        .superProcessInstanceId(parentProcessInstanceId)
+                                        .processInstanceId(calledId)
+                                        .listPage(0, 2);
+                                if (verified != null && verified.size() == 1) {
+                                    return verified.get(0).getId();
+                                }
+                                return calledId;
+                            }
+                        }
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                // Fall back to execution-local businessKey pin below.
+            }
+        }
+        // 2) Correlate by superProcessInstanceId + the execution-local child businessKey pinned in onStart.
+        Object pinnedBkObj = execution.getVariableLocal(EngineVariableNames.callBusinessKeyVariableName(nodeId));
+        if (pinnedBkObj != null && StringUtils.isNotBlank(String.valueOf(pinnedBkObj))) {
+            String pinnedBk = String.valueOf(pinnedBkObj);
+            var byPinnedBk = engine.historicProcessInstances()
+                    .superProcessInstanceId(parentProcessInstanceId)
+                    .processInstanceBusinessKey(pinnedBk)
+                    .orderByProcessInstanceStartTime().desc()
+                    .listPage(0, 2);
+            if (byPinnedBk != null && !byPinnedBk.isEmpty()) {
+                return byPinnedBk.get(0).getId();
+            }
+        }
+        // 3) Fallback when neither pin is present (e.g. legacy/synthetic test setup).
         var children = engine.historicProcessInstances()
                 .superProcessInstanceId(parentProcessInstanceId)
                 .orderByProcessInstanceStartTime().desc()
                 .listPage(0, 1);
-        return children.isEmpty() ? null : children.get(0).getId();
+        return (children == null || children.isEmpty()) ? null : children.get(0).getId();
     }
 
     /**

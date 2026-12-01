@@ -39,6 +39,7 @@ public class NetHandshakeClient {
     private final OverlayPeerDirectoryAdapter overlayPeerDirectory;
     private final NetworkRuleStore networkRuleStore;
     private volatile com.studioquack.sqs.channel.wg.mesh.CrossEnvGrantStore crossEnvGrantStore;
+    private volatile com.studioquack.sqs.channel.wg.mesh.CrossEnvAuthorizationClient crossEnvAuthorizationClient;
     private final Duration timeout = Duration.ofSeconds(20);
 
     private volatile NetHandshakeResult last;
@@ -107,9 +108,11 @@ public class NetHandshakeClient {
                 mapper.writeValueAsString(req), timeout);
         int status = resp.statusCode();
         if (status == 404) {
-            throw new NetHandshakeException(status, NetHandshakeException.ERROR_ENV_NOT_FOUND,
-                    "net handshake: " + NetHandshakeException.ERROR_ENV_NOT_FOUND
-                            + " body=" + ChannelHttp.trim(resp.body()), null);
+            String errCode = errorCodeOf(resp.body());
+            throw new NetHandshakeException(status, errCode,
+                    "net handshake: status 404" + (errCode.isEmpty() ? "" : " " + errCode)
+                            + " body=" + ChannelHttp.trim(resp.body()),
+                    parseRetryAfter(resp));
         }
         if (status == 503) {
             throw new NetHandshakeException(status, NetHandshakeException.ERROR_NETWORK_UNAVAILABLE,
@@ -160,10 +163,18 @@ public class NetHandshakeClient {
     }
 
     /**
-     * The store every handshake refreshes with the backend's inbound grant set.
+     * The store every handshake refreshes with the control plane's inbound grant set.
      */
     public void setCrossEnvGrantStore(com.studioquack.sqs.channel.wg.mesh.CrossEnvGrantStore store) {
         this.crossEnvGrantStore = store;
+    }
+
+    /**
+     * On-miss cross-env authorization cache evicted whenever a handshake updates the grant set.
+     */
+    public void setCrossEnvAuthorizationClient(
+            com.studioquack.sqs.channel.wg.mesh.CrossEnvAuthorizationClient client) {
+        this.crossEnvAuthorizationClient = client;
     }
 
     /**
@@ -235,6 +246,10 @@ public class NetHandshakeClient {
         com.studioquack.sqs.channel.wg.mesh.CrossEnvGrantStore inbound = this.crossEnvGrantStore;
         if (inbound != null && result.crossEnvInbound() != null) {
             inbound.replace(result.crossEnvInbound());
+        }
+        com.studioquack.sqs.channel.wg.mesh.CrossEnvAuthorizationClient authz = this.crossEnvAuthorizationClient;
+        if (authz != null) {
+            authz.evictAll();
         }
         if (listenerKeys != null && result.listenerCertPem() != null && !result.listenerCertPem().isBlank()) {
             X509Certificate leaf = MeshTls.parseFirstCert(result.listenerCertPem());

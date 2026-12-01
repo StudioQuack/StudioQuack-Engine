@@ -2,6 +2,7 @@ package com.studioquack.sqs.channel.config;
 
 import com.studioquack.sqs.secrets.DaemonBoundSealedStore;
 import com.studioquack.sqs.secrets.DaemonFileCustody;
+import com.studioquack.sqs.secrets.OwnerOnlyFiles;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -10,11 +11,15 @@ import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 
 /**
@@ -31,6 +36,9 @@ public class EnrollmentBearerCustody {
      * The one secret line in {@code enrollment.properties} — everything else stays as-is.
      */
     static final String BEARER_KEY = "sqs.channel.bearer";
+    static final String MARKER_V2_PREFIX = "v2:";
+    private static final String MARKER_DOMAIN = "sq-bearer-change-v2|";
+    private static final SecureRandom RANDOM = new SecureRandom();
 
     private final SqsChannelProperties props;
     private final DaemonFileCustody custody;
@@ -91,6 +99,7 @@ public class EnrollmentBearerCustody {
                 log.info("channel: enrolment bearer moved to daemon-bound sealed custody ({})",
                         store.path());
             }
+            deleteDegradedMarkerQuietly();
             scrubBearerFromEnrollmentFiles();
             return;
         }
@@ -98,6 +107,7 @@ public class EnrollmentBearerCustody {
         Optional<byte[]> sealed = store.load();
         if (sealed.isPresent()) {
             props.setBearer(new String(sealed.get(), StandardCharsets.UTF_8));
+            deleteDegradedMarkerQuietly();
             log.info("channel: enrolment bearer loaded from daemon-bound sealed custody");
         } else if (store.sealedFilePresent() && !store.custodyAvailable()) {
             log.warn("channel: a sealed enrolment bearer exists at {} but OS custody is "
@@ -120,24 +130,82 @@ public class EnrollmentBearerCustody {
         }
     }
 
+    private Path degradedMarkerPath() {
+        return Path.of(props.getDataDir()).resolve("enrollment").resolve("installer-bearer.sha256");
+    }
+
+    private void deleteDegradedMarkerQuietly() {
+        try {
+            Files.deleteIfExists(degradedMarkerPath());
+        } catch (Exception ex) {
+            log.debug("channel: could not delete leftover installer-bearer marker: {}", ex.toString());
+        }
+    }
+
     /**
-     * Without sealed custody there is no stored bearer to compare: a fingerprint file holds the last one.
+     * Without sealed custody there is no stored bearer to compare: a domain-separated, per-install
+     * salted digest ({@code SHA-256("sq-bearer-change-v2|" + salt + "|" + bearer)}) detects bearer
+     * changes without storing {@code SHA-256(bearer)} (which is the legacy envelope IKM).
+     *
+     * <p>On first upgrade boot, a pre-existing unsalted 64-hex marker is accepted once to avoid a
+     * spurious identity reset and immediately rewritten in {@code v2:<salt>:<digest>} {@code 0600} form.
      */
     private boolean plaintextBearerChanged(String configured) {
-        Path marker = Path.of(props.getDataDir()).resolve("enrollment").resolve("installer-bearer.sha256");
+        Path marker = degradedMarkerPath();
         try {
-            String fingerprint = java.util.HexFormat.of().formatHex(java.security.MessageDigest
-                    .getInstance("SHA-256").digest(configured.getBytes(StandardCharsets.UTF_8)));
-            String previous = Files.isRegularFile(marker) ? Files.readString(marker).trim() : null;
-            if (!fingerprint.equals(previous)) {
-                Files.createDirectories(marker.getParent());
-                Files.writeString(marker, fingerprint);
+            String previous = Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)
+                    ? Files.readString(marker, StandardCharsets.UTF_8).trim()
+                    : null;
+            if (previous == null || previous.isEmpty()) {
+                writeSaltedMarker(marker, configured);
+                return false;
             }
-            return previous != null && !previous.equals(fingerprint);
+            if (previous.startsWith(MARKER_V2_PREFIX)) {
+                String[] parts = previous.substring(MARKER_V2_PREFIX.length()).split(":", 2);
+                if (parts.length == 2 && !parts[0].isEmpty() && !parts[1].isEmpty()) {
+                    String expected = saltedDigestHex(parts[0], configured);
+                    boolean same = MessageDigest.isEqual(
+                            expected.getBytes(StandardCharsets.US_ASCII),
+                            parts[1].toLowerCase(Locale.ROOT).getBytes(StandardCharsets.US_ASCII));
+                    if (!same) {
+                        writeSaltedMarker(marker, configured);
+                    } else {
+                        OwnerOnlyFiles.restrictFileToOwner(marker);
+                    }
+                    return !same;
+                }
+                writeSaltedMarker(marker, configured);
+                return true;
+            }
+            if (previous.matches("[0-9a-fA-F]{64}")) {
+                String legacyDigest = HexFormat.of().formatHex(
+                        MessageDigest.getInstance("SHA-256").digest(configured.getBytes(StandardCharsets.UTF_8)));
+                boolean same = MessageDigest.isEqual(
+                        legacyDigest.getBytes(StandardCharsets.US_ASCII),
+                        previous.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.US_ASCII));
+                writeSaltedMarker(marker, configured);
+                return !same;
+            }
+            writeSaltedMarker(marker, configured);
+            return true;
         } catch (Exception ex) {
             log.debug("channel: installer-bearer fingerprint unavailable: {}", ex.toString());
             return false;
         }
+    }
+
+    private static void writeSaltedMarker(Path marker, String bearer) throws Exception {
+        byte[] saltBytes = new byte[16];
+        RANDOM.nextBytes(saltBytes);
+        String saltHex = HexFormat.of().formatHex(saltBytes);
+        String digestHex = saltedDigestHex(saltHex, bearer);
+        String content = MARKER_V2_PREFIX + saltHex + ":" + digestHex + "\n";
+        OwnerOnlyFiles.writeAtomic(marker, content.getBytes(StandardCharsets.UTF_8));
+    }
+
+    static String saltedDigestHex(String saltHex, String bearer) throws Exception {
+        byte[] input = (MARKER_DOMAIN + saltHex + "|" + bearer).getBytes(StandardCharsets.UTF_8);
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(input));
     }
 
     /**
@@ -225,17 +293,10 @@ public class EnrollmentBearerCustody {
     }
 
     /**
-     * Atomic tmp+replace rewrite; carries the original POSIX permissions over when supported.
+     * Atomic owner-restricted rewrite ({@code 0600} on POSIX / owner ACL on Windows).
      */
     private static void rewritePreservingPermissions(Path file, List<String> lines) throws Exception {
-        Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
-        Files.write(tmp, String.join("\n", lines).concat("\n").getBytes(StandardCharsets.UTF_8));
-        try {
-            Files.setPosixFilePermissions(tmp, Files.getPosixFilePermissions(file));
-        } catch (UnsupportedOperationException ignored) {
-            // Non-POSIX (Windows) — ACLs handled by the installer.
-        }
-        Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+        OwnerOnlyFiles.writeAtomic(file, (String.join("\n", lines) + "\n").getBytes(StandardCharsets.UTF_8));
     }
 
     private static String firstNonBlank(String... values) {

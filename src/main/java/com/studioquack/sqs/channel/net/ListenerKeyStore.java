@@ -1,6 +1,7 @@
 package com.studioquack.sqs.channel.net;
 
 import com.studioquack.sqs.secrets.DaemonBoundSealedStore;
+import com.studioquack.sqs.secrets.OwnerOnlyFiles;
 import lombok.extern.slf4j.Slf4j;
 import org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers;
 import org.bouncycastle.asn1.x500.X500Name;
@@ -60,7 +61,7 @@ public final class ListenerKeyStore {
     public static ListenerKeyStore loadOrCreate(Path dataDir, String envId,
                                                 DaemonBoundSealedStore sealed) throws Exception {
         Path dir = dataDir.resolve("net");
-        Files.createDirectories(dir);
+        OwnerOnlyFiles.ensureOwnerOnlyDir(dir);
         Path keyPath = dir.resolve(KEY_FILE);
         KeyPair pair = load(keyPath, dir.resolve(PUB_FILE), sealed);
         if (pair == null) {
@@ -124,6 +125,8 @@ public final class ListenerKeyStore {
             byte[] spki = decodePemOrDer(Files.readAllBytes(pubPath));
             java.security.PublicKey pub = kf.generatePublic(new java.security.spec.X509EncodedKeySpec(spki));
             return new KeyPair(pub, priv);
+        } catch (SecurityException se) {
+            throw se;
         } catch (Exception ex) {
             log.warn("channel/net: listener key load failed ({}) — generating a new pair", ex.toString());
             return null;
@@ -133,8 +136,8 @@ public final class ListenerKeyStore {
     private static void persist(Path keyPath, Path pubPath, DaemonBoundSealedStore sealed, KeyPair pair)
             throws Exception {
         byte[] pkcs8 = pair.getPrivate().getEncoded();
-        Files.writeString(pubPath, pemWrap("PUBLIC KEY", pair.getPublic().getEncoded()),
-                StandardCharsets.US_ASCII);
+        OwnerOnlyFiles.writeAtomic(pubPath,
+                pemWrap("PUBLIC KEY", pair.getPublic().getEncoded()).getBytes(StandardCharsets.US_ASCII));
         if (sealed != null) {
             try {
                 sealed.save(pkcs8);
@@ -145,16 +148,7 @@ public final class ListenerKeyStore {
             }
         }
         byte[] pem = pemWrap("PRIVATE KEY", pkcs8).getBytes(StandardCharsets.US_ASCII);
-        Path tmp = keyPath.resolveSibling(KEY_FILE + ".tmp");
-        try {
-            Files.createFile(tmp, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
-                    java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
-        } catch (UnsupportedOperationException | java.nio.file.FileAlreadyExistsException ignored) {
-            Files.deleteIfExists(tmp);
-            Files.createFile(tmp);
-        }
-        Files.write(tmp, pem);
-        Files.move(tmp, keyPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        OwnerOnlyFiles.writeAtomic(keyPath, pem);
     }
 
     static String pemWrap(String type, byte[] der) {

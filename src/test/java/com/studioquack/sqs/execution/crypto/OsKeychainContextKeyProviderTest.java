@@ -4,15 +4,19 @@ import com.studioquack.sqs.secrets.os.InMemorySecretManager;
 import com.studioquack.sqs.secrets.os.OsSecretException;
 import com.studioquack.sqs.secrets.os.OsSecretManager;
 import com.studioquack.sqs.secrets.os.OsSecretManagerProperties;
+import com.studioquack.sqs.secrets.os.SecretStoreUnavailableException;
 import com.studioquack.sqs.secrets.os.UnavailableSecretManager;
 import org.junit.jupiter.api.Test;
 
 import java.util.Base64;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -82,8 +86,39 @@ class OsKeychainContextKeyProviderTest {
     }
 
     @Test
-    void custody_error_degrades_to_disabled_rather_than_crashing_boot() {
-        // A manager that claims availability but fails to persist — provider must catch and disable.
+    void transient_get_error_throws_without_caching_empty_or_overwriting_existing_key() {
+        AtomicBoolean locked = new AtomicBoolean(true);
+        AtomicInteger puts = new AtomicInteger();
+        String existingKey = Base64.getEncoder().encodeToString(new byte[32]);
+
+        OsSecretManager transientlyLocked = new OsSecretManager() {
+            @Override public boolean available() { return true; }
+            @Override public String name() { return "macos-keychain"; }
+            @Override
+            public Optional<String> get(String s, String a) {
+                if (locked.get()) {
+                    throw new SecretStoreUnavailableException("keychain temporarily locked");
+                }
+                return Optional.of(existingKey);
+            }
+            @Override
+            public void put(String s, String a, String secret) {
+                puts.incrementAndGet();
+            }
+            @Override public boolean delete(String s, String a) { return false; }
+        };
+
+        OsKeychainContextKeyProvider p = provider(transientlyLocked);
+        assertThrows(SecretStoreUnavailableException.class, p::contextEncryptionKeyBase64);
+        assertEquals(0, puts.get(), "transient read error must never overwrite the existing key");
+
+        locked.set(false);
+        assertEquals(existingKey, p.contextEncryptionKeyBase64(),
+                "once unlocked, provider resolves and caches the existing key (never poisoned with '')");
+    }
+
+    @Test
+    void custody_write_error_fails_closed_without_poisoning_cache() {
         OsSecretManager flaky = new OsSecretManager() {
             @Override public boolean available() { return true; }
             @Override public String name() { return "flaky"; }
@@ -94,6 +129,6 @@ class OsKeychainContextKeyProviderTest {
             @Override public boolean delete(String s, String a) { return false; }
         };
         OsKeychainContextKeyProvider p = provider(flaky);
-        assertNull(p.contextEncryptionKeyBase64(), "a custody write failure disables encryption, no crash");
+        assertThrows(OsSecretException.class, p::contextEncryptionKeyBase64);
     }
 }

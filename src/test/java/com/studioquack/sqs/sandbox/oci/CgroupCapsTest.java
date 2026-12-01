@@ -2,8 +2,12 @@ package com.studioquack.sqs.sandbox.oci;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -66,5 +70,26 @@ class CgroupCapsTest {
         assertFalse(argv.contains("--memory-swap"));
         assertTrue(argv.contains("--cpus"));
         assertTrue(argv.contains("--pids-limit"));
+    }
+
+    @Test
+    void probesTrustedLinuxCgroupV2Controllers(@TempDir Path dir) throws Exception {
+        Path sysFs = dir.resolve("cgroup");
+        Path slice = sysFs.resolve("user.slice/user-1000.slice");
+        Files.createDirectories(slice);
+        Files.writeString(sysFs.resolve("cgroup.controllers"), "cpuset cpu io memory pids\n");
+        Files.writeString(slice.resolve("cgroup.controllers"), "pids\n");
+        Path procSelf = dir.resolve("proc-self-cgroup");
+        Files.writeString(procSelf, "0::/user.slice/user-1000.slice\n");
+
+        Set<CgroupCaps.Controller> undelegated = CgroupCaps.probeLinuxCgroupV2Controllers(procSelf, sysFs);
+        assertEquals(Set.of(CgroupCaps.Controller.PIDS), undelegated);
+
+        Files.writeString(slice.resolve("cgroup.controllers"), "cpu memory pids\n");
+        Set<CgroupCaps.Controller> delegated = CgroupCaps.probeLinuxCgroupV2Controllers(procSelf, sysFs);
+        assertEquals(Set.of(CgroupCaps.Controller.CPU, CgroupCaps.Controller.MEMORY, CgroupCaps.Controller.PIDS),
+                delegated);
+
+        assertNull(CgroupCaps.probeLinuxCgroupV2Controllers(procSelf, dir.resolve("nonexistent")));
     }
 }

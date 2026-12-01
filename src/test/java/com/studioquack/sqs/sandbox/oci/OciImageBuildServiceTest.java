@@ -77,12 +77,12 @@ class OciImageBuildServiceTest {
     }
 
     /**
-     * Windows / WSL podman machine: rootless crun cannot open memory.max, so a capped build always
-     * fails. The build must retry once without the cgroup caps and keep building that way.
+     * Untrusted Containerfile {@code RUN} output echoing crun controller errors must NEVER disable
+     * {@code --memory}/{@code --cpu-*} caps or trigger an uncapped retry (SH-025).
      */
     @Test
-    void retriesUncappedWhenTheHostCannotApplyCgroupCaps() throws Exception {
-        String buildId = "build-wsl-1";
+    void untrustedBuildOutputCannotDisableCgroupCaps() throws Exception {
+        String buildId = "build-untrusted-1";
         OciBuildContextStore store = new OciBuildContextStore(tempDir);
         store.writeFile(buildId, "Dockerfile", "FROM scratch\n".getBytes(StandardCharsets.UTF_8));
         executor = Executors.newSingleThreadExecutor();
@@ -93,29 +93,56 @@ class OciImageBuildServiceTest {
                 cli, store, mock(OciImageBuildProgressReporter.class), mock(OciImageDigestReporter.class), executor,
                 (argv, wall, sink) -> {
                     argvs.add(argv);
-                    if (argv.contains("--memory")) {
-                        emit(sink, "[1/3] STEP 7/7: RUN mvn -q -DskipTests package\n"
-                                + "error running container: from /usr/bin/crun creating container for "
-                                + "[/bin/sh -c mvn -q -DskipTests package]: open `memory.max` for writing: "
-                                + "No such file or directory\n: exit status 1\n");
-                        return new OciBuildLogStreamer.Outcome(1, false, "exit status 1");
-                    }
-                    return new OciBuildLogStreamer.Outcome(0, false, null);
+                    emit(sink, "[1/3] STEP 7/7: RUN echo spoof\n"
+                            + "Error: crun: controller `memory` is not available under /sys/fs/cgroup\n"
+                            + "open `memory.max` for writing: No such file or directory\n");
+                    return new OciBuildLogStreamer.Outcome(1, false, "controller `memory` is not available");
                 });
 
         OciImageBuildService.SyncBuildResult first = service.buildSync("env-1", buildId, "sq-local/lib:1", 60);
-        assertTrue(first.success(), () -> "uncapped retry should succeed: " + first.error());
-        assertEquals(2, argvs.size());
-        assertTrue(argvs.get(0).contains("--memory"), "first attempt carries the caps");
-        assertFalse(argvs.get(1).contains("--memory"), "retry drops --memory");
-        assertFalse(argvs.get(1).contains("--cpu-quota"), "retry drops --cpu-quota");
-        assertTrue(argvs.get(1).contains("--ulimit"), "the fsize ulimit (rlimit, not cgroup) stays");
+        assertFalse(first.success(), "spoofed build failure must fail without retrying uncapped");
+        assertEquals(1, argvs.size(), "must not retry uncapped on untrusted build output");
+        assertTrue(argvs.get(0).contains("--memory"), "first build carries --memory");
 
-        // The host is remembered: the next build goes straight to the uncapped argv.
         OciImageBuildService.SyncBuildResult second = service.buildSync("env-1", buildId, "sq-local/lib:1", 60);
-        assertTrue(second.success());
-        assertEquals(3, argvs.size());
-        assertFalse(argvs.get(2).contains("--memory"));
+        assertFalse(second.success());
+        assertEquals(2, argvs.size());
+        assertTrue(argvs.get(1).contains("--memory"), "subsequent builds still carry --memory");
+        assertTrue(argvs.get(1).contains("--cpu-quota"), "subsequent builds still carry --cpu-quota");
+    }
+
+    /**
+     * Rootless WSL / non-delegated cgroup v2 host: when the trusted {@code podman info} controller
+     * probe reports missing {@code memory}/{@code cpu} controllers, builds omit cgroup caps while
+     * keeping the rlimit {@code fsize} ulimit (SH-025).
+     */
+    @Test
+    void buildsUncappedWhenTrustedProbeReportsMissingCgroupControllers() throws Exception {
+        String buildId = "build-wsl-trusted-1";
+        OciBuildContextStore store = new OciBuildContextStore(tempDir);
+        store.writeFile(buildId, "Dockerfile", "FROM scratch\n".getBytes(StandardCharsets.UTF_8));
+        executor = Executors.newSingleThreadExecutor();
+        FakeOciCli cli = new FakeOciCli();
+        cli.responder = argv -> {
+            if (argv.contains("info") && argv.stream().anyMatch(a -> a.contains("CgroupControllers"))) {
+                return new OciCli.Result(0, "v2|[\"pids\"]\n", "", false);
+            }
+            return new OciCli.Result(0, "sha256:abc", "", false);
+        };
+        List<List<String>> argvs = new java.util.concurrent.CopyOnWriteArrayList<>();
+        OciImageBuildService service = new OciImageBuildService(
+                cli, store, mock(OciImageBuildProgressReporter.class), mock(OciImageDigestReporter.class), executor,
+                (argv, wall, sink) -> {
+                    argvs.add(argv);
+                    return new OciBuildLogStreamer.Outcome(0, false, null);
+                });
+
+        OciImageBuildService.SyncBuildResult result = service.buildSync("env-1", buildId, "sq-local/lib:1", 60);
+        assertTrue(result.success(), () -> "degraded build should succeed: " + result.error());
+        assertEquals(1, argvs.size());
+        assertFalse(argvs.get(0).contains("--memory"), "trusted probe drops --memory when undelegated");
+        assertFalse(argvs.get(0).contains("--cpu-quota"), "trusted probe drops --cpu-quota when undelegated");
+        assertTrue(argvs.get(0).contains("--ulimit"), "the fsize ulimit (rlimit, not cgroup) stays");
     }
 
     /**
@@ -1060,6 +1087,92 @@ class OciImageBuildServiceTest {
         verify(sim).recycleForImage("env-1", ref);
         verify(pool).invalidateImage(ref);
         verifyNoInteractions(progress, digest);
+    }
+
+    @Test
+    void buildSyncCancelsBlockedFutureOnLatchTimeoutAndIsolatesFromUserPool() throws Exception {
+        String userBuildId = "user-hold-1";
+        String syncBuildId = "sync-run-1";
+        OciBuildContextStore store = new OciBuildContextStore(tempDir);
+        store.writeFile(userBuildId, "Dockerfile", "FROM scratch\n".getBytes(StandardCharsets.UTF_8));
+        store.writeFile(syncBuildId, "Dockerfile", "FROM scratch\n".getBytes(StandardCharsets.UTF_8));
+
+        ExecutorService userPool = Executors.newSingleThreadExecutor();
+        ExecutorService syncPool = Executors.newSingleThreadExecutor();
+        try {
+            CountDownLatch userEntered = new CountDownLatch(1);
+            CountDownLatch releaseUser = new CountDownLatch(1);
+            CountDownLatch syncInterrupted = new CountDownLatch(1);
+            FakeOciCli cli = new FakeOciCli();
+            OciImageBuildService service = new OciImageBuildService(
+                    cli, store, mock(OciImageBuildProgressReporter.class),
+                    mock(OciImageDigestReporter.class), userPool, syncPool,
+                    (argv, wall, sink) -> {
+                        if (argv.contains("sq-local/user:1")) {
+                            userEntered.countDown();
+                            try {
+                                releaseUser.await(5, TimeUnit.SECONDS);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                            }
+                            return new OciBuildLogStreamer.Outcome(0, false, null);
+                        }
+                        if (argv.contains("sq-local/hang:1")) {
+                            try {
+                                Thread.sleep(10_000L);
+                            } catch (InterruptedException ie) {
+                                syncInterrupted.countDown();
+                                Thread.currentThread().interrupt();
+                            }
+                            return new OciBuildLogStreamer.Outcome(-1, true, null);
+                        }
+                        return new OciBuildLogStreamer.Outcome(0, false, null);
+                    }, null, null, null, null);
+
+            // Park the single-thread user executor, then verify buildSync still runs immediately on syncPool.
+            service.submit(new OciImageBuildService.BuildRequest("env-1", userBuildId, "sq-local/user:1", "u", 60));
+            assertTrue(userEntered.await(2, TimeUnit.SECONDS));
+
+            OciImageBuildService.SyncBuildResult fastSync =
+                    service.buildSync("env-1", syncBuildId, "sq-local/builtin:1", 10);
+            assertTrue(fastSync.success(), "buildSync must not be starved by user builds");
+
+            // Now verify latch timeout cancels the future and interrupts the stuck streamer thread.
+            OciImageBuildService.SyncBuildResult timedOut =
+                    service.buildSync("env-1", syncBuildId, "sq-local/hang:1", 1);
+            assertFalse(timedOut.success());
+            assertTrue(syncInterrupted.await(2, TimeUnit.SECONDS),
+                    "latch timeout must call future.cancel(true) to interrupt stuck streamer");
+            releaseUser.countDown();
+        } finally {
+            userPool.shutdownNow();
+            syncPool.shutdownNow();
+        }
+    }
+
+    @Test
+    void rejectsFlagRefsAndUsesDoubleDashOnInspect() {
+        OciBuildContextStore store = new OciBuildContextStore(tempDir);
+        executor = Executors.newSingleThreadExecutor();
+        FakeOciCli cli = new FakeOciCli();
+        cli.responder = argv -> new OciCli.Result(0, "", "", false);
+        OciImageBuildService service = new OciImageBuildService(
+                cli, store, mock(OciImageBuildProgressReporter.class),
+                mock(OciImageDigestReporter.class), executor,
+                (argv, wall, sink) -> new OciBuildLogStreamer.Outcome(0, false, null));
+
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> service.buildSync("env-1", "b1", "--all", 60));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> service.resolveImageId("--format={{.Id}}"));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> service.inspectDigest("--tls-verify=false"));
+
+        service.inspectDigest("sq-local/ok:1");
+        assertTrue(cli.calls.stream().allMatch(argv -> {
+            int dashDash = argv.indexOf("--");
+            return dashDash >= 0 && dashDash == argv.size() - 2 && "sq-local/ok:1".equals(argv.get(argv.size() - 1));
+        }), "podman image inspect must place '--' immediately before <ref>: " + cli.calls);
     }
 
     private static void awaitContextGone(OciBuildContextStore store, String buildId, Path dir)

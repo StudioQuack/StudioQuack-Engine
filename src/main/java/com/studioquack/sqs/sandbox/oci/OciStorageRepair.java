@@ -35,8 +35,9 @@ public final class OciStorageRepair {
     public static void repair(String cli, String imageRef) {
         try {
             if (imageRef != null && !imageRef.isBlank()) {
-                CliRunner.run(List.of(cli, "rmi", "-f", imageRef), OP_TIMEOUT);
-                log.warn("oci.storage-repair image={} removed after overlay corruption", imageRef);
+                String safeRef = HardeningArgs.requireSafeImageRef(imageRef);
+                CliRunner.run(List.of(cli, "rmi", "-f", "--", safeRef), OP_TIMEOUT);
+                log.warn("oci.storage-repair image={} removed after overlay corruption", safeRef);
             }
             CliRunner.run(List.of(cli, "container", "prune", "-f"), OP_TIMEOUT);
         } catch (RuntimeException e) {

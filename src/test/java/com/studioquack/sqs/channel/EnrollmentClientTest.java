@@ -152,4 +152,26 @@ class EnrollmentClientTest {
                     "re-hybrid must be skipped when persisted IKM is present");
         }
     }
+
+    @Test
+    void hybridEnrol_fallsBackOnlyOn404_andRethrowsTransient503() throws Exception {
+        try (MockBackend be = new MockBackend()) {
+            String p = "/be/v1/sqvm/environments/" + ENV_ID;
+            be.stubJson(p + "/enroll", 200, "{\"status\":\"CREATED\"}");
+            be.stubJson(p + "/enrol-hybrid", 503, "{\"errorCode\":\"Error_Unavailable\"}");
+            be.stubJson(p + "/enrol-mtls", 503, "{}");
+
+            EnrollmentClient client = new EnrollmentClient(
+                    base(be), ENV_ID, BEARER, null, new ChannelHttpClients(null), MAPPER);
+            org.junit.jupiter.api.Assertions.assertThrows(
+                    EnrollmentClient.EnrollmentException.class,
+                    () -> client.enroll(new EnrollmentClient.Params(null, null, null), "0.0.1"),
+                    "transient 503 on /enrol-hybrid must rethrow for retry instead of downgrading PQ IKM");
+
+            be.stubJson(p + "/enrol-hybrid", 404, "Not Found");
+            EnrollmentClient.Result legacyFallback = client.enroll(
+                    new EnrollmentClient.Params(null, null, null), "0.0.1");
+            assertFalse(legacyFallback.hybridIkm(), "404 unsupported endpoint falls back to v1 bearer-hash IKM");
+        }
+    }
 }

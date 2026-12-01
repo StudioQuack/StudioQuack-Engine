@@ -5,9 +5,14 @@ import org.springframework.stereotype.Component;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 
 /**
  * The daemon-local OCI image blob store. The upload ingress streams an image tarball straight to
@@ -25,41 +30,85 @@ public class OciImageBlobStore {
         this.props = props;
     }
 
-    /** The (sanitised, traversal-safe) tarball path for a ref — {@code <blobStore>/<safeRef>.tar}. */
+    /**
+     * Collision-free tarball path for {@code ref} ({@code <blobStore>/<sha256(ref)>.tar}), falling
+     * back to the legacy sanitised filename on read/delete when an upgraded host still holds a
+     * pre-upgrade tarball and the hashed path has not been written yet.
+     */
     public Path pathFor(String ref) {
+        Path hashed = hashedPathFor(ref);
+        if (Files.exists(hashed)) {
+            return hashed;
+        }
+        Path legacy = legacyPathFor(ref);
+        if (Files.exists(legacy)) {
+            return legacy;
+        }
+        return hashed;
+    }
+
+    Path hashedPathFor(String ref) {
+        return Path.of(props.getBlobStore(), sha256Hex(ref == null ? "" : ref) + ".tar");
+    }
+
+    Path legacyPathFor(String ref) {
         String safe = ref == null ? "" : ref.replaceAll("[^A-Za-z0-9._-]", "_");
         return Path.of(props.getBlobStore(), safe + ".tar");
     }
 
+    private static String sha256Hex(String value) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(value.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
     /**
-     * Streams {@code in} to the ref's tarball path (create dirs, replace existing), returning the
-     * bytes written. The caller owns the stream lifecycle; we do not close it.
+     * Streams {@code in} to the ref's tarball path (create dirs, replace existing atomically),
+     * returning the bytes written. Never deletes an existing valid {@code target} if a concurrent
+     * or oversized upload fails.
      */
     public StoredBlob store(String ref, InputStream in) throws IOException {
         return store(ref, in, MAX_BLOB_BYTES);
     }
 
     StoredBlob store(String ref, InputStream in, long maxBytes) throws IOException {
-        Path target = pathFor(ref);
-        Files.createDirectories(target.getParent());
-        Path tmp = target.resolveSibling(target.getFileName().toString() + ".part");
+        Path target = hashedPathFor(ref);
+        Path blobDir = target.getParent();
+        Files.createDirectories(blobDir);
+        Path tmp = Files.createTempFile(blobDir, "blob-", ".part");
         long n = 0L;
-        try (var out = Files.newOutputStream(tmp)) {
-            byte[] buf = new byte[64 * 1024];
-            int r;
-            while ((r = in.read(buf)) >= 0) {
-                if (n + r > maxBytes) {
-                    throw new TooLarge(maxBytes);
+        try {
+            try (var out = Files.newOutputStream(tmp)) {
+                byte[] buf = new byte[64 * 1024];
+                int r;
+                while ((r = in.read(buf)) >= 0) {
+                    if (n + r > maxBytes) {
+                        throw new TooLarge(maxBytes);
+                    }
+                    out.write(buf, 0, r);
+                    n += r;
                 }
-                out.write(buf, 0, r);
-                n += r;
             }
-        } catch (TooLarge e) {
+            try {
+                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException ex) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
             Files.deleteIfExists(tmp);
-            Files.deleteIfExists(target);
-            throw e;
         }
-        Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+        Path legacy = legacyPathFor(ref);
+        if (!legacy.equals(target)) {
+            try {
+                Files.deleteIfExists(legacy);
+            } catch (IOException ignore) {
+                // Best-effort cleanup of superseded legacy filename after atomic replacement.
+            }
+        }
         log.info("[SQ-6] oci-blob stored ref={} path={} bytes={}", ref, target, n);
         return new StoredBlob(target, n);
     }
