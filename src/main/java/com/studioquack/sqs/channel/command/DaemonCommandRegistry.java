@@ -645,7 +645,11 @@ public class DaemonCommandRegistry {
                     return null;
                 }
                 String bpmnType = data.path("bpmnType").asText("").trim().toLowerCase(java.util.Locale.ROOT);
-                if (!"start.event".equals(bpmnType) && !"end.event".equals(bpmnType)) {
+                if (!"start.event".equals(bpmnType)
+                        && !"end.event".equals(bpmnType)
+                        && !"none.intermediate.throw.event".equals(bpmnType)
+                        && !"exclusive.gateway".equals(bpmnType)
+                        && !"parallel.gateway".equals(bpmnType)) {
                     return null;
                 }
                 if (!isAbsentOrEmpty(data.get("templateScript"))

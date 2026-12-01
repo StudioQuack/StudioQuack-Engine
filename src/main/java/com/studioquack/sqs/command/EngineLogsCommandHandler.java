@@ -112,6 +112,10 @@ public class EngineLogsCommandHandler implements DaemonCommandHandler {
             }
             NodeExecutionMeter meter = nodeExecutionMeter == null ? null : nodeExecutionMeter.getIfAvailable();
             long pending = meter == null ? 0L : meter.pendingCount();
+            OffsetDateTime ceiling = OffsetDateTime.now().plusMinutes(1);
+            if (latestCdate != null && latestCdate.isAfter(ceiling)) {
+                latestCdate = OffsetDateTime.now();
+            }
             String nextCursor = latestCdate != null ? latestCdate.toString() : sinceRaw;
 
             EngineLogsResult result = new EngineLogsResult(runId, pending, nextCursor, rows);

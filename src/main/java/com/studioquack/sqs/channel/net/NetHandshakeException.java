@@ -46,6 +46,6 @@ public class NetHandshakeException extends RuntimeException {
     }
 
     public boolean unauthorized() {
-        return status == 401;
+        return status == 401 || status == 403;
     }
 }
