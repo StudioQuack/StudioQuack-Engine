@@ -61,7 +61,7 @@ final class CrossEnvPeerResolver {
         if (authorizationClient == null) {
             throw new CrossEnvCallException(CrossEnvCallException.ERROR_AUTHORIZATION_UNAVAILABLE,
                     "cross-env " + scope + " to '" + target + "' has no pushed grant and this daemon "
-                            + "holds no authorization client to ask sq-backend — refusing (fail closed)");
+                            + "holds no authorization client to ask the control plane — refusing (fail closed)");
         }
         CrossEnvAuthorizationClient.Outcome outcome =
                 authorizationClient.authorize(peer.envId(), selfEnvId, scope);
@@ -75,7 +75,7 @@ final class CrossEnvPeerResolver {
                     CrossEnvCallException.ERROR_AUTHORIZATION_UNAVAILABLE,
                     "cross-env authorization unavailable: no pushed grant for caller env '" + selfEnvId
                             + "' scope '" + scope + "' on target env '" + peer.envId() + "' ('"
-                            + peer.name() + "'), and sq-backend could not be reached to authorize — "
+                            + peer.name() + "'), and the control plane could not be reached to authorize — "
                             + "this is a DENY, not a pass");
         };
     }

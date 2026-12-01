@@ -10,7 +10,7 @@ import java.util.regex.Pattern;
  * Helper-facing copy of the job execution context. {@code currentNode} keeps this node's resolved
  * values.
  */
-final class NodeScopedHelperContext {
+public final class NodeScopedHelperContext {
 
     private static final Pattern COMPACT =
             Pattern.compile("^\\$secretRef:(sec_[0-9a-f]{24}:v[1-9][0-9]{0,5})$");
@@ -23,7 +23,7 @@ final class NodeScopedHelperContext {
 
     private NodeScopedHelperContext() {}
 
-    static Object project(Object tree) {
+    public static Object project(Object tree) {
         return redact(tree, false, 0);
     }
 

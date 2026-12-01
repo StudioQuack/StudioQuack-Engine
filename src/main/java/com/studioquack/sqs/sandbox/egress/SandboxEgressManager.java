@@ -171,10 +171,14 @@ public class SandboxEgressManager {
     };
 
     /**
-     * E.3 — optional corroborating counter for DEGRADED posture observations. Wired after construction
+     * Optional corroborating counter for DEGRADED posture observations. Wired after construction
      * (bean order); absence is fine (tests / channel-less boots).
      */
     private volatile SecurityTelemetryAccumulator securityTelemetry;
+
+    /** Set when {@code sqs.sandbox.egress-proxy.url} is configured and fail-closed is on. */
+    private volatile String egressProxyUrl = "";
+    private volatile boolean egressProxyFailClosed;
 
     /** The network one live container's grants resolve on, plus the applied argv (the removal source of truth). */
     private record LiveGrants(String networkKey, List<List<String>> appliedRules) {
@@ -265,9 +269,24 @@ public class SandboxEgressManager {
         }
     }
 
-    /** E.3 — Spring / test seam; null clears. */
+    /** Spring / test seam; null clears. */
     public void setSecurityTelemetryAccumulator(SecurityTelemetryAccumulator accumulator) {
         this.securityTelemetry = accumulator;
+    }
+
+    /** Proxy URL + fail-closed flag. Blank URL leaves forward rules unrestricted. */
+    @Autowired
+    void configureEgressProxy(
+            @Value("${sqs.sandbox.egress-proxy.url:}") String url,
+            @Value("${sqs.sandbox.egress-proxy.fail-closed:false}") boolean failClosed) {
+        this.egressProxyUrl = url == null ? "" : url.trim();
+        this.egressProxyFailClosed = failClosed;
+    }
+
+    /** Test seam for the proxy pin. */
+    void setEgressProxy(String url, boolean failClosed) {
+        this.egressProxyUrl = url == null ? "" : url.trim();
+        this.egressProxyFailClosed = failClosed;
     }
 
     /** Fail-open counter bump for observed DEGRADED posture (heartbeat corroboration only). */
@@ -325,8 +344,8 @@ public class SandboxEgressManager {
     }
 
     /**
-     * (Item 0) — the operator-facing run-log sentence for a container that started while this host's
-     * enforcement was {@link EgressReadiness.State#DEGRADED} (e.g. self-hosted macOS/Windows, where
+     * The operator-facing run-log sentence for a container that started while this host's
+     * enforcement was {@link EgressReadiness.State#DEGRADED} (self-hosted hosts where
      * host iptables cannot be programmed): the node ran without the host's local-network and overlay
      * denies, and the run log must say so next to the node's own output.
      */
@@ -423,11 +442,21 @@ public class SandboxEgressManager {
                     false, List.of());
 
             List<List<String>> commands = new ArrayList<>();
+            if (mode == EgressMode.ENFORCED
+                    && OverlayEgressRules.hasIpv6Target(nets)
+                    && !ip6tablesAvailable()) {
+                markNetworkUnavailable(key, "sandbox network has IPv6 but ip6tables is unavailable");
+                return;
+            }
+            OverlayEgressRules.ProxyPin proxyPin = proxyPinOrRefuse(key);
+            if (egressProxyFailClosed && egressProxyUrl != null && !egressProxyUrl.isBlank() && proxyPin == null) {
+                return;
+            }
             boolean programIpv6 = OverlayEgressRules.hasIpv6Target(nets) && ip6tablesAvailable();
             boolean resetGrants = firstEver && grantChainStale;
             if (firstEver) {
                 // Reconcile: flush + rebuild the shared skeleton (MASQUERADE + local denies).
-                commands.addAll(OverlayEgressRules.reconcileCommands(next.toPlan(), nets));
+                commands.addAll(OverlayEgressRules.reconcileCommands(next.toPlan(), nets, proxyPin));
                 if (programIpv6) {
                     commands.addAll(OverlayEgressRules.reconcileIpv6Commands(next.toPlan(), nets));
                 }
@@ -518,6 +547,10 @@ public class SandboxEgressManager {
             List<SandboxNet> present = discovered == null ? List.of() : discovered;
             if (present.stream().noneMatch(net -> net.name().equals(networkName))) {
                 if (SandboxNetworkEnsure.isDegraded(networkName)) {
+                    if (mode == EgressMode.ENFORCED) {
+                        throw new IllegalStateException("sandbox network '" + networkName
+                                + "' is not isolated and cannot be attached while egress is enforced");
+                    }
                     // Pre-netavark (CNI) podman reports no subnet, so there is nothing to hook.
                     log.warn("sandbox.egress: sandbox network {} reports no subnet (degraded CNI) — "
                             + "it cannot be hooked into the host firewall", networkName);
@@ -542,6 +575,12 @@ public class SandboxEgressManager {
             PodmanNetnsTarget machine = netns;
             String failure = machine == null ? null : machine.ensureAnchor();
             if (failure == null) {
+                if (mode == EgressMode.ENFORCED
+                        && OverlayEgressRules.hasIpv6Target(added)
+                        && !ip6tablesAvailable()) {
+                    throw new IllegalStateException(
+                            "sandbox network has IPv6 but ip6tables is unavailable");
+                }
                 List<List<String>> cmds = new ArrayList<>(OverlayEgressRules.addSubnetCommands(added, present));
                 if (OverlayEgressRules.hasIpv6Target(added) && ip6tablesAvailable()) {
                     if (lastNets.stream().noneMatch(SandboxNet::hasIpv6) && defaultNetworkKey != null) {
@@ -1038,6 +1077,43 @@ public class SandboxEgressManager {
         ExecResult r = runElevated(cmd);
         if (!r.ok()) {
             log.debug("sandbox.egress: tolerated failure {}: {}", cmd, firstLine(r.stderr()));
+        }
+    }
+
+    /**
+     * When the proxy is configured fail-closed, internet forward accepts only its resolved
+     * addresses plus the pinned DNS resolvers. An unresolvable host refuses the network.
+     */
+    private OverlayEgressRules.ProxyPin proxyPinOrRefuse(String key) {
+        if (!egressProxyFailClosed || egressProxyUrl == null || egressProxyUrl.isBlank()) {
+            return null;
+        }
+        try {
+            java.net.URI uri = java.net.URI.create(egressProxyUrl);
+            String host = uri.getHost();
+            if (host == null || host.isBlank()) {
+                markNetworkUnavailable(key, "egress proxy host did not resolve");
+                return null;
+            }
+            int port = uri.getPort();
+            if (port < 0) {
+                port = "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
+            }
+            java.net.InetAddress[] addrs = java.net.InetAddress.getAllByName(host);
+            List<String> ips = new ArrayList<>();
+            for (java.net.InetAddress addr : addrs) {
+                if (addr != null && addr.getHostAddress() != null && !addr.getHostAddress().isBlank()) {
+                    ips.add(addr.getHostAddress());
+                }
+            }
+            if (ips.isEmpty()) {
+                markNetworkUnavailable(key, "egress proxy host did not resolve");
+                return null;
+            }
+            return new OverlayEgressRules.ProxyPin(List.copyOf(ips), port, SandboxDns.defaults());
+        } catch (RuntimeException | java.net.UnknownHostException e) {
+            markNetworkUnavailable(key, "egress proxy host did not resolve");
+            return null;
         }
     }
 

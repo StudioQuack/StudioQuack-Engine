@@ -98,6 +98,7 @@ class HelperRequestRouterTestBuildTest {
 
         HelperJob job = HelperJob.builder("job-ok", "python")
                 .persistent(true)
+                .allowTestBuildRun(true)
                 .callerImageRef("sq-local/node-test-emulator:1")
                 .build();
         String token = router.register(job);

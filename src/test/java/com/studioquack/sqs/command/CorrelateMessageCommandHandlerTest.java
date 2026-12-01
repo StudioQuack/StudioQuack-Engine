@@ -52,7 +52,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
         "sqs.channel.env-id=env-correlate",
         "sqs.channel.bearer=test-correlate-bearer-0123456789abcdef",
         "sqs.channel.data-dir=${java.io.tmpdir}/sqs-correlate-msg-cmd-test-no-kem",
-        "sqs.secrets.os.enabled=false"
+        "sqs.secrets.os.enabled=false",
+        "sqs.secrets.require-custody=false"
 })
 @ActiveProfiles("base")
 class CorrelateMessageCommandHandlerTest {

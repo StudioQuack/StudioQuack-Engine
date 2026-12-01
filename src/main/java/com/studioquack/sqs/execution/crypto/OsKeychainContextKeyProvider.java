@@ -69,7 +69,7 @@ public class OsKeychainContextKeyProvider implements ContextKeyProvider {
         // Distinguish "genuinely absent" (Optional.empty()) from transient store/keychain errors
         // (SecretStoreUnavailableException / OsSecretException): never cache "" or overwrite the
         // existing key when get() or put() throws.
-        Optional<String> existing = osSecretManager.get(service, account);
+        Optional<String> existing = readScopedOrLegacy(service, account);
         if (existing.isPresent() && StringUtils.isNotBlank(existing.get())) {
             String key = existing.get().trim();
             this.cachedKey = key;
@@ -86,7 +86,29 @@ public class OsKeychainContextKeyProvider implements ContextKeyProvider {
     }
 
     private String contextService() {
-        return props.getServicePrefix() + "." + CONTEXT_KEY_PURPOSE;
+        String base = props.getServicePrefix() + "." + CONTEXT_KEY_PURPOSE;
+        String envId = System.getenv("SQS_ENV_ID");
+        if (envId == null || envId.isBlank()) {
+            return base;
+        }
+        return base + "." + envId.trim();
+    }
+
+    private Optional<String> readScopedOrLegacy(String scoped, String account) {
+        Optional<String> existing = osSecretManager.get(scoped, account);
+        if (existing.isPresent() && StringUtils.isNotBlank(existing.get())) {
+            return existing;
+        }
+        String legacy = props.getServicePrefix() + "." + CONTEXT_KEY_PURPOSE;
+        if (legacy.equals(scoped)) {
+            return existing;
+        }
+        Optional<String> older = osSecretManager.get(legacy, account);
+        if (older.isPresent() && StringUtils.isNotBlank(older.get())) {
+            osSecretManager.put(scoped, account, older.get().trim());
+            return older;
+        }
+        return existing;
     }
 
     private static String newKeyBase64() {

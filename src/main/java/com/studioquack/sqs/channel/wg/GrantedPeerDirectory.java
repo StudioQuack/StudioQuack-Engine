@@ -25,18 +25,24 @@ import java.util.concurrent.atomic.AtomicReference;
 public class GrantedPeerDirectory {
 
     /**
-     * One granted sibling, exactly as the handshake's {@code meshPeers} array carries it. {@code scopes}
-     * normalises to an immutable empty list when absent (grants nothing).
+     * One granted sibling. Address is resolved at call time from the local agent map. {@code scopes}
+     * normalises to an immutable empty list when absent. {@code nodePublic} is optional and null when
+     * the handshake omits it.
      */
     @JsonIgnoreProperties(ignoreUnknown = true)
-    /**
-     * One granted sibling. Address is resolved at call time from the local agent map — this record is grant
-     * membership + scopes only.
-     */
-    public record GrantedPeer(String envId, String name, List<String> scopes) {
+    public record GrantedPeer(String envId, String name, List<String> scopes, String nodePublic) {
+        @com.fasterxml.jackson.annotation.JsonCreator
         public GrantedPeer {
             scopes = scopes == null ? List.of()
                     : Collections.unmodifiableList(new ArrayList<>(scopes));
+            if (nodePublic != null && nodePublic.isBlank()) {
+                nodePublic = null;
+            }
+        }
+
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        public GrantedPeer(String envId, String name, List<String> scopes) {
+            this(envId, name, scopes, null);
         }
     }
 

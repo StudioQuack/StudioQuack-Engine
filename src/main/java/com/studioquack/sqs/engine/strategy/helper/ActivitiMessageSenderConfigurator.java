@@ -50,7 +50,7 @@ public class ActivitiMessageSenderConfigurator {
     public static final String ATTR_TARGET_KIND = "targetKind";
     /**
      * Attribute: JUEL expression evaluated against the sender execution when the literal
-     * {@link #ATTR_CORRELATION_KEY} is blank. Aligned with the v1.1.0 FE template
+     * {@link #ATTR_CORRELATION_KEY} is blank. Aligned with the FE template
      * {@code businessKeyExpression} configuration parameter.
      */
     public static final String ATTR_BUSINESS_KEY_EXPRESSION = "businessKeyExpression";

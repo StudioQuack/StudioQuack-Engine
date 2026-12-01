@@ -42,8 +42,54 @@ jobs:
         run: |
           set -euo pipefail
           # Pattern is stored base64-encoded so the names never appear verbatim in the repo.
-          p="$(printf '%s' 'bjhufHphcGllcnxpbnRlZ3JvbWF0fG1ha2VcLmNvbXxhY3RpdmVwaWVjZXN8cGlwZWRyZWFt' | base64 -d)"
+          p="$(printf '%s' 'bjhufHphcGllcnxpbnRlZ3JvbWF0fG1ha2VcLmNvbXxhY3RpdmVwaWVjZXN8cGlwZWRyZWFtfGNhbXVuZGF8KF58W14uKV0pdGVtcG9yYWx8YWlyZmxvd3xwcmVmZWN0fHdvcmthdG98dHJheVwuaW98Ym9vbWl8bXVsZXNvZnR8cG93ZXIgYXV0b21hdGU=' | base64 -d)"
           if git grep -n -i -E "$p"; then
             echo "::error::competitor product names must not appear in shipped files"
+            exit 1
+          fi
+
+  tracked-identifiers:
+    name: No tracked task markers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Scan tracked files
+        run: |
+          set -euo pipefail
+          # Pattern is stored base64-encoded so this workflow does not match itself.
+          # wire-protocol issuer constant: those fixtures are excluded below.
+          p="$(printf '%s' 'XGIoU0gtWzAtOV17Miw0fXxULVswLTldezEsM318VEFTSy1bMC05XXsxLDN9fFNRLVswLTldezEsMn18RFswLTldezIsM318ZGVlcC1hdWRpdHxvbGQtYXVkaXR8c3EtYmFja2VuZHxkb2NrcXVhY2t8aGVhZHNjYWxlKVxi' | base64 -d)"
+          status=0
+          hits="$(git grep -n -I -E "$p" -- . \
+            ':(exclude)src/main/java/com/studioquack/sqs/channel/wg/mesh/MeshTokenVerifier.java' \
+            ':(exclude)src/test/java/com/studioquack/sqs/channel/wg/mesh/MeshTokenVerifierTest.java' \
+            ':(exclude)src/test/java/com/studioquack/sqs/channel/net/NetHandshakeClientTest.java' \
+            ':(exclude)src/test/java/com/studioquack/sqs/channel/overlay/MeshPeerAuthenticatorTest.java')" || status=$?
+          if [ "$status" -eq 0 ]; then
+            printf '%s\n' "$hits"
+            echo "::error::tracked files contain forbidden identifiers"
+            exit 1
+          elif [ "$status" -ne 1 ]; then
+            echo "::error::identifier scan failed ($status)"
+            exit "$status"
+          fi
+
+  commit-identity:
+    name: No foreign commit author
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Reject cursoragent author, committer, or trailer
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main >/dev/null 2>&1 || true
+          if ! git rev-parse --verify origin/main >/dev/null 2>&1; then
+            echo "origin/main is absent; skipping author check"
+            exit 0
+          fi
+          if git log origin/main..HEAD --format='%an %ae %cn %ce %B' | grep -F cursoragent; then
+            echo "::error::commit author, committer, or message contains cursoragent"
             exit 1
           fi

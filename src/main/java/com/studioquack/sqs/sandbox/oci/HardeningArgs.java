@@ -233,13 +233,15 @@ public final class HardeningArgs {
         a.add("--tmpfs");
         a.add("/tmp:rw,nosuid,nodev,size=64m,mode=1777");
         a.add("--tmpfs");
-        a.add("/run:rw,nosuid,nodev,size=8m,mode=1777");
+        a.add("/run:rw,noexec,nosuid,nodev,size=8m,mode=1777");
         // Podman cannot portably quota the overlay rootfs (--storage-opt size= needs an xfs/pquota storage
         // driver, absent under podman-machine); the job's only writable payload path is the /sandbox tmpfs
         // (rootfs is --read-only), so the disc cap is enforced as that tmpfs's size. /tmp and /run stay at
         // fixed sizes (no job payloads land there).
         a.add("--tmpfs");
         a.add(SANDBOX_DIR + ":rw,nosuid,nodev,size=" + spec.sandboxTmpfsMb + "m,mode=1777");
+        // /dev/shm is otherwise an unbounded exec mount.
+        a.add("--shm-size=16m");
 
         // Privilege drop.
         a.add("--cap-drop");
@@ -264,7 +266,16 @@ public final class HardeningArgs {
         // proved it cannot apply is left out (CgroupCaps).
         int ramMb = spec.limits != null && spec.limits.ramMb() > 0
                 ? spec.limits.ramMb() : FLOOR_RAM_MB;
-        if (CgroupCaps.applies(CgroupCaps.Controller.MEMORY)) {
+        boolean enforceCaps = spec.seccompRequired || CgroupCaps.isolationEnforce();
+        if (enforceCaps && !CgroupCaps.applies(CgroupCaps.Controller.MEMORY)) {
+            throw new IllegalStateException(
+                    "sandbox: memory cgroup controller is unavailable while isolation-enforce is on");
+        }
+        if (enforceCaps && !CgroupCaps.applies(CgroupCaps.Controller.PIDS)) {
+            throw new IllegalStateException(
+                    "sandbox: pids cgroup controller is unavailable while isolation-enforce is on");
+        }
+        if (enforceCaps || CgroupCaps.applies(CgroupCaps.Controller.MEMORY)) {
             a.add("--memory");
             a.add(ramMb + "m");
             a.add("--memory-swap");   // Disable swap → OOM instead of swap-out (parity).
@@ -276,7 +287,7 @@ public final class HardeningArgs {
             a.add(trimCpus(cpus));
         }
         // A fork bomb inside the sandbox must exhaust the container's pid cgroup, not the host's.
-        if (CgroupCaps.applies(CgroupCaps.Controller.PIDS)) {
+        if (enforceCaps || CgroupCaps.applies(CgroupCaps.Controller.PIDS)) {
             a.add("--pids-limit");
             a.add(Integer.toString(PIDS_LIMIT));
         }

@@ -87,6 +87,7 @@ class CrossEnvDoclingBackendTest {
                 "127.0.0.1:5001 is occupied on this machine — skipping the loopback dial test");
         startFakeRemoteDocling(CrossEnvDoclingBackend.DOCLING_OVERLAY_PORT, "success", null);
         allowOutbound("env-2");
+        backend.usePlainLoopbackPeerForTest(CrossEnvDoclingBackend.DOCLING_OVERLAY_PORT);
         when(peerDirectory.addressOf("env-2")).thenReturn(Optional.of("127.0.0.1"));
 
         String result = backend.convert("env-2", "pdf-bytes".getBytes(StandardCharsets.UTF_8),
@@ -104,6 +105,7 @@ class CrossEnvDoclingBackendTest {
         startFakeRemoteDocling(CrossEnvDoclingBackend.DOCLING_OVERLAY_PORT, "failure",
                 "whisper is not installed");
         allowOutbound("env-2");
+        backend.usePlainLoopbackPeerForTest(CrossEnvDoclingBackend.DOCLING_OVERLAY_PORT);
         when(peerDirectory.addressOf("env-2")).thenReturn(Optional.of("127.0.0.1"));
 
         IllegalStateException ex = assertThrows(IllegalStateException.class,
@@ -124,6 +126,7 @@ class CrossEnvDoclingBackendTest {
         startFakeRemoteDocling(CrossEnvDoclingBackend.DOCLING_OVERLAY_PORT, "failure",
                 "Internal processing error.");
         allowOutbound("env-2");
+        backend.usePlainLoopbackPeerForTest(CrossEnvDoclingBackend.DOCLING_OVERLAY_PORT);
         when(peerDirectory.addressOf("env-2")).thenReturn(Optional.of("127.0.0.1"));
 
         IllegalStateException ex = assertThrows(IllegalStateException.class,
@@ -156,16 +159,16 @@ class CrossEnvDoclingBackendTest {
         fakeRemoteDocling = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
         fakeRemoteDocling.createContext("/", exchange -> {
             String path = exchange.getRequestURI().getPath();
-            if (DoclingClient.CONVERT_ASYNC_PATH.equals(path)) {
+            if ("/sqs/v1/overlay/docling/convert/file/async".equals(path)) {
                 receivedBody.set(new String(exchange.getRequestBody().readAllBytes(),
                         StandardCharsets.UTF_8));
                 respond(exchange, 200, "{\"task_id\":\"remote-task\",\"task_status\":\"pending\"}");
-            } else if ((DoclingClient.STATUS_POLL_PATH + "remote-task").equals(path)) {
+            } else if ("/sqs/v1/overlay/docling/status_poll/remote-task".equals(path)) {
                 String error = errorMessage == null ? ""
                         : ",\"error_message\":\"" + errorMessage + "\"";
                 respond(exchange, 200, "{\"task_id\":\"remote-task\",\"task_status\":\""
                         + pollStatus + "\"" + error + "}");
-            } else if ((DoclingClient.RESULT_PATH + "remote-task").equals(path)) {
+            } else if ("/sqs/v1/overlay/docling/result/remote-task".equals(path)) {
                 respond(exchange, 200, "# converted");
             } else {
                 respond(exchange, 404, "{\"detail\":\"unexpected path\"}");

@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.Optional;
@@ -67,6 +68,23 @@ public final class DaemonBoundSealedStore {
         return osSecrets != null && osSecrets.available();
     }
 
+    private static boolean ownerOnly(Path file) {
+        try {
+            java.util.Set<PosixFilePermission> perms =
+                    Files.getPosixFilePermissions(file, LinkOption.NOFOLLOW_LINKS);
+            return !perms.contains(PosixFilePermission.GROUP_READ)
+                    && !perms.contains(PosixFilePermission.GROUP_WRITE)
+                    && !perms.contains(PosixFilePermission.GROUP_EXECUTE)
+                    && !perms.contains(PosixFilePermission.OTHERS_READ)
+                    && !perms.contains(PosixFilePermission.OTHERS_WRITE)
+                    && !perms.contains(PosixFilePermission.OTHERS_EXECUTE);
+        } catch (java.io.IOException e) {
+            return false;
+        } catch (UnsupportedOperationException e) {
+            return true;
+        }
+    }
+
     /** True when a sealed (magic-prefixed) blob is present on disk. */
     public boolean sealedFilePresent() {
         try {
@@ -89,10 +107,9 @@ public final class DaemonBoundSealedStore {
     /**
      * Loads the secret bytes.
      *
-     * <p>Anti-downgrade ({@code SH-034}): once {@code <file>.sealed} exists, encountering unsealed
-     * bytes (missing {@link #MAGIC}) throws {@link SecurityException} fail-closed. Before
-     * {@code <file>.sealed} exists, a legacy plaintext file is sealed on first read when OS custody
-     * is available.
+     * <p>Once {@code <file>.sealed} exists, encountering unsealed bytes (missing {@link #MAGIC})
+     * throws {@link SecurityException}. Before that marker exists, a legacy plaintext file is sealed
+     * on first read only when the file is already owner-only.
      */
     public Optional<byte[]> load() {
         try {
@@ -108,6 +125,11 @@ public final class DaemonBoundSealedStore {
                 if (Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) {
                     throw new SecurityException("DaemonBoundSealedStore: unsealed plaintext downgrade refused for "
                             + purpose + " (" + file.getFileName() + ")");
+                }
+                OwnerOnlyFiles.restrictFileToOwner(file);
+                if (!ownerOnly(file)) {
+                    throw new SecurityException("DaemonBoundSealedStore: refusing an unsealed file that is not owner-only ("
+                            + file.getFileName() + ")");
                 }
                 if (custodyAvailable()) {
                     try {

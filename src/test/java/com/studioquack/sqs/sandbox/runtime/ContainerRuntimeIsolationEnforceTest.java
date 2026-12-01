@@ -49,7 +49,7 @@ class ContainerRuntimeIsolationEnforceTest {
         assertNull(rt.enforcedFloor(), "no floor applies when enforcement is off");
         assertTrue(rt.isolationShortfall(null).isEmpty());
         assertTrue(rt.isolationShortfall(IsolationTier.BEST).isEmpty(),
-                "without enforcement even a BEST request degrades silently — the pre-T-17 behaviour");
+                "without enforcement even a BEST request degrades silently");
     }
 
     @Test

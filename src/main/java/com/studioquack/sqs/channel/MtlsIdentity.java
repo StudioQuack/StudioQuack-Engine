@@ -1,6 +1,7 @@
 package com.studioquack.sqs.channel;
 
 import com.studioquack.sqs.secrets.OwnerOnlyFiles;
+import com.studioquack.sqs.secrets.os.SecretStoreUnavailableException;
 import lombok.extern.slf4j.Slf4j;
 import org.bouncycastle.asn1.x500.X500Name;
 import org.bouncycastle.operator.ContentSigner;
@@ -111,26 +112,35 @@ public final class MtlsIdentity {
      * materialised here — see {@link #keyPairSource} for why construction must stay off the critical path.
      */
     public static MtlsIdentity loadOrCreate(Path dataDir) throws Exception {
-        return loadOrCreate(dataDir, null);
+        return loadOrCreate(dataDir, null, false);
     }
 
     /**
      * As {@link #loadOrCreate(Path)} but routes the private key's at-rest custody through {@code sealedKeyStore}
-     * (daemon-bound AES-256-GCM; {@code null} = legacy plaintext PEM). A legacy plaintext {@code identity.key}
-     * still loads (the custody store passes it through) and is re-sealed once on load; when OS custody is
-     * unavailable the first-boot keygen falls back to the plaintext-0600 write with a single WARN, so the daemon
-     * always boots and enrols.
+     * (daemon-bound AES-256-GCM; {@code null} = legacy plaintext PEM). Custody is required: a seal failure
+     * does not write a plaintext key.
      */
     public static MtlsIdentity loadOrCreate(Path dataDir,
                                             com.studioquack.sqs.secrets.DaemonBoundSealedStore sealedKeyStore)
+            throws Exception {
+        return loadOrCreate(dataDir, sealedKeyStore, true);
+    }
+
+    /**
+     * {@code requireCustody} false keeps the plaintext write when the OS secret manager cannot seal and no
+     * sealed file is already present. {@code sealedKeyStore == null} is plaintext test mode.
+     */
+    public static MtlsIdentity loadOrCreate(Path dataDir,
+                                            com.studioquack.sqs.secrets.DaemonBoundSealedStore sealedKeyStore,
+                                            boolean requireCustody)
             throws Exception {
         Path dir = dataDir.resolve("mtls");
         Files.createDirectories(dir);
         Path keyPath = dir.resolve(KEY_FILE);
 
         Callable<KeyPair> source = Files.exists(keyPath)
-                ? () -> loadKeyPair(keyPath, sealedKeyStore)
-                : () -> createAndPersistKeyPair(dir, keyPath, sealedKeyStore);
+                ? () -> loadKeyPair(keyPath, sealedKeyStore, requireCustody)
+                : () -> createAndPersistKeyPair(dir, keyPath, sealedKeyStore, requireCustody);
 
         String leaf = readIfExists(dir.resolve(LEAF_FILE));
         String ca = readIfExists(dir.resolve(CA_FILE));
@@ -142,13 +152,14 @@ public final class MtlsIdentity {
      * up, and without a line before it a stall here is indistinguishable from a hang.
      */
     private static KeyPair createAndPersistKeyPair(Path dir, Path keyPath,
-                                                   com.studioquack.sqs.secrets.DaemonBoundSealedStore sealed)
+                                                   com.studioquack.sqs.secrets.DaemonBoundSealedStore sealed,
+                                                   boolean requireCustody)
             throws Exception {
         log.info("channel/mtls: generating RSA-{} identity keypair (first boot; a 4096-bit prime "
                 + "search can take a while on a slow host)", RSA_KEY_SIZE);
         long startNanos = System.nanoTime();
         KeyPair fresh = generateRsaKeyPair();
-        persistPrivateKey(keyPath, fresh.getPrivate(), sealed);
+        persistPrivateKey(keyPath, fresh.getPrivate(), sealed, requireCustody);
 
         writeAtomic(dir.resolve(PUB_FILE), spkiPem(fresh.getPublic()).getBytes(StandardCharsets.UTF_8));
         log.info("channel/mtls: generated RSA-{} identity keypair at {} in {} ms",
@@ -345,10 +356,15 @@ public final class MtlsIdentity {
     }
 
     private static KeyPair loadKeyPair(Path keyPath,
-                                       com.studioquack.sqs.secrets.DaemonBoundSealedStore sealed)
+                                       com.studioquack.sqs.secrets.DaemonBoundSealedStore sealed,
+                                       boolean requireCustody)
             throws Exception {
         byte[] raw;
         if (sealed != null) {
+            if (requireCustody && !sealed.custodyAvailable()) {
+                throw new SecretStoreUnavailableException(
+                        "channel/mtls: OS custody is required but unavailable");
+            }
             // Sealed blob: opened with the OS-held key + AAD (wrong engine ⇒ empty).
             // Plaintext PEM: passed through verbatim. An existing file that will not open is
             // fail-closed — never silently regenerate under a signed leaf that pins the old key.
@@ -356,7 +372,9 @@ public final class MtlsIdentity {
                     "channel/mtls: identity key present at " + keyPath + " but could not be opened "
                             + "(daemon-bound custody unavailable, or the blob belongs to another "
                             + "engine) — refusing to improvise"));
-            migrateKeyIfPlaintext(keyPath, sealed, raw);
+            if (!sealedMaterial(sealed, keyPath)) {
+                migrateKeyIfPlaintext(keyPath, sealed, raw, requireCustody);
+            }
         } else {
             raw = Files.readAllBytes(keyPath);
         }
@@ -376,7 +394,8 @@ public final class MtlsIdentity {
      */
     private static void migrateKeyIfPlaintext(Path keyPath,
                                               com.studioquack.sqs.secrets.DaemonBoundSealedStore sealed,
-                                              byte[] rawPem) {
+                                              byte[] rawPem,
+                                              boolean requireCustody) throws Exception {
         if (sealed.sealedFilePresent() || !sealed.custodyAvailable()) {
             return;
         }
@@ -385,13 +404,18 @@ public final class MtlsIdentity {
             log.info("channel/mtls: migrated identity private key to daemon-bound sealed custody ({})",
                     keyPath.getFileName());
         } catch (Exception ex) {
+            if (requireCustody || sealedMaterial(sealed, keyPath)) {
+                throw new SecretStoreUnavailableException(
+                        "channel/mtls: identity key could not be sealed", ex);
+            }
             log.warn("channel/mtls: identity-key re-seal skipped ({}) — plaintext 0600 custody kept "
                     + "for now", ex.getMessage());
         }
     }
 
     private static void persistPrivateKey(Path keyPath, PrivateKey key,
-                                          com.studioquack.sqs.secrets.DaemonBoundSealedStore sealed)
+                                          com.studioquack.sqs.secrets.DaemonBoundSealedStore sealed,
+                                          boolean requireCustody)
             throws Exception {
         byte[] pemBytes = pemWrap("PRIVATE KEY", key.getEncoded()).getBytes(StandardCharsets.UTF_8);
         if (sealed != null) {
@@ -399,6 +423,10 @@ public final class MtlsIdentity {
                 sealed.save(pemBytes);
                 return;
             } catch (com.studioquack.sqs.secrets.DaemonBoundSealedStore.DaemonBoundCustodyException ex) {
+                if (requireCustody || sealedMaterial(sealed, keyPath)) {
+                    throw new SecretStoreUnavailableException(
+                            "channel/mtls: OS custody unavailable for the identity key", ex);
+                }
                 log.warn("channel/mtls: OS custody unavailable for the identity key ({}) — "
                         + "falling back to plaintext 0600 custody", ex.getMessage());
             }
@@ -443,6 +471,17 @@ public final class MtlsIdentity {
     private static String pemWrap(String type, byte[] der) {
         String b64 = Base64.getMimeEncoder(64, new byte[]{'\n'}).encodeToString(der);
         return "-----BEGIN " + type + "-----\n" + b64 + "\n-----END " + type + "-----\n";
+    }
+
+    private static boolean sealedMaterial(com.studioquack.sqs.secrets.DaemonBoundSealedStore sealed,
+                                          Path keyPath) {
+        if (sealed != null && sealed.sealedFilePresent()) {
+            return true;
+        }
+        if (keyPath == null) {
+            return false;
+        }
+        return Files.exists(keyPath.resolveSibling(keyPath.getFileName().toString() + ".sealed"));
     }
 
     private static String stripPem(String pem) {

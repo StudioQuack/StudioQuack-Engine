@@ -3,6 +3,7 @@ package com.studioquack.sqs.channel.config;
 import com.studioquack.sqs.secrets.DaemonBoundSealedStore;
 import com.studioquack.sqs.secrets.DaemonFileCustody;
 import com.studioquack.sqs.secrets.OwnerOnlyFiles;
+import com.studioquack.sqs.secrets.os.SecretStoreUnavailableException;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -47,19 +48,33 @@ public class EnrollmentBearerCustody {
      * Explicit candidate list for tests; production builds it in the Spring constructor.
      */
     private final List<Path> enrollmentFileOverride;
+    /**
+     * When true, an unavailable OS secret manager does not leave the installer bearer in use.
+     */
+    private final boolean requireCustody;
 
     @org.springframework.beans.factory.annotation.Autowired
     public EnrollmentBearerCustody(SqsChannelProperties props, DaemonFileCustody custody,
-                                   Environment environment) {
-        this(props, custody, environment, null);
+                                   Environment environment,
+                                   @org.springframework.beans.factory.annotation.Value(
+                                           "${sqs.secrets.require-custody:true}")
+                                   boolean requireCustody) {
+        this(props, custody, environment, null, requireCustody);
     }
 
     EnrollmentBearerCustody(SqsChannelProperties props, DaemonFileCustody custody,
                             Environment environment, List<Path> enrollmentFileOverride) {
+        this(props, custody, environment, enrollmentFileOverride, true);
+    }
+
+    EnrollmentBearerCustody(SqsChannelProperties props, DaemonFileCustody custody,
+                            Environment environment, List<Path> enrollmentFileOverride,
+                            boolean requireCustody) {
         this.props = props;
         this.custody = custody;
         this.environment = environment;
         this.enrollmentFileOverride = enrollmentFileOverride;
+        this.requireCustody = requireCustody;
     }
 
     /**
@@ -79,15 +94,25 @@ public class EnrollmentBearerCustody {
     private void run() throws Exception {
         DaemonBoundSealedStore store = custody.enrollmentBearer();
         String configured = props.getInstallerBearer();
+        if (store.sealedFilePresent() && !store.custodyAvailable()) {
+            props.setBearer("");
+            throw new SecretStoreUnavailableException(
+                    "channel: a sealed enrolment bearer exists but OS custody is unavailable");
+        }
         if (configured != null && !configured.isBlank()) {
             if (!store.custodyAvailable()) {
-                if (plaintextBearerChanged(configured)) {
-                    forgetEnrolledIdentity();
+                if (!requireCustody) {
+                    if (plaintextBearerChanged(configured)) {
+                        forgetEnrolledIdentity();
+                    }
+                    log.warn("channel: OS secret custody unavailable — enrolment bearer stays "
+                            + "plaintext in enrollment.properties (degraded at-rest custody; the "
+                            + "daemon is unaffected)");
+                    return;
                 }
-                log.warn("channel: OS secret custody unavailable — enrolment bearer stays "
-                        + "plaintext in enrollment.properties (degraded at-rest custody; the "
-                        + "daemon is unaffected)");
-                return;
+                props.setBearer("");
+                throw new SecretStoreUnavailableException(
+                        "channel: OS secret custody is required but unavailable — enrolment bearer is not used");
             }
             byte[] bearerBytes = configured.getBytes(StandardCharsets.UTF_8);
             Optional<byte[]> existing = store.load();
@@ -109,10 +134,6 @@ public class EnrollmentBearerCustody {
             props.setBearer(new String(sealed.get(), StandardCharsets.UTF_8));
             deleteDegradedMarkerQuietly();
             log.info("channel: enrolment bearer loaded from daemon-bound sealed custody");
-        } else if (store.sealedFilePresent() && !store.custodyAvailable()) {
-            log.warn("channel: a sealed enrolment bearer exists at {} but OS custody is "
-                    + "unavailable — it cannot be opened on this boot. The channel stays idle; "
-                    + "restore the OS secret manager (or re-enrol) to recover.", store.path());
         }
     }
 

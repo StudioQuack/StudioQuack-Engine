@@ -183,6 +183,20 @@ class TestSandboxRunServiceTest {
         assertTrue(svc.allowsCaller("sq-local/node-test-emulator"));
         assertTrue(svc.allowsCaller("sq-local/node-test-emulator:1"));
         assertFalse(svc.allowsCaller("sq-local/other:1"));
+        assertFalse(svc.allowsCaller("sq-local/sq-builtin-node-library:1.0.0"),
+                "the built-in library image is not an allow-list entry");
+    }
+
+    @Test
+    void buildRun_refusesWithoutTheTestCapability() throws Exception {
+        TestSandboxRunService svc = newService((cliPath, cid, r) -> null);
+        HelperJob caller = HelperJob.builder("caller-lib", "python")
+                .callerImageRef("sq-local/sq-builtin-node-library:1.0.0")
+                .jobMode("user")
+                .build();
+        RoutedResponse resp = svc.buildRun(caller, happyBody());
+        assertEquals(403, resp.status());
+        assertTrue(new String(resp.body(), StandardCharsets.UTF_8).contains("test_build_forbidden"));
     }
 
     @Test
@@ -250,6 +264,7 @@ class TestSandboxRunServiceTest {
         HelperJob callerJob = HelperJob.builder("caller-sec", "python")
                 .executionContext(Map.of("envId", "env-1"))
                 .secretLiterals(java.util.Set.of(secret))
+                .allowTestBuildRun(true)
                 .build();
         RoutedResponse resp = svc.buildRun(callerJob, happyBody());
         Map<String, Object> body = envelope(resp);
@@ -281,6 +296,7 @@ class TestSandboxRunServiceTest {
         return HelperJob.builder("caller-1", "python")
                 .executionContext(ec)
                 .callerImageRef("sq-local/node-test-emulator:1")
+                .allowTestBuildRun(true)
                 .build();
     }
 

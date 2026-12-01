@@ -6,6 +6,7 @@ import com.studioquack.sqs.secrets.DaemonFileCustody;
 import com.studioquack.sqs.secrets.SecretStoreNamespace;
 import com.studioquack.sqs.secrets.os.InMemorySecretManager;
 import com.studioquack.sqs.secrets.os.OsSecretManagerProperties;
+import com.studioquack.sqs.secrets.os.SecretStoreUnavailableException;
 import com.studioquack.sqs.secrets.os.UnavailableSecretManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -101,7 +102,7 @@ class KemIkmStoreSealedTest {
     @Test
     void custodyUnavailable_fallsBackToPlaintext_andStillWorks() throws Exception {
         DaemonFileCustody noCustody = custody(new UnavailableSecretManager(), ENV_A);
-        KemIkmStore degraded = KemIkmStore.under(dataDir, noCustody.kemIkm(dataDir));
+        KemIkmStore degraded = KemIkmStore.under(dataDir, noCustody.kemIkm(dataDir), false);
         byte[] ikm = ikm();
 
         degraded.save(ikm);
@@ -113,6 +114,14 @@ class KemIkmStoreSealedTest {
         assertArrayEquals(ikm, loaded.get());
         // …and the legacy reader (no custody wired, e.g. an old binary) reads the same file.
         assertArrayEquals(ikm, KemIkmStore.under(dataDir).load().orElseThrow());
+    }
+
+    @Test
+    void custodyRequired_doesNotWritePlaintext() {
+        DaemonFileCustody noCustody = custody(new UnavailableSecretManager(), ENV_A);
+        KemIkmStore required = KemIkmStore.under(dataDir, noCustody.kemIkm(dataDir));
+        assertThrows(SecretStoreUnavailableException.class, () -> required.save(ikm()));
+        assertFalse(Files.exists(required.path()));
     }
 
     @Test

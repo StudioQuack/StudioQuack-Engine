@@ -19,9 +19,8 @@ public final class StatefulInstance {
     public static final String BUILTIN_NODE_LIBRARY_INSTANCE_ID = "sq-builtin-node-library";
 
     /**
-     * True for the built-in node library. It is the engine's own runtime and starts with no
-     * resource limits at all (operator decision, Nov 2026): a cgroup controller a host lacks
-     * can then never keep built-in nodes from running.
+     * True for the built-in node library. Memory stays uncapped so the library does not starve;
+     * the process pid cap is still finite.
      */
     public static boolean isBuiltinNodeLibrary(String instanceId) {
         return instanceId != null && BUILTIN_NODE_LIBRARY_INSTANCE_ID.equals(instanceId.trim());
@@ -125,6 +124,12 @@ public final class StatefulInstance {
     private volatile String assignedBridgeIp;
 
     /**
+     * 256-bit hex token minted once when a built-in node library instance starts.
+     * Presented as {@code SQ_INVOKE_TOKEN}. Never log this value.
+     */
+    private volatile String invokeToken;
+
+    /**
      * True for a temporary container: a Create Node trial run starts one for a single job and
      * removes it when that job ends. No (env, imageRef) lookup resolves it, no inventory lists it,
      * and a dispatch that finds it gone never falls back to an instance of the same image.
@@ -204,6 +209,9 @@ public final class StatefulInstance {
 
     public String assignedBridgeIp() { return assignedBridgeIp; }
     public void setAssignedBridgeIp(String v) { this.assignedBridgeIp = v; }
+
+    public String invokeToken() { return invokeToken; }
+    public void setInvokeToken(String v) { this.invokeToken = v; }
 
     /** True when the instance is currently RUNNING (dispatch may route to it). */
     public boolean isRunning() {

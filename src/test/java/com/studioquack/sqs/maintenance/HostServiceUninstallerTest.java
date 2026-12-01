@@ -16,6 +16,7 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -86,6 +87,12 @@ class HostServiceUninstallerTest {
         assertTrue(runner.commands.stream().anyMatch(c ->
                 c.size() >= 3 && "/bin/sh".equals(c.get(0)) && "-c".equals(c.get(1))
                         && c.get(2).contains("bootout") && c.get(2).contains("nohup")));
+        assertTrue(runner.commands.stream().anyMatch(c -> c.contains("system/com.studioquack.sq-net-agent")),
+                runner.commands.toString());
+        assertTrue(runner.commands.stream().noneMatch(c ->
+                c.stream().anyMatch(arg -> arg.contains("uninstall-system-daemon"))));
+        assertTrue(runner.commands.stream().noneMatch(HostServiceUninstallerTest::executesAgentBinary),
+                runner.commands.toString());
     }
 
     @Test
@@ -190,6 +197,11 @@ class HostServiceUninstallerTest {
                 runner.commands.toString());
         assertTrue(runner.commands.stream().anyMatch(c -> c.equals(List.of("sc.exe", "delete", "sq-net-agent"))),
                 runner.commands.toString());
+        assertTrue(runner.commands.stream().anyMatch(c ->
+                !c.isEmpty() && "powershell.exe".equals(c.get(0))
+                        && c.get(c.size() - 1).contains("'C:\\ProgramData\\StudioQuack\\net-agent'")
+                        && !c.get(c.size() - 1).contains("'C:\\ProgramData\\StudioQuack'")),
+                runner.commands.toString());
         assertTrue(result.notes().stream().anyMatch(n -> n.contains("mesh agent")), result.notes().toString());
     }
 
@@ -218,5 +230,50 @@ class HostServiceUninstallerTest {
     @Test
     void shellSingleQuote_escapesEmbeddedQuotes() {
         assertEquals("'foo'\\''bar'", HostServiceUninstaller.shellSingleQuote("foo'bar"));
+    }
+
+    @Test
+    void macNetCli_prefersLibraryBinaryOverLegacyPath() throws Exception {
+        Path library = temp.resolve("lib/sq-net");
+        Path legacy = temp.resolve("local/sq-net");
+        Files.createDirectories(library.getParent());
+        Files.createDirectories(legacy.getParent());
+        Files.writeString(library, "library");
+        Files.writeString(legacy, "legacy");
+        assertTrue(library.toFile().setExecutable(true));
+        assertTrue(legacy.toFile().setExecutable(true));
+        assertEquals(library, HostServiceUninstaller.resolveMacNetCli(library, legacy));
+    }
+
+    @Test
+    void macNetCli_acceptsLegacyWhenLibraryMissing() throws Exception {
+        Path library = temp.resolve("missing/sq-net");
+        Path legacy = temp.resolve("local-only/sq-net");
+        Files.createDirectories(legacy.getParent());
+        Files.writeString(legacy, "legacy");
+        assertTrue(legacy.toFile().setExecutable(true));
+        assertEquals(legacy, HostServiceUninstaller.resolveMacNetCli(library, legacy));
+    }
+
+    @Test
+    void windowsNetAgentStateDir_isOnlyTheNetAgentChild() {
+        assertEquals("C:\\ProgramData\\StudioQuack\\net-agent",
+                HostServiceUninstaller.windowsNetAgentStateDir("C:\\ProgramData"));
+        assertEquals("'C:\\ProgramData\\StudioQuack\\net-agent'",
+                HostServiceUninstaller.powershellSingleQuote(
+                        HostServiceUninstaller.windowsNetAgentStateDir("C:\\ProgramData\\")));
+        assertNull(HostServiceUninstaller.windowsNetAgentStateDir("C:\\ProgramData\n.."));
+    }
+
+    private static boolean executesAgentBinary(List<String> command) {
+        int exe = 0;
+        if (command.size() >= 3 && "/usr/bin/sudo".equals(command.get(0)) && "-n".equals(command.get(1))) {
+            exe = 2;
+        }
+        if (exe >= command.size()) {
+            return false;
+        }
+        String bin = command.get(exe);
+        return bin.endsWith("/sq-net-agent") || bin.endsWith("\\sq-net-agent.exe") || "sq-net-agent".equals(bin);
     }
 }

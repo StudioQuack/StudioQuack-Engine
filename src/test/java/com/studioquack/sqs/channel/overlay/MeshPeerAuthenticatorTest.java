@@ -174,6 +174,8 @@ class MeshPeerAuthenticatorTest {
 
         assertTrue(r.allowed());
         assertEquals(CALLER_ENV, r.callerEnvId(), "the listener learns WHO is calling");
+        assertEquals("abc", r.ownerId());
+        assertEquals(null, r.certThumbprint());
         // A grant hit never pays the control-plane hop.
         verifyNoInteractions(authorizeClient);
     }
@@ -241,6 +243,24 @@ class MeshPeerAuthenticatorTest {
         assertEquals("Error_AuthorizationUnavailable", r.errorCode());
         assertTrue(r.message().contains("DENY, not a pass"),
                 "the message states explicitly it is a deny, not a pass (spec §8): " + r.message());
+        assertTrue(r.message().contains("control plane"), r.message());
+    }
+
+    @Test
+    void authenticateAny_verifiesOnce_andAllowsTheFirstGrantedScope() {
+        when(authorizeClient.authorize(SELF_ENV, CALLER_ENV, "docling"))
+                .thenReturn(CrossEnvAuthorizationClient.Outcome.DENIED);
+        when(authorizeClient.authorize(SELF_ENV, CALLER_ENV, "execute"))
+                .thenReturn(CrossEnvAuthorizationClient.Outcome.ALLOWED);
+        String token = tokenFor(CALLER_ENV, System.currentTimeMillis() / 1000L + 2100);
+
+        PeerCallAuthenticator.AuthResult r = authenticator.authenticateAny(
+                bearer(token), PeerCallAuthenticator.SCOPE_DOCLING, PeerCallAuthenticator.SCOPE_EXECUTE);
+
+        assertTrue(r.allowed());
+        assertEquals("abc", r.ownerId());
+        verify(authorizeClient).authorize(eq(SELF_ENV), eq(CALLER_ENV), eq("docling"));
+        verify(authorizeClient).authorize(eq(SELF_ENV), eq(CALLER_ENV), eq("execute"));
     }
 
     @Test

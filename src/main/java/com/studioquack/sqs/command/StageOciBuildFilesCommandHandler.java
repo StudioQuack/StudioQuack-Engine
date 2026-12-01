@@ -104,7 +104,7 @@ public class StageOciBuildFilesCommandHandler extends StageOciBuildFileCommandHa
             endKemIkmBatch();
         }
 
-        log.info("[T-31] stage-oci-build-files ok buildId={} count={}", buildId, staged.size());
+        log.info("stage-oci-build-files ok buildId={} count={}", buildId, staged.size());
         ObjectNode out = batchMapper.createObjectNode();
         out.put("count", staged.size());
         out.set("files", staged);

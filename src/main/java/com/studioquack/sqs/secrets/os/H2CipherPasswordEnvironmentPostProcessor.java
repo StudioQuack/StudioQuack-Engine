@@ -85,7 +85,12 @@ public class H2CipherPasswordEnvironmentPostProcessor implements EnvironmentPost
     }
 
     private static String service(OsSecretManagerProperties osProps, String purpose) {
-        return osProps.getServicePrefix() + "." + purpose;
+        String base = osProps.getServicePrefix() + "." + purpose;
+        String envId = System.getenv("SQS_ENV_ID");
+        if (envId == null || envId.isBlank()) {
+            return base;
+        }
+        return base + "." + envId.trim();
     }
 
     /** Returns the stored token, creating a fresh 32-hex (space-free) one on first run. */
@@ -94,11 +99,32 @@ public class H2CipherPasswordEnvironmentPostProcessor implements EnvironmentPost
         if (existing.isPresent() && !existing.get().isBlank()) {
             return existing.get().trim();
         }
+        String legacy = legacyService(service);
+        if (!legacy.equals(service)) {
+            Optional<String> older = mgr.get(legacy, account);
+            if (older.isPresent() && !older.get().isBlank()) {
+                String token = older.get().trim();
+                mgr.put(service, account, token);
+                return token;
+            }
+        }
         byte[] raw = new byte[16];
         RANDOM.nextBytes(raw);
         String token = HexFormat.of().formatHex(raw); // 32 hex chars, never contains a space
         mgr.put(service, account, token);
         return token;
+    }
+
+    private static String legacyService(String scoped) {
+        int dot = scoped.lastIndexOf('.');
+        if (dot <= 0) {
+            return scoped;
+        }
+        String tail = scoped.substring(dot + 1);
+        if (tail.isBlank() || "h2-file".equals(tail) || "h2-user".equals(tail)) {
+            return scoped;
+        }
+        return scoped.substring(0, dot);
     }
 
     @Override

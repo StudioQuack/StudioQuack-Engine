@@ -54,12 +54,24 @@ public final class PythonRunner {
                 .append("PYTHONPYCACHEPREFIX='").append(PYCACHE_DIR).append("' ")
                 .append("PYTHONDONTWRITEBYTECODE='' ");
         if (depContainerDir != null && !depContainerDir.isBlank()) {
-            env.append("PYTHONPATH='").append(depContainerDir).append("' PYTHONNOUSERSITE='1' ");
+            // PYTHONPATH names only this daemon-owned directory. sitecustomize appends the
+            // dependency cache after the standard library and does not process .pth files.
+            env.append("SQ_PY_DEPS='").append(shSafe(depContainerDir)).append("' ")
+                    .append("PYTHONPATH=/tmp/sq-pypath PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1 ");
+        }
+        String plantDeps = "";
+        if (depContainerDir != null && !depContainerDir.isBlank()) {
+            plantDeps = "mkdir -p /tmp/sq-pypath\n"
+                    + "printf '%s\\n' 'import os, sys' "
+                    + "'p=os.environ.get(\"SQ_PY_DEPS\",\"\")' "
+                    + "'if p and os.path.isdir(p) and p not in sys.path:' "
+                    + "'    sys.path.append(p)' > /tmp/sq-pypath/sitecustomize.py\n";
         }
         return "set -eu\n"
                 + "printf %s '" + runnerB64 + "' | base64 -d > " + RUNNER_PATH + "\n"
                 + "printf %s '" + clientB64 + "' | base64 -d > " + CLIENT_PATH + "\n"
                 + "mkdir -p " + PYCACHE_DIR + " 2>/dev/null || true\n"
+                + plantDeps
                 + "exec env " + env + INTERPRETER + " -u " + RUNNER_PATH
                 + " > " + LOG_PATH + " 2>&1\n";
     }

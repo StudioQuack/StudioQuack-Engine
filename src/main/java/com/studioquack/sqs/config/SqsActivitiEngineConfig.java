@@ -111,6 +111,7 @@ public class SqsActivitiEngineConfig {
         return cfg -> {
             cfg.setAsyncExecutorActivate(!executionHaltEnabled);
             cfg.setHistoryLevel(HistoryLevel.FULL);
+            cfg.setDbHistoryUsed(true);
             cfg.setIdGenerator(new StrongUuidGenerator());
             cfg.setAsyncExecutorCorePoolSize(asyncCorePoolSize);
             cfg.setAsyncExecutorMaxPoolSize(asyncMaxPoolSize);

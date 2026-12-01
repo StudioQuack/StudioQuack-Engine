@@ -97,7 +97,7 @@ class MachineBoundFileSecretManagerTest {
         RANDOM.nextBytes(otherRaw);
         MachineBoundFileSecretManager clonedHost = new MachineBoundFileSecretManager(
                 new SecretKeySpec(otherRaw, "AES"), storeFile);
-        assertTrue(clonedHost.get("svc", "acct").isEmpty(),
+        assertThrows(SecretStoreUnavailableException.class, () -> clonedHost.get("svc", "acct"),
                 "a cloned/reimaged host (different machine key) must fail closed");
     }
 
@@ -113,7 +113,7 @@ class MachineBoundFileSecretManagerTest {
         p.setProperty("svc|attacker-controlled", sealed);
         p.store(Files.newOutputStream(storeFile), null);
 
-        assertTrue(m.get("svc", "attacker-controlled").isEmpty(),
+        assertThrows(SecretStoreUnavailableException.class, () -> m.get("svc", "attacker-controlled"),
                 "per-entry AAD must bind the ciphertext to its entry name");
         assertEquals(Optional.of("top-secret"), m.get("svc", "victim"), "the original still opens");
     }
@@ -122,10 +122,12 @@ class MachineBoundFileSecretManagerTest {
     void corrupt_store_content_fails_closed_not_loud() throws Exception {
         Files.createDirectories(storeFile.getParent());
         Files.writeString(storeFile, "svc|acct=!!!not-base64!!!", StandardCharsets.UTF_8);
-        assertTrue(mgr().get("svc", "acct").isEmpty(), "undecodable value ⇒ empty, never throws");
+        assertThrows(SecretStoreUnavailableException.class, () -> mgr().get("svc", "acct"),
+                "undecodable value must not be treated as a missing secret");
 
         Files.writeString(storeFile, "\u0000\u0001binary-garbage", StandardCharsets.UTF_8);
-        assertTrue(mgr().get("svc", "acct").isEmpty(), "unparseable file ⇒ empty store");
+        assertThrows(SecretStoreUnavailableException.class, () -> mgr().get("svc", "acct"),
+                "unparseable file must not be treated as an empty store");
     }
 
     @Test

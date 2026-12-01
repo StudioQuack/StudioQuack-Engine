@@ -2,6 +2,7 @@ package com.studioquack.sqs.channel;
 
 import com.studioquack.sqs.secrets.DaemonBoundSealedStore;
 import com.studioquack.sqs.secrets.OwnerOnlyFiles;
+import com.studioquack.sqs.secrets.os.SecretStoreUnavailableException;
 import lombok.extern.slf4j.Slf4j;
 
 import java.nio.charset.StandardCharsets;
@@ -26,22 +27,36 @@ public final class KemIkmStore {
      * Daemon-bound custody for {@link #file}; {@code null} = legacy plaintext-0600 behaviour.
      */
     private final DaemonBoundSealedStore sealed;
+    /**
+     * When true, a configured sealed store that cannot seal does not write plaintext. Ignored when
+     * {@link #sealed} is null (plaintext test mode).
+     */
+    private final boolean requireCustody;
 
     public KemIkmStore(Path dataDir) {
-        this(dataDir, null);
+        this(dataDir, null, false);
     }
 
     /**
      * @param dataDir channel data directory (required)
      * @param sealed optional daemon-bound custody for the same file; {@code null} keeps the legacy plaintext
-     * behaviour byte-for-byte
+     * behaviour byte-for-byte. Custody is required when {@code sealed} is non-null.
      */
     public KemIkmStore(Path dataDir, DaemonBoundSealedStore sealed) {
+        this(dataDir, sealed, true);
+    }
+
+    /**
+     * {@code requireCustody} false keeps the plaintext write when the OS secret manager cannot seal and no
+     * sealed file is already present.
+     */
+    public KemIkmStore(Path dataDir, DaemonBoundSealedStore sealed, boolean requireCustody) {
         if (dataDir == null) {
             throw new IllegalArgumentException("KemIkmStore: dataDir is required");
         }
         this.file = dataDir.resolve("kem").resolve("ikm.b64");
         this.sealed = sealed;
+        this.requireCustody = requireCustody;
     }
 
     public static KemIkmStore under(Path dataDir) {
@@ -49,7 +64,11 @@ public final class KemIkmStore {
     }
 
     public static KemIkmStore under(Path dataDir, DaemonBoundSealedStore sealed) {
-        return new KemIkmStore(dataDir, sealed);
+        return new KemIkmStore(dataDir, sealed, true);
+    }
+
+    public static KemIkmStore under(Path dataDir, DaemonBoundSealedStore sealed, boolean requireCustody) {
+        return new KemIkmStore(dataDir, sealed, requireCustody);
     }
 
     /**
@@ -59,11 +78,21 @@ public final class KemIkmStore {
      */
     public Optional<byte[]> load() {
         if (sealed != null) {
+            if (requireCustody && !sealed.custodyAvailable() && materialPresent()) {
+                throw new SecretStoreUnavailableException(
+                        "channel/kem: OS custody is required but unavailable");
+            }
             // Snapshot the on-disk shape BEFORE opening: load() returns the decrypted payload,
             // which never carries the magic — the migration check must look at the file itself.
             boolean legacyPlaintext = !sealed.sealedFilePresent();
             Optional<byte[]> raw = sealed.load();
             if (raw.isEmpty()) {
+                // Custody is up but the blob will not open (another engine's AAD): empty, same as
+                // a missing file. Custody down with a sealed blob must not look like "no ikm".
+                if (sealedMaterial() && !sealed.custodyAvailable()) {
+                    throw new SecretStoreUnavailableException(
+                            "channel/kem: sealed kemIkm could not be opened");
+                }
                 return Optional.empty();
             }
             byte[] ikm = decode(raw.get());
@@ -116,6 +145,10 @@ public final class KemIkmStore {
                 sealed.save(b64.getBytes(StandardCharsets.UTF_8));
                 return;
             } catch (DaemonBoundSealedStore.DaemonBoundCustodyException ex) {
+                if (requireCustody || sealedMaterial()) {
+                    throw new SecretStoreUnavailableException(
+                            "channel/kem: OS custody unavailable for kemIkm", ex);
+                }
                 log.warn("channel/kem: OS custody unavailable for kemIkm ({}) — falling back to "
                         + "plaintext 0600 custody", ex.getMessage());
             }
@@ -173,9 +206,24 @@ public final class KemIkmStore {
             log.info("channel/kem: migrated persisted kemIkm to daemon-bound sealed custody ({})",
                     file.getFileName());
         } catch (Exception ex) {
+            if (requireCustody || sealedMaterial()) {
+                throw new SecretStoreUnavailableException(
+                        "channel/kem: kemIkm could not be sealed", ex);
+            }
             log.warn("channel/kem: kemIkm re-seal skipped ({}) — plaintext 0600 custody kept for now",
                     ex.getMessage());
         }
+    }
+
+    private boolean materialPresent() {
+        return sealedMaterial() || Files.isRegularFile(file);
+    }
+
+    private boolean sealedMaterial() {
+        if (sealed != null && sealed.sealedFilePresent()) {
+            return true;
+        }
+        return Files.exists(file.resolveSibling(file.getFileName().toString() + ".sealed"));
     }
 
     /**

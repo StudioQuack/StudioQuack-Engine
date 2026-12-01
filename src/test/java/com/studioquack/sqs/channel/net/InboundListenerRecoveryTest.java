@@ -16,7 +16,7 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.test.util.ReflectionTestUtils;
 
 /**
- * The two seams that used to leave a restarted daemon "Online in headscale, Unreachable on
+ * The two seams that used to leave a restarted daemon online on the mesh coordinator but unreachable on
  * :9876": the status watcher swallowed the first-IP observation, and the only other listener
  * start was the watchdog's FULL recovery, gated on the daemon's outbound hub probe.
  */

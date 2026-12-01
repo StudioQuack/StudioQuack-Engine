@@ -28,7 +28,7 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics,prometheus
+        include: health,info
   endpoint:
     health:
       probes:
@@ -37,6 +37,8 @@ management:
 sqs:
   tier: base
   data-dir: ${SQS_DATA_DIR:./data}
+  ops:
+    require-token: true
   # Control-plane base URL; HTTPS is required for non-loopback endpoints.
   backend:
     base-url: ${SQS_BE_BASE_URL:https://api.studioquack.com}
@@ -74,6 +76,7 @@ sqs:
       initial-delay-ms: ${SQS_EPHEMERAL_REAP_INITIAL_DELAY_MS:60000}
   # OS secret store configuration for encryption keys and node secrets.
   secrets:
+    require-custody: true
     os:
       enabled: ${SQS_SECRETS_OS_ENABLED:true}
       provider: ${SQS_SECRETS_OS_PROVIDER:auto}
@@ -107,7 +110,7 @@ sqs:
     execute-port: ${SQS_OVERLAY_EXECUTE_PORT:8443}
   # Allowed images and resource limits for node test-build execution.
   testbuild:
-    allowed-images: ${SQS_TESTBUILD_ALLOWED_IMAGES:sq-local/sq-builtin-node-library,sq-local/node-test-emulator}
+    allowed-images: ${SQS_TESTBUILD_ALLOWED_IMAGES:sq-local/node-test-emulator}
     build-wall-clock-seconds: ${SQS_TESTBUILD_BUILD_WALL_CLOCK_SECONDS:600}
     max-run-timeout-seconds: ${SQS_TESTBUILD_MAX_RUN_TIMEOUT_SECONDS:600}
     run-memory: ${SQS_TESTBUILD_RUN_MEMORY:512m}

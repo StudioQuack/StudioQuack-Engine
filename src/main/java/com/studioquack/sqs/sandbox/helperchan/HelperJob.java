@@ -1,5 +1,7 @@
 package com.studioquack.sqs.sandbox.helperchan;
 
+import com.studioquack.sqs.sandbox.EgressPolicy;
+
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -17,6 +19,12 @@ import java.util.concurrent.atomic.AtomicLong;
  * them after the container exits.
  */
 public final class HelperJob {
+
+    /** Dedicated design-test template. Image name alone never grants this. */
+    public static final String DESIGN_TEST_TEMPLATE_ID = "17dcc655-08e2-4b45-b3a0-08d5aa608aed";
+
+    /** Copied into the helper execution context by dispatch so stateful registration sees the grant. */
+    static final String TEST_BUILD_MARKER = "__sq_allow_test_build_run";
 
     private final String id;
     private final String language;
@@ -46,6 +54,15 @@ public final class HelperJob {
 
     /** Resolved secret literals for this dispatch — in-process only; used to redact helper logs. */
     private final Set<String> secretLiterals;
+
+    /**
+     * Daemon-minted capability for {@code POST /v1/helper/test/build-run}. Default false.
+     * True only for the design-test template or a job already in {@code test} mode.
+     */
+    private final boolean allowTestBuildRun;
+
+    /** Caller egress, or {@code null} when the dispatch did not record one. */
+    private final EgressPolicy egressPolicy;
 
     private volatile HelperResult result;
     private volatile HelperFailure failure;
@@ -93,6 +110,34 @@ public final class HelperJob {
         this.mockResponses = b.mockResponses == null ? null : new LinkedHashMap<>(b.mockResponses);
         this.secretLiterals = b.secretLiterals == null || b.secretLiterals.isEmpty()
                 ? Set.of() : Set.copyOf(b.secretLiterals);
+        this.allowTestBuildRun = b.allowTestBuildRun
+                || grantsTestBuildRun(null, b.jobMode)
+                || Boolean.TRUE.equals(b.executionContext == null
+                        ? null : b.executionContext.get(TEST_BUILD_MARKER));
+        this.egressPolicy = b.egressPolicy;
+    }
+
+    /**
+     * True only for the design-test template or an explicit {@code test} job mode.
+     * An image ref, including the built-in node library, is not an input.
+     */
+    /** Records the grant on a context map the stateful registration copies onto the helper job. */
+    public static void markTestBuildGrant(Map<String, Object> executionContext, String templateId, String jobMode) {
+        if (executionContext == null) {
+            return;
+        }
+        if (grantsTestBuildRun(templateId, jobMode)) {
+            executionContext.put(TEST_BUILD_MARKER, Boolean.TRUE);
+        } else {
+            executionContext.remove(TEST_BUILD_MARKER);
+        }
+    }
+
+    public static boolean grantsTestBuildRun(String templateId, String jobMode) {
+        if (jobMode != null && "test".equalsIgnoreCase(jobMode.trim())) {
+            return true;
+        }
+        return templateId != null && DESIGN_TEST_TEMPLATE_ID.equals(templateId.trim());
     }
 
     public static Builder builder(String id, String language) {
@@ -103,6 +148,12 @@ public final class HelperJob {
     public String language() { return language; }
     public Instant enqueuedAt() { return enqueuedAt; }
     public String jobMode() { return jobMode; }
+
+    /** Daemon-minted test build-run capability. Default false. */
+    public boolean allowTestBuildRun() { return allowTestBuildRun; }
+
+    /** Egress recorded for this job, or {@code null} when unset. */
+    public EgressPolicy egressPolicy() { return egressPolicy; }
     public Map<String, Object> executionContext() { return executionContext; }
     public Map<String, byte[]> inputs() { return inputs; }
     public Map<String, Object> limits() { return limits; }
@@ -445,6 +496,8 @@ public final class HelperJob {
         private String callerImageRef;
         private Map<String, Object> mockResponses;
         private Set<String> secretLiterals;
+        private boolean allowTestBuildRun;
+        private EgressPolicy egressPolicy;
 
         private Builder(String id, String language) {
             this.id = id;
@@ -469,6 +522,12 @@ public final class HelperJob {
         public Builder mockResponses(Map<String, Object> v) { this.mockResponses = v; return this; }
 
         public Builder secretLiterals(Set<String> v) { this.secretLiterals = v; return this; }
+
+        /** Grants {@code POST /v1/helper/test/build-run}. Existing builders leave this false. */
+        public Builder allowTestBuildRun(boolean v) { this.allowTestBuildRun = v; return this; }
+
+        /** Egress the child container must not widen past. */
+        public Builder egressPolicy(EgressPolicy v) { this.egressPolicy = v; return this; }
 
         public HelperJob build() {
             return new HelperJob(this);

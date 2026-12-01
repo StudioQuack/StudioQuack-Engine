@@ -69,13 +69,14 @@ public class MeshTokenVerifier {
     /**
      * The verification outcome. {@link #callerEnvId()} is set only when {@link #ok()}.
      */
-    public record Verification(String callerEnvId, Failure failure, Long expiresAtEpochSeconds) {
+    public record Verification(String callerEnvId, Failure failure, Long expiresAtEpochSeconds,
+                               String ownerId, String certThumbprint) {
         public boolean ok() {
             return failure == Failure.NONE && callerEnvId != null;
         }
 
         static Verification rejected(Failure failure, Long exp) {
-            return new Verification(null, failure, exp);
+            return new Verification(null, failure, exp, null, null);
         }
     }
 
@@ -135,6 +136,16 @@ public class MeshTokenVerifier {
         if (sub == null || sub.isBlank() || exp == null) {
             return Verification.rejected(Failure.MALFORMED, exp);
         }
+        String ownerId = ownerClaim(payload);
+        if (ownerId == OWNER_MALFORMED) {
+            return Verification.rejected(Failure.MALFORMED, exp);
+        }
+        String certThumbprint;
+        try {
+            certThumbprint = thumbprintClaim(payload);
+        } catch (IllegalArgumentException malformed) {
+            return Verification.rejected(Failure.MALFORMED, exp);
+        }
         Ed25519PublicKeyParameters key = identity.verificationKey().orElse(null);
         if (key == null) {
             return Verification.rejected(Failure.NO_VERIFICATION_KEY, exp);
@@ -146,7 +157,46 @@ public class MeshTokenVerifier {
         if (now > exp + EXPIRY_LEEWAY_SECONDS) {
             return Verification.rejected(Failure.EXPIRED, exp);
         }
-        return new Verification(sub, Failure.NONE, exp);
+        return new Verification(sub, Failure.NONE, exp, ownerId, certThumbprint);
+    }
+
+    /**
+     * Sentinel so a non-text {@code own} is distinct from an absent claim.
+     */
+    private static final String OWNER_MALFORMED = "\u0000";
+
+    /**
+     * {@code own} when it is a non-blank string. Absent or blank yields null. A non-text value is malformed.
+     */
+    private static String ownerClaim(JsonNode payload) {
+        if (payload == null || !payload.has("own") || payload.get("own").isNull()) {
+            return null;
+        }
+        JsonNode own = payload.get("own");
+        if (!own.isTextual()) {
+            return OWNER_MALFORMED;
+        }
+        String value = own.asText();
+        return value == null || value.isBlank() ? null : value;
+    }
+
+    /**
+     * {@code cnf.x5t#S256} when {@code cnf} is present. Absent {@code cnf} yields null. A present
+     * {@code cnf} without a non-blank thumbprint string is malformed.
+     */
+    private static String thumbprintClaim(JsonNode payload) {
+        if (payload == null || !payload.has("cnf") || payload.get("cnf").isNull()) {
+            return null;
+        }
+        JsonNode cnf = payload.get("cnf");
+        if (!cnf.isObject()) {
+            throw new IllegalArgumentException("cnf");
+        }
+        JsonNode x5t = cnf.get("x5t#S256");
+        if (x5t == null || !x5t.isTextual() || x5t.asText().isBlank()) {
+            throw new IllegalArgumentException("cnf");
+        }
+        return x5t.asText().trim();
     }
 
     /**

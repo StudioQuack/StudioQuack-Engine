@@ -62,7 +62,25 @@ public final class ContainerBootstrap {
                 "  set -a",
                 "  . " + shSingleQuote(HardeningArgs.SANDBOX_DIR + "/.env"),
                 "  set +a",
+                "  rm -f " + shSingleQuote(HardeningArgs.SANDBOX_DIR + "/.env"),
                 "fi",
+                // User packages are appended after the standard library by a daemon-owned
+                // sitecustomize. PYTHONPATH points only at that file, so a package cannot shadow stdlib
+                // or plant its own sitecustomize, and .pth files are not processed.
+                language == SandboxLanguage.PYTHON
+                        ? "mkdir -p /sandbox/.sq_pypath"
+                        : ":",
+                language == SandboxLanguage.PYTHON
+                        ? "printf '%s\\n' 'import os, sys' 'p=\"/opt/sq/deps/python\"' "
+                            + "'if os.path.isdir(p) and p not in sys.path:' '    sys.path.append(p)' "
+                            + "> /sandbox/.sq_pypath/sitecustomize.py"
+                        : ":",
+                language == SandboxLanguage.PYTHON
+                        ? "PYTHONPATH=/sandbox/.sq_pypath"
+                        : ":",
+                language == SandboxLanguage.PYTHON
+                        ? "export PYTHONPATH PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1"
+                        : ":",
                 // Files are optional: an older payload simply ends after the .env line (line 3 empty).
                 "__SQ_NFILES=$(sed -n 3p " + spool + ")",
                 "if [ -n \"$__SQ_NFILES\" ] && [ \"$__SQ_NFILES\" -gt 0 ] 2>/dev/null; then",

@@ -82,7 +82,7 @@ class PodmanSandboxEgressGateTest {
 
         // Gate must not emit the egress INFRA refusal; later mock/secret failures are fine.
         assertFalse("sandbox egress unavailable: overlay-down".equals(resp.errorMessage()),
-                "NONE egress must pass the D90 gate; got: " + resp.errorMessage());
+                "NONE egress must pass the egress gate; got: " + resp.errorMessage());
     }
 
     @Test

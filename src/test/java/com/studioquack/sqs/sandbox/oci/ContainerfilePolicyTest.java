@@ -29,15 +29,22 @@ class ContainerfilePolicyTest {
         assertLine("RUN --mount=type=bind,source=/etc,target=/host echo", "not allowed");
         assertLine("RUN --mount=type=secret,id=x echo", "not allowed");
         assertLine("RUN --mount=type=ssh echo", "not allowed");
-        assertLine("RUN --mount=type=cache,source=/var/cache,target=/c echo", "source, src, or from");
-        assertLine("RUN --mount=type=cache,src=/var/cache,target=/c echo", "source, src, or from");
-        assertLine("RUN --mount=type=cache,from=other,target=/c echo", "source, src, or from");
+        assertLine("RUN --mount=type=cache,source=/var/cache,target=/c echo", "not allowed");
+        assertLine("RUN --mount=type=cache,src=/var/cache,target=/c echo", "not allowed");
+        assertLine("RUN --mount=type=cache,from=other,target=/c echo", "not allowed");
+        assertLine("RUN \"--network=host\" id", "not allowed");
+        assertLine("RUN --mount=type=cache,\"source=/\",target=/mnt id", "not allowed");
+        assertLine("RUN -v /:/host id", "not allowed");
+        assertLine("ADD http://example.com/a /a", "not allowed");
+        assertLine("SHELL [\"/bin/sh\", \"-c\"]", "not allowed");
+        assertLine("FROM sq-local/app:1", "not allowed");
+        assertLine("FROM localhost/app:1", "not allowed");
     }
 
     @Test
     void continuations_escape_directive_and_case_are_honored() {
+        assertLine("# syntax=docker/dockerfile:1\nFROM scratch\n", "not allowed");
         assertLine("""
-                # syntax=docker/dockerfile:1
                 # escape=`
                 RUN --network=host `
                     echo hi
@@ -85,10 +92,8 @@ class ContainerfilePolicyTest {
     }
 
     @Test
-    void sh001_continuation_comments_blank_lines_and_trailing_spaces_are_caught_while_syntax_directive_passes() {
-        // # syntax= must remain allowed.
+    void sh001_continuation_comments_blank_lines_and_trailing_spaces_are_caught() {
         assertDoesNotThrow(() -> ContainerfilePolicy.validate("""
-                # syntax=docker/dockerfile:1
                 FROM scratch
                 RUN --mount=type=cache,target=/cache \\   
                     # comment inside continuation
@@ -117,5 +122,33 @@ class ContainerfilePolicyTest {
         assertTrue(v.getMessage().contains(reason), v.getMessage());
         assertTrue(v.getMessage().contains("line "), v.getMessage());
         assertTrue(v.getMessage().length() < 200, v.getMessage());
+    }
+
+    @Test
+    void ordinary_containerfile_is_accepted() {
+        assertDoesNotThrow(() -> ContainerfilePolicy.validate("""
+                FROM eclipse-temurin:21
+                COPY . /app
+                RUN pip install -r requirements.txt
+                USER 65534
+                """));
+    }
+
+    @Test
+    void copy_from_requires_a_prior_stage_in_this_file() {
+        assertDoesNotThrow(() -> ContainerfilePolicy.validate("""
+                FROM eclipse-temurin:21 AS build
+                FROM eclipse-temurin:21
+                COPY --from=build /app /app
+                COPY --from=0 /app /alt
+                """));
+        assertLine("""
+                FROM eclipse-temurin:21 AS build
+                COPY --from=build /app /app
+                """, "not allowed");
+        assertLine("""
+                FROM eclipse-temurin:21
+                COPY --from=sq-local/other / /stolen
+                """, "not allowed");
     }
 }

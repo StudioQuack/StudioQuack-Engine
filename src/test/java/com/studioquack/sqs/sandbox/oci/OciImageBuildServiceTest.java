@@ -53,8 +53,11 @@ class OciImageBuildServiceTest {
     }
 
     @Test
-    void buildArgvMatchesD67CapsExactly() {
-        Path ctx = Path.of("/tmp/oci-build/abc").toAbsolutePath().normalize();
+    void buildArgvMatchesCapsExactly() throws Exception {
+        Path ctx = tempDir.resolve("oci-build-abc");
+        Files.createDirectories(ctx);
+        Files.writeString(ctx.resolve("Containerfile"), "FROM scratch\n");
+        Path file = ctx.resolve("Containerfile").toAbsolutePath().normalize();
         List<String> argv = OciImageBuildService.buildArgv("/usr/bin/podman", "sq-local/app:1", ctx);
         assertEquals(List.of(
                 "/usr/bin/podman",
@@ -64,6 +67,9 @@ class OciImageBuildServiceTest {
                 "--cpu-period", OciImageBuildService.BUILD_CPU_PERIOD,
                 "--cpu-quota", OciImageBuildService.BUILD_CPU_QUOTA,
                 "--ulimit", OciImageBuildService.BUILD_FSIZE_ULIMIT,
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--pids-limit=256",
                 // Its own network: the build reaches the internet but is not adjacent to a running
                 // job or stateful instance, which the default bridge would allow.
                 "--network", SandboxNetworks.BUILD,
@@ -71,14 +77,15 @@ class OciImageBuildServiceTest {
                 // bridge gateway's forwarder into the host's internal DNS is unused.
                 "--dns", "9.9.9.9",
                 "--dns", "1.1.1.1",
+                "-f", file.toString(),
                 "-t", "sq-local/app:1",
-                ctx.toString()
+                ctx.toAbsolutePath().normalize().toString()
         ), argv);
     }
 
     /**
      * Untrusted Containerfile {@code RUN} output echoing crun controller errors must NEVER disable
-     * {@code --memory}/{@code --cpu-*} caps or trigger an uncapped retry (SH-025).
+     * {@code --memory}/{@code --cpu-*} caps or trigger an uncapped retry.
      */
     @Test
     void untrustedBuildOutputCannotDisableCgroupCaps() throws Exception {
@@ -114,7 +121,7 @@ class OciImageBuildServiceTest {
     /**
      * Rootless WSL / non-delegated cgroup v2 host: when the trusted {@code podman info} controller
      * probe reports missing {@code memory}/{@code cpu} controllers, builds omit cgroup caps while
-     * keeping the rlimit {@code fsize} ulimit (SH-025).
+     * keeping the rlimit {@code fsize} ulimit.
      */
     @Test
     void buildsUncappedWhenTrustedProbeReportsMissingCgroupControllers() throws Exception {
@@ -146,16 +153,17 @@ class OciImageBuildServiceTest {
     }
 
     /**
-     * Egress can be ENFORCED inside a rootless machine's network namespace, so a non-DEGRADED
-     * posture does not mean a rootful builder. Rootless buildah fails with "cannot use networks
-     * as rootless" on --network sqs-build: a rootless builder must get the no-network argv.
+     * A rootless builder still joins sqs-build when that network exists. Skipping the network
+     * left RUN steps on the unfiltered default rootless network.
      */
     @Test
-    void rootlessBuilderBuildsWithoutTheNamedNetwork() throws Exception {
+    void rootlessBuilderKeepsTheSqsBuildNetwork() throws Exception {
         List<List<String>> argvs = buildOnceWithRootlessAnswer("build-rootless-1", "true\n");
         assertEquals(1, argvs.size());
-        assertFalse(argvs.get(0).contains("--network"), "rootless buildah cannot join sqs-build");
-        assertFalse(argvs.get(0).contains(SandboxNetworks.BUILD));
+        assertTrue(argvs.get(0).contains("--network"), "rootless build joins sqs-build when it exists");
+        assertTrue(argvs.get(0).contains(SandboxNetworks.BUILD));
+        assertTrue(argvs.get(0).contains("--cap-drop=ALL"));
+        assertTrue(argvs.get(0).contains("--pids-limit=256"));
     }
 
     @Test
@@ -424,7 +432,7 @@ class OciImageBuildServiceTest {
                 "dangling check inspects previous id RepoTags");
         List<String> rmi = awaitRmiCall(cli);
         assertNotNull(rmi, "dangling previous id should be collected");
-        assertFalse(rmi.contains("-f"), "D78 cleanup must not force-remove");
+        assertFalse(rmi.contains("-f"), "cleanup must not force-remove");
         assertTrue(rmi.contains(oldId));
         assertEquals(List.of(cli.cliPath, "rmi", oldId), rmi);
     }

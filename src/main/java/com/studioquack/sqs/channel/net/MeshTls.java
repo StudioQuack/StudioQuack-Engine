@@ -15,12 +15,14 @@ import java.io.ByteArrayInputStream;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.security.MessageDigest;
 import java.security.PrivateKey;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
@@ -80,9 +82,57 @@ public final class MeshTls {
      * pin + name check are the identity, because we dial by overlay IP.
      */
     public static SSLContext peerClientContext(String caPem, String expectedHostname) throws Exception {
+        return peerClientContext(caPem, expectedHostname, null);
+    }
+
+    /**
+     * As {@link #peerClientContext(String, String)} but presents {@code keyManagers} as the client
+     * certificate. A null or empty array still builds a context that can connect; the manager may
+     * present nothing until a leaf is installed.
+     */
+    public static SSLContext peerClientContext(String caPem, String expectedHostname,
+                                               KeyManager[] keyManagers) throws Exception {
         X509Certificate ca = parseFirstCert(caPem);
         TrustManager[] tms = new TrustManager[]{new MeshCaTrust(ca, expectedHostname)};
-        return HybridTls.newContext(null, tms);
+        return HybridTls.newContext(keyManagers, tms);
+    }
+
+    /**
+     * Subject CN, or null when the certificate has none.
+     */
+    public static String commonName(X509Certificate leaf) {
+        if (leaf == null) {
+            return null;
+        }
+        try {
+            String rfc2253 = leaf.getSubjectX500Principal().getName(X500Principal.RFC2253);
+            List<Rdn> rdns = new LdapName(rfc2253).getRdns();
+            for (int i = rdns.size() - 1; i >= 0; i--) {
+                Rdn rdn = rdns.get(i);
+                if ("CN".equalsIgnoreCase(rdn.getType()) && rdn.getValue() != null) {
+                    String cn = String.valueOf(rdn.getValue()).trim();
+                    return cn.isEmpty() ? null : cn;
+                }
+            }
+        } catch (InvalidNameException ignored) {
+            return null;
+        }
+        return null;
+    }
+
+    /**
+     * {@code base64url(SHA-256(cert.getEncoded()))} without padding.
+     */
+    public static String sha256Thumbprint(X509Certificate cert) {
+        if (cert == null) {
+            return null;
+        }
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(cert.getEncoded());
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
+        } catch (Exception ex) {
+            return null;
+        }
     }
 
     public static X509Certificate parseFirstCert(String pem) throws Exception {
@@ -119,20 +169,9 @@ public final class MeshTls {
             return false;
         }
         String want = expected.trim().toLowerCase(Locale.ROOT);
-        try {
-            String rfc2253 = leaf.getSubjectX500Principal().getName(X500Principal.RFC2253);
-            List<Rdn> rdns = new LdapName(rfc2253).getRdns();
-            for (int i = rdns.size() - 1; i >= 0; i--) {
-                Rdn rdn = rdns.get(i);
-                if ("CN".equalsIgnoreCase(rdn.getType()) && rdn.getValue() != null) {
-                    String cn = String.valueOf(rdn.getValue()).trim().toLowerCase(Locale.ROOT);
-                    if (want.equals(cn)) {
-                        return true;
-                    }
-                }
-            }
-        } catch (InvalidNameException ignored) {
-            // Fall through to SAN check.
+        String cn = commonName(leaf);
+        if (cn != null && want.equals(cn.toLowerCase(Locale.ROOT))) {
+            return true;
         }
         try {
             Collection<List<?>> sans = leaf.getSubjectAlternativeNames();

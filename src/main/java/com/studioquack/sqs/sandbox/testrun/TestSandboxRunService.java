@@ -179,6 +179,9 @@ public class TestSandboxRunService {
 
     /** Synchronous build+run. Validation 400s; infra failures are a 200 envelope with {@code error} set. */
     public RoutedResponse buildRun(HelperJob caller, byte[] body) {
+        if (!testBuildPermitted(caller)) {
+            return codec.jsonStatus(403, Map.of("error", "test_build_forbidden"));
+        }
         if (!permits.tryAcquire()) {
             return codec.envelope(false, "", false, false, false, null, "", "", -1,
                     List.of(), List.of(), null, "test build-run saturated");
@@ -236,7 +239,7 @@ public class TestSandboxRunService {
                 return new SandboxNetworkEnsure.ExecResult(r.ok(), r.exitCode(), r.stdout(), r.stderr());
             });
 
-            HardeningArgs hardened = hardeningArgs(ref, childToken, callerEnvId, timeoutSeconds);
+            HardeningArgs hardened = hardeningArgs(ref, childToken, callerEnvId, timeoutSeconds, caller, child);
             // Bearer values ride the container env-file, not -e NAME=value.
             OciCli.Result created = cli.run(hardened.toArgv(), null, CREATE_TIMEOUT, hardened.containerEnv());
             // `run -d` stderr is the runtime's own: a cgroup controller crun cannot open is
@@ -345,10 +348,33 @@ public class TestSandboxRunService {
                 redact(TestSandboxRunCodec.str(readiness.refusalMessage()), literals));
     }
 
-    private HardeningArgs hardeningArgs(String ref, String childToken, String callerEnvId, int timeoutSeconds) {
+    /**
+     * Image allow-listing is not enough. The caller must carry the daemon-minted capability
+     * or already be an explicit design-test job.
+     */
+    private static boolean testBuildPermitted(HelperJob caller) {
+        if (caller == null) {
+            return false;
+        }
+        if (caller.allowTestBuildRun()) {
+            return true;
+        }
+        return caller.jobMode() != null && "test".equalsIgnoreCase(caller.jobMode());
+    }
+
+    private HardeningArgs hardeningArgs(String ref, String childToken, String callerEnvId, int timeoutSeconds,
+                                        HelperJob caller, HelperJob child) {
         int ramMb = TestSandboxRunCodec.parseRamMb(props.getRunMemory());
         double cpus = props.getRunCpus() > 0 ? props.getRunCpus() : 1.0;
         boolean isolationEnforced = runtime != null && runtime.isolationEnforced();
+        if (isolationEnforced) {
+            CgroupCaps.setIsolationEnforce(true);
+        }
+        EgressPolicy childEgress = child != null && child.egressPolicy() != null
+                ? child.egressPolicy() : EgressPolicy.OPEN;
+        if (caller != null && caller.egressPolicy() == EgressPolicy.NONE) {
+            childEgress = EgressPolicy.NONE;
+        }
         return HardeningArgs.builder(cli.cliPath(), null, ref)
                 .detached(true)
                 .autoRemove(false)
@@ -357,7 +383,7 @@ public class TestSandboxRunService {
                 .runtimeFlag(runtime == null ? null : runtime.runtimeFlagFor(null))
                 .seccompProfilePath(SeccompProfile.profilePath(isolationEnforced))
                 .seccompRequired(isolationEnforced)
-                .egress(EgressPolicy.OPEN)
+                .egress(childEgress)
                 .limits(SandboxLimits.of(ramMb, timeoutSeconds * 1000L))
                 .cpus(cpus)
                 .dnsServers(dnsServers)

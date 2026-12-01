@@ -152,7 +152,7 @@ class PodmanSandboxEntrypointImageIntegrationTest {
         assertTrue(resp.stdout().contains("entrypoint-ran node=it-ep-cold-node"),
                 "SQ_CONTEXT reached the app (currentNodeId round-tripped): " + resp.stdout());
         assertFalse(resp.stdout().contains(BOOTSTRAP_RESULT),
-                "the node's stored script was ignored, not executed (D57)");
+                "the node's stored script was ignored, not executed");
         assertNotNull(resp.containerId(), "cold dispatch created a container of the custom image");
     }
 

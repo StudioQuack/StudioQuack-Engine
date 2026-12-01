@@ -471,9 +471,9 @@ class WarmPoolTest {
 
         assertEquals(1, warmer.specs.size());
         Warmer.WarmSpec spec = warmer.specs.get(0);
-        assertEquals(2.0, spec.cpus(), "registered cpu wins (D56)");
-        assertEquals(512, spec.ramMb(), "registered ram wins (D56)");
-        assertEquals(256, spec.diskMb(), "registered disk wins (D56)");
+        assertEquals(2.0, spec.cpus(), "registered cpu wins");
+        assertEquals(512, spec.ramMb(), "registered ram wins");
+        assertEquals(256, spec.diskMb(), "registered disk wins");
     }
 
     @Test

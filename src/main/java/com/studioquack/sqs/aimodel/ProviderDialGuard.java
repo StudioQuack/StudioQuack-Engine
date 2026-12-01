@@ -15,10 +15,15 @@ import java.net.Socket;
 import java.net.SocketAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
+import java.net.Authenticator;
+import java.net.PasswordAuthentication;
 import java.net.http.HttpClient;
 import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Base64;
 import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
@@ -42,6 +47,8 @@ public final class ProviderDialGuard {
     private static final int TUNNEL_CONNECT_TIMEOUT_MS = 5_000;
     private static final int TUNNEL_HANDSHAKE_TIMEOUT_MS = 10_000;
     private static final int MAX_HEADER_LINES = 128;
+    /** Daemon operations port. Never a provider dial target. */
+    private static final int DENIED_DAEMON_PORT = 9876;
 
     @FunctionalInterface
     interface DnsLookup {
@@ -66,6 +73,7 @@ public final class ProviderDialGuard {
                 .connectTimeout(timeout)
                 .followRedirects(HttpClient.Redirect.NEVER)
                 .proxy(new GuardedProxySelector(tunnel.port()))
+                .authenticator(tunnel.proxyAuthenticator())
                 .build();
     }
 
@@ -116,6 +124,9 @@ public final class ProviderDialGuard {
         if (host == null || host.isBlank()) {
             throw new DialRefusedException("Provider URL has no host");
         }
+        if (uri.getPort() == DENIED_DAEMON_PORT) {
+            throw new DialRefusedException("Provider port is not allowed");
+        }
         return resolveVerifiedHost(host);
     }
 
@@ -136,8 +147,12 @@ public final class ProviderDialGuard {
         if (addrs == null || addrs.length == 0) {
             throw new DialRefusedException("Provider host is unresolvable");
         }
+        boolean literalLoopback = isLiteralLoopbackName(clean);
         for (InetAddress a : addrs) {
             if (a.isLoopbackAddress()) {
+                if (!literalLoopback) {
+                    throw new DialRefusedException("Provider host is not allowed (" + a.getHostAddress() + ")");
+                }
                 continue;
             }
             if (blocked(a)) {
@@ -145,6 +160,14 @@ public final class ProviderDialGuard {
             }
         }
         return addrs[0];
+    }
+
+    static boolean isLiteralLoopbackName(String host) {
+        if (host == null) {
+            return false;
+        }
+        String h = stripBrackets(host.trim());
+        return "localhost".equalsIgnoreCase(h) || "127.0.0.1".equals(h) || "::1".equals(h);
     }
 
     static boolean isIpLiteral(String rawHost) {
@@ -188,24 +211,22 @@ public final class ProviderDialGuard {
         }
         byte[] b = a.getAddress();
         if (a instanceof Inet4Address && b.length == 4) {
-            int o0 = b[0] & 0xff;
-            int o1 = b[1] & 0xff;
-            if (o0 == 100 && o1 >= 64 && o1 <= 127) {
-                return true;
-            }
-            if (o0 == 0) {
+            if (blockedV4(b[0] & 0xff, b[1] & 0xff, b[2] & 0xff, b[3] & 0xff)) {
                 return true;
             }
         }
-        if (a instanceof Inet6Address) {
-            if (b.length == 16 && (b[0] & 0xfe) == 0xfc) {
+        if (a instanceof Inet6Address && b.length == 16) {
+            if ((b[0] & 0xfe) == 0xfc) {
                 return true;
             }
-            // IPv4-mapped IPv6 ::ffff:a.b.c.d
-            if (b.length == 16 && isIpv4Mapped(b)) {
+            if (is6to4(b) || isTeredo(b) || isNat64(b)) {
+                return true;
+            }
+            byte[] embedded = embeddedV4(b);
+            if (embedded != null) {
                 try {
-                    InetAddress v4 = InetAddress.getByAddress(new byte[]{b[12], b[13], b[14], b[15]});
-                    if (!v4.isLoopbackAddress() && blocked(v4)) {
+                    InetAddress v4 = InetAddress.getByAddress(embedded);
+                    if (blocked(v4) || v4.isLoopbackAddress()) {
                         return true;
                     }
                 } catch (UnknownHostException ignored) {
@@ -214,6 +235,71 @@ public final class ProviderDialGuard {
             }
         }
         return false;
+    }
+
+    private static boolean blockedV4(int o0, int o1, int o2, int o3) {
+        if (o0 == 100 && o1 >= 64 && o1 <= 127) {
+            return true;
+        }
+        if (o0 == 0) {
+            return true;
+        }
+        if (o0 == 168 && o1 == 63 && o2 == 129 && o3 == 16) {
+            return true;
+        }
+        if (o0 == 198 && (o1 == 18 || o1 == 19)) {
+            return true;
+        }
+        return o0 == 192 && o1 == 0 && o2 == 0;
+    }
+
+    private static boolean is6to4(byte[] b) {
+        return (b[0] & 0xff) == 0x20 && (b[1] & 0xff) == 0x02;
+    }
+
+    private static boolean isTeredo(byte[] b) {
+        return (b[0] & 0xff) == 0x20 && (b[1] & 0xff) == 0x01
+                && b[2] == 0 && b[3] == 0;
+    }
+
+    /** {@code 64:ff9b::/96} and {@code 64:ff9b:1::/48}. */
+    private static boolean isNat64(byte[] b) {
+        if ((b[0] & 0xff) != 0x00 || (b[1] & 0xff) != 0x64
+                || (b[2] & 0xff) != 0xff || (b[3] & 0xff) != 0x9b) {
+            return false;
+        }
+        if (b[4] == 0 && (b[5] & 0xff) == 1) {
+            return true;
+        }
+        for (int i = 4; i < 12; i++) {
+            if (b[i] != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** IPv4-mapped, IPv4-compatible, or a 6to4/NAT64 embedded address. */
+    private static byte[] embeddedV4(byte[] b) {
+        if (isIpv4Mapped(b) || isIpv4Compatible(b)) {
+            return new byte[]{b[12], b[13], b[14], b[15]};
+        }
+        if (is6to4(b)) {
+            return new byte[]{b[2], b[3], b[4], b[5]};
+        }
+        if (isNat64(b) && b[4] == 0 && b[5] == 0) {
+            return new byte[]{b[12], b[13], b[14], b[15]};
+        }
+        return null;
+    }
+
+    private static boolean isIpv4Compatible(byte[] b) {
+        for (int i = 0; i < 12; i++) {
+            if (b[i] != 0) {
+                return false;
+            }
+        }
+        return (b[12] | b[13] | b[14] | b[15]) != 0;
     }
 
     private static boolean isIpv4Mapped(byte[] b) {
@@ -298,11 +384,41 @@ public final class ProviderDialGuard {
     private static final class VerifiedDialTunnel {
         private final ServerSocket server;
         private final ExecutorService relayPool = Executors.newVirtualThreadPerTaskExecutor();
+        /** Per-JVM proxy credential. Never log this value. */
+        private final byte[] proxyToken;
+        private final byte[] expectedBasic;
 
         private VerifiedDialTunnel() throws IOException {
+            byte[] token = new byte[32];
+            new SecureRandom().nextBytes(token);
+            this.proxyToken = token;
+            String userPass = "dial:" + Base64.getEncoder().encodeToString(token);
+            this.expectedBasic = ("Basic " + Base64.getEncoder().encodeToString(
+                    userPass.getBytes(StandardCharsets.US_ASCII))).getBytes(StandardCharsets.US_ASCII);
             this.server = new ServerSocket(0, 64, InetAddress.getLoopbackAddress());
             Thread.ofVirtual().name("sq-provider-dial-guard-accept")
                     .start(this::acceptLoop);
+        }
+
+        Authenticator proxyAuthenticator() {
+            char[] password = Base64.getEncoder().encodeToString(proxyToken).toCharArray();
+            return new Authenticator() {
+                @Override
+                protected PasswordAuthentication getPasswordAuthentication() {
+                    if (getRequestorType() == RequestorType.PROXY) {
+                        return new PasswordAuthentication("dial", password);
+                    }
+                    return null;
+                }
+            };
+        }
+
+        private boolean authorized(String headerValue) {
+            if (headerValue == null) {
+                return false;
+            }
+            byte[] presented = headerValue.trim().getBytes(StandardCharsets.US_ASCII);
+            return MessageDigest.isEqual(expectedBasic, presented);
         }
 
         int port() {
@@ -355,6 +471,7 @@ public final class ProviderDialGuard {
         private void handleConnectTunnel(Socket client, InputStream clientIn, OutputStream clientOut,
                                          String authority) throws IOException {
             int headers = 0;
+            String proxyAuth = null;
             while (true) {
                 String h = readLine(clientIn);
                 if (h == null || h.isEmpty()) {
@@ -364,10 +481,21 @@ public final class ProviderDialGuard {
                     writeSimpleStatus(clientOut, 400, "Bad Request");
                     return;
                 }
+                if (h.regionMatches(true, 0, "Proxy-Authorization:", 0, "Proxy-Authorization:".length())) {
+                    proxyAuth = h.substring("Proxy-Authorization:".length()).trim();
+                }
+            }
+            if (!authorized(proxyAuth)) {
+                writeSimpleStatus(clientOut, 407, "Proxy Authentication Required");
+                return;
             }
             HostPort hp = parseAuthority(authority);
             if (hp == null) {
                 writeSimpleStatus(clientOut, 400, "Bad Request");
+                return;
+            }
+            if (hp.port() == DENIED_DAEMON_PORT) {
+                writeSimpleStatus(clientOut, 403, "Forbidden");
                 return;
             }
             InetAddress verified;
@@ -420,6 +548,7 @@ public final class ProviderDialGuard {
             StringBuilder forwardedHeaders = new StringBuilder(256);
             forwardedHeaders.append(method).append(' ').append(originPath).append(' ').append(version).append("\r\n");
             int headers = 0;
+            String proxyAuth = null;
             while (true) {
                 String h = readLine(clientIn);
                 if (h == null || h.isEmpty()) {
@@ -430,12 +559,18 @@ public final class ProviderDialGuard {
                     return;
                 }
                 String lower = h.toLowerCase(Locale.ROOT);
-                if (lower.startsWith("proxy-connection:")
-                        || lower.startsWith("proxy-authorization:")
-                        || lower.startsWith("connection:")) {
+                if (lower.startsWith("proxy-authorization:")) {
+                    proxyAuth = h.substring("Proxy-Authorization:".length()).trim();
+                    continue;
+                }
+                if (lower.startsWith("proxy-connection:") || lower.startsWith("connection:")) {
                     continue;
                 }
                 forwardedHeaders.append(h).append("\r\n");
+            }
+            if (!authorized(proxyAuth)) {
+                writeSimpleStatus(clientOut, 407, "Proxy Authentication Required");
+                return;
             }
             forwardedHeaders.append("Connection: close\r\n\r\n");
 
@@ -533,8 +668,10 @@ public final class ProviderDialGuard {
 
         private static void writeSimpleStatus(OutputStream out, int code, String reason) {
             try {
+                String challenge = code == 407
+                        ? "Proxy-Authenticate: Basic realm=\"dial\"\r\n" : "";
                 String resp = "HTTP/1.1 " + code + " " + reason
-                        + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        + "\r\n" + challenge + "Content-Length: 0\r\nConnection: close\r\n\r\n";
                 out.write(resp.getBytes(StandardCharsets.US_ASCII));
                 out.flush();
             } catch (IOException ignored) {

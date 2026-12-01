@@ -134,7 +134,7 @@ class DoclingContainerTest {
         assertEnv(cli, run, DoclingContainer.DEVICE_ENV, "cpu");
         // Single-tenant side-car: failed tasks must return the RAW error, not docling-serve's
         // sanitised "Internal processing error." placeholder — the async client surfaces it verbatim.
-        assertEnv(cli, run, DoclingContainer.DEBUG_ERROR_DETAILS_ENV, "true");
+        assertEnv(cli, run, DoclingContainer.DEBUG_ERROR_DETAILS_ENV, "false");
         // The readiness gate probes 127.0.0.1:$SQ_APP_PORT (default 8080); docling-serve binds its
         // own port, so the container env must point the gate at it or a healthy start is reaped.
         assertEnv(cli, run, "SQ_APP_PORT", Integer.toString(port));

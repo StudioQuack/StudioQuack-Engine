@@ -124,14 +124,12 @@ class StatefulInstanceBespokeFileCommandHandlersTest {
 
         DaemonCommandOutcome out = deleteHandler.handle(deleteCmd(FILE_NAME, TEMPLATE_ID));
         assertEquals(DaemonCommandOutcome.STATUS_OK, out.status(), () -> out.error());
-        assertTrue(cli.sawCallContaining("exec", "rm", "-f",
-                BespokeFilePaths.containerPath(TEMPLATE_ID, FILE_NAME)));
-        List<String> call = cli.firstCallWith("rm");
-        // Path must be its own argv element (no shell wrapper).
-        assertTrue(call.contains("rm") && call.contains("-f")
-                        && call.contains(BespokeFilePaths.containerPath(TEMPLATE_ID, FILE_NAME))
-                        && !call.contains("sh"),
-                () -> "expected argv rm -f <path>, got: " + call);
+        List<String> call = cli.firstCallWith("sh");
+        String script = String.join(" ", call);
+        assertTrue(script.contains("rm -f"), () -> "expected rm -f in the container script, got: " + call);
+        assertTrue(script.contains(BespokeFilePaths.containerPath(TEMPLATE_ID, FILE_NAME)),
+                () -> "expected the bespoke path in the script, got: " + call);
+        assertTrue(script.contains("refusing symlink"), () -> "expected symlink refusal, got: " + call);
     }
 
     // --- list deny paths ---------------------------------------------------

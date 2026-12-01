@@ -373,12 +373,20 @@ class BuiltinNodeLibraryManagerTest {
         assertTrue(run.contains("sq-stateful-" + BuiltinNodeLibraryManager.INSTANCE_ID),
                 "deterministic platform container name");
         assertTrue(run.contains(BuiltinNodeLibraryManager.IMAGE_REF), "runs the built image");
-        // The engine's own runtime: no resource limit a host may be unable to apply.
+        // Memory, CPU, and disk stay off so a host that cannot apply those controllers
+        // still starts the library. A pid cap is emitted only when that controller exists.
         assertFalse(run.contains("--memory"), "no RAM limit");
         assertFalse(run.contains("--memory-swap"));
-        assertFalse(run.contains("--pids-limit"), "no pid limit");
         assertFalse(run.contains("--cpus"), "no CPU limit");
         assertFalse(run.contains("--storage-opt"), "no disk limit");
+        if (com.studioquack.sqs.sandbox.oci.CgroupCaps.applies(
+                com.studioquack.sqs.sandbox.oci.CgroupCaps.Controller.PIDS)) {
+            int pidFlag = run.indexOf("--pids-limit");
+            assertTrue(pidFlag >= 0, "pid cap when the pids controller is available");
+            assertEquals("1024", run.get(pidFlag + 1));
+        } else {
+            assertFalse(run.contains("--pids-limit"), "no pid flag the host cannot apply");
+        }
         executor.shutdownNow();
     }
 

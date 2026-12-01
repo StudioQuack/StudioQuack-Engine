@@ -69,6 +69,32 @@ class MeshTokenVerifierTest {
         MeshTokenVerifier.Verification detailed = verifier.verifyDetailed(token);
         assertEquals(MeshTokenVerifier.Failure.NONE, detailed.failure());
         assertEquals(exp, detailed.expiresAtEpochSeconds());
+        assertEquals("0123456789abcdef", detailed.ownerId());
+        assertEquals(null, detailed.certThumbprint());
+    }
+
+    @Test
+    void cnfThumbprint_isParsed_andAbsentCnfStaysNull() {
+        long exp = System.currentTimeMillis() / 1000L + 2100;
+        String withCnf = sign(signingKey, HEADER, "{\"iss\":\"sq-backend\",\"sub\":\"env-caller-1\","
+                + "\"exp\":" + exp + ",\"cnf\":{\"x5t#S256\":\"abc_-_thumb\"}}");
+        MeshTokenVerifier.Verification parsed =
+                new MeshTokenVerifier(identityHolding(verificationKey)).verifyDetailed(withCnf);
+        assertTrue(parsed.ok());
+        assertEquals(null, parsed.ownerId());
+        assertEquals("abc_-_thumb", parsed.certThumbprint());
+    }
+
+    @Test
+    void cnfWithoutThumbprint_isMalformed() {
+        long exp = System.currentTimeMillis() / 1000L + 2100;
+        MeshTokenVerifier verifier = new MeshTokenVerifier(identityHolding(verificationKey));
+        String empty = sign(signingKey, HEADER, "{\"iss\":\"sq-backend\",\"sub\":\"env-caller-1\","
+                + "\"exp\":" + exp + ",\"cnf\":{}}");
+        assertEquals(MeshTokenVerifier.Failure.MALFORMED, verifier.verifyDetailed(empty).failure());
+        String blank = sign(signingKey, HEADER, "{\"iss\":\"sq-backend\",\"sub\":\"env-caller-1\","
+                + "\"exp\":" + exp + ",\"cnf\":{\"x5t#S256\":\"\"}}");
+        assertEquals(MeshTokenVerifier.Failure.MALFORMED, verifier.verifyDetailed(blank).failure());
     }
 
     @Test

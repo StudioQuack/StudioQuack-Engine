@@ -16,8 +16,8 @@ import java.util.List;
 
 /**
  * Reconciles the daemon's durable "run index" (the {@code dispatch_wait_state} + {@code sub_pi_pending}
- * tables of in-flight parked work) against the Activiti runtime/history, on boot and on a schedule
- * (item 4 — the client port of {@code activity_fix_plan.md} Layer 1). A PENDING row whose
+ * tables of in-flight parked work) against the Activiti runtime/history, on boot and on a schedule.
+ * A PENDING row whose
  * Activiti execution is gone/terminal (or the ReceiveTask is no longer parked) is an orphan left by
  * a crash/restart; the sweeper drives it to a terminal state with an audited reason
  * ({@code ORPHANED_BOOT_SWEEP} / {@code ORPHANED_PERIODIC}) so the run index and the engine agree.

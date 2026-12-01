@@ -75,7 +75,7 @@ public class OciBuildContextStore {
         long sizeBytes = content.length;
         if (sizeBytes > MAX_FILE_BYTES) {
             throw new IllegalArgumentException(
-                    "OCI build file exceeds " + MAX_FILE_BYTES + " bytes (D66 5 MiB cap).");
+                    "OCI build file exceeds " + MAX_FILE_BYTES + " bytes (5 MiB cap).");
         }
 
         Path contextRoot = contextDir(bid);
@@ -125,7 +125,7 @@ public class OciBuildContextStore {
             }
         }
         // Log only buildId / path / size — never file contents.
-        log.info("[T-31] OCI build context file written buildId={} path={} sizeBytes={}",
+        log.info("OCI build context file written buildId={} path={} sizeBytes={}",
                 bid, normalisedPath, sizeBytes);
         return resolved;
     }
@@ -155,7 +155,7 @@ public class OciBuildContextStore {
         try {
             bid = OciBuildPathValidator.requireBuildId(buildId);
         } catch (IllegalArgumentException e) {
-            log.warn("[T-31] OCI build context delete skipped — invalid buildId: {}", e.getMessage());
+            log.warn("OCI build context delete skipped — invalid buildId: {}", e.getMessage());
             return;
         }
         Path normalizedRoot = ociBuildRoot();
@@ -163,13 +163,13 @@ public class OciBuildContextStore {
         try {
             ensureStrictChild(normalizedRoot, dir);
         } catch (IllegalArgumentException e) {
-            log.warn("[T-31] OCI build context delete refused buildId={}: {}", bid, e.getMessage());
+            log.warn("OCI build context delete refused buildId={}: {}", bid, e.getMessage());
             releaseQuota(bid);
             return;
         }
         deleteTreeQuietly(dir, bid);
         releaseQuota(bid);
-        log.info("[T-31] OCI build context deleted buildId={}", bid);
+        log.info("OCI build context deleted buildId={}", bid);
     }
 
     /** Current tracked entry count for a buildId (for tests). */
@@ -235,19 +235,19 @@ public class OciBuildContextStore {
                     }
                     Instant newestModified = newestModifiedTime(child);
                     if (newestModified.isBefore(cutoff)) {
-                        log.info("[T-31] sweeping stale OCI build context buildId={} lastModified={}",
+                        log.info("sweeping stale OCI build context buildId={} lastModified={}",
                                 bid, newestModified);
                         deleteTreeQuietly(child, bid);
                         continue;
                     }
                     seedQuotaFromDisk(bid, child);
                 } catch (Exception ex) {
-                    log.warn("[T-31] startup OCI build context scan skipped entry={}: {}",
+                    log.warn("startup OCI build context scan skipped entry={}: {}",
                             child.getFileName(), ex.toString());
                 }
             }
         } catch (IOException e) {
-            log.warn("[T-31] startup OCI build context scan failed: {}", e.toString());
+            log.warn("startup OCI build context scan failed: {}", e.toString());
         }
     }
 
@@ -300,12 +300,12 @@ public class OciBuildContextStore {
                 try {
                     Files.deleteIfExists(p);
                 } catch (IOException ex) {
-                    log.debug("[T-31] OCI build context delete path failed buildId={} path={}: {}",
+                    log.debug("OCI build context delete path failed buildId={} path={}: {}",
                             bid, p, ex.getMessage());
                 }
             });
         } catch (IOException e) {
-            log.warn("[T-31] OCI build context delete walk failed buildId={}: {}",
+            log.warn("OCI build context delete walk failed buildId={}: {}",
                     bid, e.getMessage());
         }
     }
@@ -347,7 +347,7 @@ public class OciBuildContextStore {
             if (projected > MAX_WORKSPACE_BYTES) {
                 throw new IllegalArgumentException(
                         "OCI build context would exceed " + MAX_WORKSPACE_BYTES
-                                + " bytes (D66 50 MiB workspace cap).");
+                                + " bytes (50 MiB workspace cap).");
             }
             if (delta > 0) {
                 while (true) {

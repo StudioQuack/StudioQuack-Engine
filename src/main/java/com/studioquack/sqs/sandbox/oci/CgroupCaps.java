@@ -26,10 +26,21 @@ public final class CgroupCaps {
     public enum Controller { MEMORY, CPU, PIDS }
 
     private static final Set<Controller> MISSING = ConcurrentHashMap.newKeySet();
+    /** When true, memory and pids caps are never dropped. */
+    private static volatile boolean isolationEnforce;
     private static final Pattern UNAVAILABLE_CONTROLLER = Pattern.compile("controller `?([a-z]+)`? is not available");
     private static final Pattern CONTROLLER_TOKEN = Pattern.compile("[a-z]+");
 
     private CgroupCaps() {
+    }
+
+    /** Mirrors {@code sqs.sandbox.isolation-enforce}. Memory and pids caps stay mandatory. */
+    public static void setIsolationEnforce(boolean enforce) {
+        isolationEnforce = enforce;
+    }
+
+    public static boolean isolationEnforce() {
+        return isolationEnforce;
     }
 
     /** False once a detached start or trusted host probe proved the host cannot apply {@code controller}. */
@@ -126,7 +137,16 @@ public final class CgroupCaps {
      */
     public static boolean noteDetachedStartFailure(CharSequence runtimeStderr) {
         Controller controller = missingController(runtimeStderr);
-        if (controller == null || !MISSING.add(controller)) {
+        if (controller == null) {
+            return false;
+        }
+        if (isolationEnforce && (controller == Controller.MEMORY || controller == Controller.PIDS)) {
+            // Do not remember the gap and do not ask the caller to retry without the cap.
+            log.error("sandbox: cgroup {} controller is unavailable while isolation-enforce is on",
+                    controller.name().toLowerCase(Locale.ROOT));
+            return false;
+        }
+        if (!MISSING.add(controller)) {
             return false;
         }
         log.warn("sandbox: the container runtime cannot apply the cgroup {} controller on this host — "
@@ -138,7 +158,7 @@ public final class CgroupCaps {
     /**
      * The controller the runtime reported it cannot use, or null. crun words it two ways:
      * "open `memory.max` for writing: No such file or directory" and "controller `pids` is not
-     * available under …/cgroup.controllers" (both seen on a Windows engine, Nov 2026).
+     * available under …/cgroup.controllers".
      */
     public static Controller missingController(CharSequence output) {
         if (output == null) {
@@ -172,5 +192,6 @@ public final class CgroupCaps {
     /** Tests only: the flags are process-wide. */
     static void resetForTests() {
         MISSING.clear();
+        isolationEnforce = false;
     }
 }

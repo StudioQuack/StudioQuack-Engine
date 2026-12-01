@@ -43,6 +43,8 @@ public class MachineBoundFileSecretManager implements OsSecretManager {
     private final SecretKeySpec v2Key;
     private final SecretKeySpec v1Key;
     private final Path file;
+    /** Cleared after a successful v1-to-v2 migration so legacy seals are not opened again. */
+    private volatile boolean acceptLegacyV1 = true;
 
     /** Overload defaulting {@code dataDir} to {@code ./data} when omitted by legacy callers. */
     public MachineBoundFileSecretManager(String servicePrefix) {
@@ -59,11 +61,15 @@ public class MachineBoundFileSecretManager implements OsSecretManager {
     public MachineBoundFileSecretManager(Path dataDir, String servicePrefix) {
         Path effectiveDataDir = dataDir == null ? Path.of("./data") : dataDir;
         SecretKeySpec legacy = MachineBoundKeySource.derive(servicePrefix).orElse(null);
-        SecretKeySpec current = legacy != null
-                ? MachineBoundKeySource.deriveV2(effectiveDataDir, servicePrefix).orElse(null)
-                : null;
+        SecretKeySpec current;
+        try {
+            current = MachineBoundKeySource.deriveV2(effectiveDataDir, servicePrefix).orElse(null);
+        } catch (SecretStoreUnavailableException unavailable) {
+            current = null;
+            legacy = null;
+        }
         this.v2Key = current;
-        this.v1Key = legacy;
+        this.v1Key = current == null ? null : legacy;
         this.file = effectiveDataDir.resolve(STORE_RELATIVE_PATH);
     }
 
@@ -110,7 +116,35 @@ public class MachineBoundFileSecretManager implements OsSecretManager {
         if (sealed == null) {
             return Optional.empty();
         }
-        return decryptEntry(service, account, sealed);
+        Optional<String> opened = decryptEntry(service, account, sealed);
+        if (opened.isPresent() && !sealed.trim().startsWith(V2_PREFIX)) {
+            migrateStoreToV2();
+        }
+        return opened;
+    }
+
+    private void migrateStoreToV2() {
+        if (v2Key == null) {
+            return;
+        }
+        try {
+            Properties p = load();
+            migrateLegacyEntriesInMemory(p);
+            save(p);
+            boolean legacyLeft = false;
+            for (String name : p.stringPropertyNames()) {
+                String raw = p.getProperty(name);
+                if (raw != null && !raw.trim().startsWith(V2_PREFIX)) {
+                    legacyLeft = true;
+                    break;
+                }
+            }
+            if (!legacyLeft) {
+                acceptLegacyV1 = false;
+            }
+        } catch (Exception e) {
+            throw new SecretStoreUnavailableException("machine-file: legacy migration failed", e);
+        }
     }
 
     private Optional<String> decryptEntry(String service, String account, String sealed) {
@@ -118,27 +152,30 @@ public class MachineBoundFileSecretManager implements OsSecretManager {
             String trimmed = sealed.trim();
             boolean isV2 = trimmed.startsWith(V2_PREFIX);
             SecretKeySpec openKey = isV2 ? v2Key : v1Key;
+            if (!isV2 && !acceptLegacyV1) {
+                throw new SecretStoreUnavailableException(
+                        "machine-file: legacy entry is no longer accepted " + service + "/" + account);
+            }
             if (openKey == null) {
-                log.warn("machine-file: no {} key available to open entry {}/{}",
-                        isV2 ? "v2" : "v1", service, account);
-                return Optional.empty();
+                throw new SecretStoreUnavailableException(
+                        "machine-file: no key available to open entry " + service + "/" + account);
             }
             String b64 = isV2 ? trimmed.substring(V2_PREFIX.length()) : trimmed;
             byte[] wire = Base64.getDecoder().decode(b64);
             if (wire.length <= IV_BYTES) {
-                log.warn("machine-file: entry {}/{} too short — treating as absent", service, account);
-                return Optional.empty();
+                throw new SecretStoreUnavailableException(
+                        "machine-file: entry is truncated " + service + "/" + account);
             }
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, openKey, new GCMParameterSpec(TAG_BITS, wire, 0, IV_BYTES));
             cipher.updateAAD(isV2 ? aadV2(service, account) : aadV1(service, account));
             byte[] plain = cipher.doFinal(wire, IV_BYTES, wire.length - IV_BYTES);
             return Optional.of(new String(plain, StandardCharsets.UTF_8));
+        } catch (SecretStoreUnavailableException e) {
+            throw e;
         } catch (Exception e) {
-            // Wrong key (cloned/reimaged host), wrong AAD, or corrupt value — fail closed per contract.
-            log.warn("machine-file: entry {}/{} could not be opened ({}) — treating as absent",
-                    service, account, e.getClass().getSimpleName());
-            return Optional.empty();
+            throw new SecretStoreUnavailableException(
+                    "machine-file: entry could not be opened " + service + "/" + account, e);
         }
     }
 
@@ -160,8 +197,13 @@ public class MachineBoundFileSecretManager implements OsSecretManager {
     }
 
     private String sealEntry(String service, String account, String secret) throws Exception {
+        // A current key seals version 2. A manager that only holds the legacy key can still
+        // write the old wire format so an existing store can be opened and upgraded.
         boolean useV2 = v2Key != null;
         SecretKeySpec sealKey = useV2 ? v2Key : v1Key;
+        if (sealKey == null) {
+            throw new SecretStoreUnavailableException("machine-file: no key available to seal an entry");
+        }
         byte[] iv = new byte[IV_BYTES];
         RANDOM.nextBytes(iv);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
@@ -223,8 +265,18 @@ public class MachineBoundFileSecretManager implements OsSecretManager {
                     "machine-file: store path is not a regular non-symlink file: " + file);
         }
         try {
-            p.load(new ByteArrayInputStream(Files.readAllBytes(file)));
+            byte[] raw = Files.readAllBytes(file);
+            for (byte b : raw) {
+                int c = b & 0xff;
+                if (c == 0 || (c < 0x09) || (c > 0x0d && c < 0x20)) {
+                    throw new SecretStoreUnavailableException(
+                            "machine-file: existing secret store is not a properties file: " + file);
+                }
+            }
+            p.load(new ByteArrayInputStream(raw));
             return p;
+        } catch (SecretStoreUnavailableException e) {
+            throw e;
         } catch (IOException | IllegalArgumentException e) {
             throw new SecretStoreUnavailableException(
                     "machine-file: could not read existing secret store " + file, e);

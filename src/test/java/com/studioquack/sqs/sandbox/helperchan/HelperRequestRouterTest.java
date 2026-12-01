@@ -217,7 +217,8 @@ class HelperRequestRouterTest {
         SqsEngine engine = mock(SqsEngine.class);
         router.wireEventServicesForTests(engine, null, null, null);
 
-        HelperRequestRouter.RoutedResponse r = post("signal", "{\"signalName\":\"orderPlaced\"}");
+        HelperRequestRouter.RoutedResponse r = post("signal",
+                "{\"signalName\":\"orderPlaced\",\"scope\":\"global\"}");
         assertEquals(200, r.status());
         assertTrue(new String(r.body(), StandardCharsets.UTF_8).contains("\"ok\":true"));
         verify(engine).signalEventReceived(eq("orderPlaced"), eq(Map.of()));

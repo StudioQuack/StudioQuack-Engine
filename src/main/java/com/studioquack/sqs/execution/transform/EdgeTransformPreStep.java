@@ -121,6 +121,41 @@ public class EdgeTransformPreStep {
      *
      * @param nodeWallMs node wall budget (0 = unbounded → use edge-transform wall alone)
      */
+    /**
+     * Runs pending script specs against {@code value} in an air-gapped sandbox
+     * ({@link EgressPolicy#NONE}). Fails when a script does not produce a value.
+     */
+    public Object applyPendingValue(Object value, List<TransformationSpecDto> pending, String nodeId) {
+        if (pending == null || pending.isEmpty()) {
+            return value;
+        }
+        ExecutionContext ctx = new ExecutionContext();
+        ctx.setCurrentNodeId(nodeId == null || nodeId.isBlank() ? "transform" : nodeId);
+        ctx.setWorkflowExecutionId("fn-" + UUID.randomUUID());
+        Object current = value;
+        for (TransformationSpecDto spec : pending) {
+            if (spec == null || !"script".equalsIgnoreCase(spec.getKind())) {
+                continue;
+            }
+            String lang = normalizeLang(spec.getLanguage());
+            String port = StringUtils.defaultIfBlank(spec.getTargetPortShortCode(), SYNTHETIC_OUT_PORT);
+            PendingEdge edge = new PendingEdge(spec, lang, port, current,
+                    StringUtils.defaultString(spec.getScript()),
+                    spec.getSourceNodeId(), spec.getTargetNodeId());
+            Result hop = runMismatchHop(ctx, "fn", lang, List.of(edge), edgeTransformWallMs);
+            if (hop.failed()) {
+                throw new IllegalStateException(hop.errorMessage() == null
+                        ? "script transform failed" : hop.errorMessage());
+            }
+            Object next = hop.prepared().inputVariables().get(port);
+            if (isEmptyResult(next)) {
+                throw new IllegalStateException("script transform produced an empty value");
+            }
+            current = next;
+        }
+        return current;
+    }
+
     public Result run(ExecutionContext ctx,
                       PreparedInbound prepared,
                       SandboxLanguage nodeLanguage,
@@ -462,11 +497,14 @@ public class EdgeTransformPreStep {
                 PendingEdge e = edges.get(i);
                 String slotKey = duplicateTargetPorts ? (EDGE_INDEX_SLOT_PREFIX + i) : e.targetPortKey();
                 String b64 = generateScriptService.bakeJsonBase64(e.sanitizedInbound());
+                String fn = "_sq_edge_fn_" + i;
+                multi.append("def ").append(fn).append("(source, target):\n");
+                multi.append(indentUserScript(e.userScript())).append('\n');
                 multi.append("\n_sq_inbound = _sq_json.loads(_sq_b64.b64decode('")
                         .append(b64).append("').decode('utf-8'))\n");
                 multi.append("source = _TransformSource(_sq_inbound)\n");
                 multi.append("target = _TransformTarget()\n");
-                multi.append(e.userScript()).append('\n');
+                multi.append(fn).append("(source, target)\n");
                 multi.append("_sq_coalesced[").append(jsonString(slotKey))
                         .append("] = target._result_or_empty()\n");
             }
@@ -479,12 +517,16 @@ public class EdgeTransformPreStep {
                 PendingEdge e = edges.get(i);
                 String slotKey = duplicateTargetPorts ? (EDGE_INDEX_SLOT_PREFIX + i) : e.targetPortKey();
                 String b64 = generateScriptService.bakeJsonBase64(e.sanitizedInbound());
+                String fn = "_sqEdgeFn" + i;
+                multi.append("function ").append(fn).append("(source, target) {\n");
+                multi.append(e.userScript()).append('\n');
+                multi.append("}\n");
                 multi.append("{\n");
                 multi.append("  _sqInbound = JSON.parse(Buffer.from('")
                         .append(b64).append("', 'base64').toString('utf-8'));\n");
                 multi.append("  const source = _sqMakeSource(_sqInbound);\n");
                 multi.append("  const target = _sqMakeTarget();\n");
-                multi.append(e.userScript()).append('\n');
+                multi.append("  ").append(fn).append("(source, target);\n");
                 multi.append("  _sqCoalesced[").append(jsonString(slotKey))
                         .append("] = target._resultOrEmpty();\n");
                 multi.append("}\n");
@@ -495,6 +537,24 @@ public class EdgeTransformPreStep {
         String source = helper.substring(0, start + startMark.length())
                 + "\n" + multi + helper.substring(end);
         return new GenerateScriptService.BuildSourceResult(source, "");
+    }
+
+    /** Each coalesced script sees only its own {@code source} and {@code target}. */
+    private static String indentUserScript(String script) {
+        String body = script == null ? "" : script;
+        StringBuilder out = new StringBuilder();
+        String[] lines = body.split("\\n", -1);
+        for (String line : lines) {
+            if (line.isEmpty()) {
+                out.append('\n');
+            } else {
+                out.append("    ").append(line).append('\n');
+            }
+        }
+        if (out.length() == 0) {
+            out.append("    pass\n");
+        }
+        return out.toString();
     }
 
     private static boolean hasDuplicateTargetPorts(List<PendingEdge> edges) {

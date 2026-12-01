@@ -1,11 +1,11 @@
 package com.studioquack.sqs.sandbox.runtime;
 
+import com.studioquack.sqs.secrets.OwnerOnlyFiles;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -134,16 +134,37 @@ public final class ContainerEnv {
         return new Prepared(List.copyOf(out), Map.of(), envFile);
     }
 
-    /** Daemon data directory: {@code sqs.dataDir} property, else {@code SQS_DATA_DIR}, else {@code ./data}. */
+    /**
+     * Daemon data directory: Spring {@code sqs.data-dir} (system property or {@code SQS_DATA_DIR}),
+     * then {@code sqs.dataDir}, else {@code ./data}.
+     */
     public static Path dataDir() {
-        String configured = System.getProperty("sqs.dataDir");
-        if (configured == null || configured.isBlank()) {
-            configured = System.getenv("SQS_DATA_DIR");
-        }
-        if (configured == null || configured.isBlank()) {
-            configured = "./data";
+        String configured = firstNonBlank(
+                System.getProperty("sqs.data-dir"),
+                System.getenv("SQS_DATA_DIR"),
+                System.getProperty("sqs.dataDir"));
+        if (configured == null) {
+            // A Surefire JVM has no Spring data-dir binding. Keep those files out of the working tree.
+            String command = String.valueOf(System.getProperty("sun.java.command"));
+            String classpath = String.valueOf(System.getProperty("java.class.path"));
+            boolean testJvm = command.contains("surefire") || classpath.contains("surefire");
+            configured = testJvm
+                    ? Path.of(System.getProperty("java.io.tmpdir"), "sqs-test-data").toString()
+                    : "./data";
         }
         return Path.of(configured);
+    }
+
+    private static String firstNonBlank(String... values) {
+        if (values == null) {
+            return null;
+        }
+        for (String value : values) {
+            if (value != null && !value.isBlank()) {
+                return value;
+            }
+        }
+        return null;
     }
 
     public static void deleteQuietly(Path file) {
@@ -197,22 +218,10 @@ public final class ContainerEnv {
             Path dir = dataDir.toAbsolutePath().normalize().resolve("container-env");
             Files.createDirectories(dir);
             posix(dir, "rwx------");
-            Path tmp = Files.createTempFile(dir, "env-", ".tmp");
-            try {
-                posix(tmp, "rw-------");
-                Files.writeString(tmp, body.toString(), StandardCharsets.UTF_8);
-                posix(tmp, "rw-------");
-                Path dest = dir.resolve("env-" + UUID.randomUUID() + ".env");
-                try {
-                    Files.move(tmp, dest, StandardCopyOption.ATOMIC_MOVE);
-                } catch (AtomicMoveNotSupportedException ex) {
-                    Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING);
-                }
-                posix(dest, "rw-------");
-                return dest;
-            } finally {
-                Files.deleteIfExists(tmp);
-            }
+            Path dest = dir.resolve("env-" + UUID.randomUUID() + ".env");
+            // Owner-only on POSIX (0600) and on Windows ACLs.
+            OwnerOnlyFiles.writeAtomic(dest, body.toString().getBytes(StandardCharsets.UTF_8));
+            return dest;
         } catch (IOException e) {
             throw new IllegalStateException("could not write the container env-file: " + e.getClass().getSimpleName());
         }

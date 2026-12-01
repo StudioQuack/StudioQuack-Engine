@@ -3,6 +3,7 @@ package com.studioquack.sqs.sandbox.testrun;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.studioquack.sqs.sandbox.EgressPolicy;
 import com.studioquack.sqs.sandbox.helperchan.HelperFailure;
 import com.studioquack.sqs.sandbox.helperchan.HelperJob;
 import com.studioquack.sqs.sandbox.helperchan.HelperRequestRouter.RoutedResponse;
@@ -95,10 +96,15 @@ final class TestSandboxRunCodec {
         }
         if (caller != null && caller.executionContext() != null) {
             Map<String, Object> callerEc = caller.executionContext();
-            ec.putIfAbsent("workflowExecutionId", callerEc.get("workflowExecutionId"));
             ec.putIfAbsent("currentNodeId", callerEc.get("currentNodeId"));
             ec.putIfAbsent("envId", callerEc.get("envId"));
         }
+        // Do not trust caller JSON for the run id. A test container must not correlate into a live run.
+        ec.put("workflowExecutionId", "test-" + buildId);
+        EgressPolicy callerEgress = caller == null || caller.egressPolicy() == null
+                ? EgressPolicy.OPEN : caller.egressPolicy();
+        // A NONE caller must not gain a networked child. Anything else stays at the caller's policy.
+        EgressPolicy childEgress = callerEgress == EgressPolicy.NONE ? EgressPolicy.NONE : callerEgress;
         Map<String, byte[]> inputs = new LinkedHashMap<>();
         JsonNode inputData = root.get("input_data");
         if (inputData != null && inputData.isObject()) {
@@ -115,6 +121,9 @@ final class TestSandboxRunCodec {
         return HelperJob.builder(buildId, "custom")
                 .executionContext(ec)
                 .inputs(inputs)
+                .jobMode("test")
+                .allowTestBuildRun(true)
+                .egressPolicy(childEgress)
                 .mockResponses(mapOrEmpty(root.get("mock_function_responses")))
                 .build();
     }
@@ -126,6 +135,7 @@ final class TestSandboxRunCodec {
         req.put("workflowExecutionId", ec.get("workflowExecutionId"));
         req.put("currentNodeId", ec.get("currentNodeId"));
         req.put("envId", ec.get("envId"));
+        req.put("jobMode", child.jobMode());
         if (ec.get("templateId") != null && !str(ec.get("templateId")).isBlank()) {
             req.put("templateId", ec.get("templateId"));
         }

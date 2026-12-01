@@ -24,7 +24,20 @@ public class SecretToolSecretManager extends CliBackedSecretManager {
 
     @Override
     public boolean available() {
-        return osIs("linux") && secretToolPath != null;
+        if (!osIs("linux") || secretToolPath == null) {
+            return false;
+        }
+        CliRunner.Result probe = run(List.of(secretToolPath, "lookup",
+                "service", "sq-secret-probe", "account", "sq-secret-probe"));
+        if (probe.timedOut()) {
+            return false;
+        }
+        String err = probe.stderr() == null ? "" : probe.stderr().toLowerCase(java.util.Locale.ROOT);
+        if (err.contains("dbus") || err.contains("secret service") || err.contains("cannot autolaunch")
+                || err.contains("locked")) {
+            return false;
+        }
+        return probe.ok() || notFound(probe);
     }
 
     @Override
@@ -35,15 +48,40 @@ public class SecretToolSecretManager extends CliBackedSecretManager {
     @Override
     public Optional<String> get(String service, String account) {
         CliRunner.Result r = run(List.of(secretToolPath, "lookup", "service", service, "account", account));
-        if (r.ok() && r.stdout() != null && !r.stdout().isBlank()) {
-            try {
-                return Optional.of(dec(r.stdout()));
-            } catch (IllegalArgumentException e) {
-                log.warn("secret-tool: value at service={} account={} not valid Base64 — treating as absent",
-                        service, account);
-            }
+        if (r.timedOut() || unavailableResult(r)) {
+            throw new SecretStoreUnavailableException("secret-tool lookup failed service=" + service
+                    + " account=" + account);
         }
-        return Optional.empty();
+        if (notFound(r)) {
+            return Optional.empty();
+        }
+        if (!r.ok() || r.stdout() == null || r.stdout().isBlank()) {
+            throw new SecretStoreUnavailableException("secret-tool lookup failed service=" + service
+                    + " account=" + account + " exit=" + r.exitCode());
+        }
+        try {
+            return Optional.of(dec(r.stdout()));
+        } catch (IllegalArgumentException e) {
+            throw new SecretStoreUnavailableException("secret-tool lookup returned an unreadable value service="
+                    + service + " account=" + account);
+        }
+    }
+
+    private static boolean notFound(CliRunner.Result r) {
+        if (r == null || r.ok() || r.timedOut()) {
+            return false;
+        }
+        String err = r.stderr() == null ? "" : r.stderr().toLowerCase(java.util.Locale.ROOT);
+        return err.isBlank() || err.contains("not found") || err.contains("no such");
+    }
+
+    private static boolean unavailableResult(CliRunner.Result r) {
+        if (r == null) {
+            return true;
+        }
+        String err = r.stderr() == null ? "" : r.stderr().toLowerCase(java.util.Locale.ROOT);
+        return err.contains("dbus") || err.contains("secret service") || err.contains("cannot autolaunch")
+                || err.contains("locked");
     }
 
     @Override

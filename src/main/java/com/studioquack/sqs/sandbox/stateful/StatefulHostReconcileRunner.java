@@ -34,17 +34,17 @@ public class StatefulHostReconcileRunner {
         try {
             int reaped = statefulInstanceManager.reapLeftoverTemporaries();
             if (reaped > 0) {
-                log.info("[SQ-6] removed {} temporary container(s) a previous engine process left behind", reaped);
+                log.info("removed {} temporary container(s) a previous engine process left behind", reaped);
             }
         } catch (Exception e) {
-            log.warn("[SQ-6] temporary container reap failed (retried next boot): {}", e.toString());
+            log.warn("temporary container reap failed (retried next boot): {}", e.toString());
         }
         try {
             StatefulReconcileReport outcome = statefulInstanceManager.reconcileWithHost();
             reporter.report(null, outcome);
         } catch (Exception e) {
             // The reconcile must never take the daemon down with it; the next boot retries.
-            log.warn("[SQ-6] stateful host reconcile failed (registry stays empty this boot): {}", e.toString());
+            log.warn("stateful host reconcile failed (registry stays empty this boot): {}", e.toString());
         }
     }
 }

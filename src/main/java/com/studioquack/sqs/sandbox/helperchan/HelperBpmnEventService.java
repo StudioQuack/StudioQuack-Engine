@@ -124,7 +124,7 @@ public class HelperBpmnEventService {
         }
         String resolvedScope = trim(scope);
         if (resolvedScope.isEmpty()) {
-            resolvedScope = "global";
+            resolvedScope = "instance";
         }
         if (!"global".equalsIgnoreCase(resolvedScope) && !"instance".equalsIgnoreCase(resolvedScope)) {
             return EventOutcome.badRequest("unknown scope");

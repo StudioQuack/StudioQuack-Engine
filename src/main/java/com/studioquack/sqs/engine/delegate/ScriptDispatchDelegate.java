@@ -41,6 +41,8 @@ import com.studioquack.sqs.sandbox.SandboxJobRequest;
 import com.studioquack.sqs.sandbox.SandboxJobResponse;
 import com.studioquack.sqs.sandbox.SandboxLanguage;
 import com.studioquack.sqs.sandbox.SandboxLimits;
+import com.studioquack.sqs.sandbox.helperchan.HelperJob;
+import com.studioquack.sqs.sandbox.redactor.Redactor;
 import com.studioquack.sqs.sandbox.secrets.SecretResolver;
 import com.studioquack.sqs.sandbox.queue.DurableJobQueue;
 import com.studioquack.sqs.sandbox.queue.JobState;
@@ -136,12 +138,14 @@ public class ScriptDispatchDelegate implements JavaDelegate {
     private final CancelledRunGuard cancelledRunGuard;
     private final Environment environment;
     /**
- * (item 0) — live overlay-egress readiness, read when a node's sandbox log is mirrored so
- * a container that ran on a DEGRADED host carries that fact into the run log. Never null in
- * production (the manager is a plain {@code @Component}); the manual-construction test seam may
- * pass a stub.
- */
+     * Live overlay-egress readiness, read when a node's sandbox log is mirrored so
+     * a container that ran on a DEGRADED host carries that fact into the run log. Never null in
+     * production (the manager is a plain {@code @Component}); the manual-construction test seam may
+     * pass a stub.
+     */
     private final com.studioquack.sqs.sandbox.egress.SandboxEgressManager sandboxEgressManager;
+    /** Nullable in slice tests. Log copies are redacted only when this is present. */
+    private Redactor redactor = new Redactor();
     /** Optional — same ObjectProvider pattern as GatewayRouteResolver / BpmnNodeLogListener. */
     private final ObjectProvider<GatewayDecisionRecorder> decisionRecorder;
     /**
@@ -296,6 +300,12 @@ public class ScriptDispatchDelegate implements JavaDelegate {
         this.buildContextStore = buildContextStore;
     }
 
+    /** Optional. A null redactor skips tree redaction of the log payload copies. */
+    @Autowired(required = false)
+    void setRedactor(Redactor redactor) {
+        this.redactor = redactor;
+    }
+
     @PostConstruct
     void init() {
         // Virtual thread per dispatch: a dispatch is almost entirely blocking I/O (podman exec,
@@ -303,8 +313,9 @@ public class ScriptDispatchDelegate implements JavaDelegate {
         // model/tool sub-PIs, which dispatch through THIS SAME executor) turn any fixed-size pool
         // into a starvation deadlock once in-flight dispatches reach the pool size — the
         // "2 workflows stuck, third crawling, SANDBOX_DEADLINE" incident. There is deliberately
-        // NO cap here; real bounds live on the resources a dispatch actually consumes (the
-        // per-instance stateful admission gate, the warm-pool size, the helper deadlines).
+        // NO cap here; a cap held across a nested studioquack.execute deadlocks the child dispatch.
+        // Cold container creates are capped inside the sandbox execution, and released when create
+        // returns — before the exec that can park on a nested call.
         dispatchPool = Executors.newThreadPerTaskExecutor(
                 Thread.ofVirtual().name("sandbox-dispatch-", 0).factory());
     }
@@ -638,6 +649,7 @@ public class ScriptDispatchDelegate implements JavaDelegate {
             // Dispatch routing ignores the flag (image-based: live instance → warm → cold).
             // / — templateId is NodeDto.data.id (TemplateDto.id), NOT the React Flow node id.
             String templateId = currentTemplateId(ctx);
+            HelperJob.markTestBuildGrant(sandboxContext, templateId, null);
             String stagedWorkspaceId = ctx.isTemporaryContainer()
                     ? StringUtils.trimToNull(ctx.getStagedWorkspaceId()) : null;
             SandboxJobRequest job = SandboxJobRequest.builder(dispatchId, language, built.source())
@@ -721,7 +733,7 @@ public class ScriptDispatchDelegate implements JavaDelegate {
 
             // Mirror this node's result into the control plane's sandbox_execution_logs so the Monitoring UI's
             // per-node "echoes"/log panels populate for client-orchestrated runs (best-effort).
-            reportSandboxLog(ctx, nodeId, response, retryAttempt);
+            reportSandboxLog(ctx, nodeId, response, retryAttempt, secretLiterals);
             // Language-match transforms ran inside B — still emit per-wire Duck Tales rows under
             // the synthetic edge-transform identity (no extra acquire).
             if (edgeStep.useCombinedBake()) {
@@ -1585,7 +1597,7 @@ public class ScriptDispatchDelegate implements JavaDelegate {
     }
 
     private void reportSandboxLog(ExecutionContext ctx, String nodeId, SandboxJobResponse response,
-                                  boolean retryAttempt) {
+                                  boolean retryAttempt, Set<String> secretLiterals) {
         if (sandboxLogCallback == null || ctx == null
                 || isSuppressedByCancellation(ctx.getWorkflowExecutionId(), nodeId)) {
             return;
@@ -1604,6 +1616,20 @@ public class ScriptDispatchDelegate implements JavaDelegate {
             }
             Object appliedInputs = response.appliedInputs() == null || response.appliedInputs().isEmpty()
                     ? null : response.appliedInputs();
+            // Log payload copies only. The sealed execution context used for the run is left intact.
+            if (redactor != null) {
+                Set<String> literals = secretLiterals == null ? Set.of() : secretLiterals;
+                input = redactor.redactTree(input, literals);
+                output = redactor.redactTree(output, literals);
+                if (appliedInputs != null) {
+                    Object scrubbed = redactor.redactTree(appliedInputs, literals);
+                    if (scrubbed instanceof Map<?, ?> scrubbedMap) {
+                        @SuppressWarnings("unchecked")
+                        Map<String, Object> typed = (Map<String, Object>) scrubbedMap;
+                        appliedInputs = typed;
+                    }
+                }
+            }
             java.util.List<String> unknownInputParameters = ctx.getDroppedInputParameters();
             if (unknownInputParameters != null && unknownInputParameters.isEmpty()) {
                 unknownInputParameters = null;
@@ -1646,11 +1672,11 @@ public class ScriptDispatchDelegate implements JavaDelegate {
     }
 
     /**
- * (item 0) — the run-log sentence for a node whose container started while overlay-egress
- * enforcement was DEGRADED on this host (e.g. self-hosted macOS/Windows, where host iptables
- * cannot be programmed). Delegates to {@link SandboxEgressManager#degradedRunLogNote};
- * best-effort: a readiness read failure must not break the log mirror.
- */
+     * The run-log sentence for a node whose container started while overlay-egress
+     * enforcement was DEGRADED on this host (self-hosted hosts where host iptables
+     * cannot be programmed). Delegates to {@link com.studioquack.sqs.sandbox.egress.SandboxEgressManager#degradedRunLogNote};
+     * best-effort: a readiness read failure must not break the log mirror.
+     */
     private String egressPostureNote() {
         try {
             return sandboxEgressManager == null ? null : sandboxEgressManager.degradedRunLogNote();

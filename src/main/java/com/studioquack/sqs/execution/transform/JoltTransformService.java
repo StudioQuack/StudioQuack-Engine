@@ -39,6 +39,9 @@ public class JoltTransformService {
 
     private static final String CUSTOM_TO_STRING_OP = "custom-to-string";
     private static final String SCRATCH_ROOT = "__args";
+    private static final int MAX_PAD_WIDTH = 65536;
+    /** Input nodes times shift leaves. Above this the stage is refused. */
+    private static final int SHIFT_NODE_BUDGET = 100_000;
 
     /** Exact legacy modify RHS values — must stay on the native Long/Boolean path. */
     private static final Set<String> LEGACY_MODIFY_OPS = Set.of(
@@ -158,6 +161,7 @@ public class JoltTransformService {
             log.warn("JOLT Chainr op '{}' rejected by allowlist — passthrough", opName);
             return cur;
         }
+        guardPadWidths(op);
         try {
             // Chainr mutates maps in place for some ops; deep-copy via Jackson so a failed
             // mid-chain cannot leave a half-written structure if we need to retry — and so
@@ -194,9 +198,93 @@ public class JoltTransformService {
  * is what keeps a chained the control plane→in-process double application safe.
  */
     @SuppressWarnings("unchecked")
+    private static int countNodes(Object node) {
+        if (node instanceof Map<?, ?> map) {
+            int n = 1;
+            for (Object v : map.values()) {
+                n += countNodes(v);
+            }
+            return n;
+        }
+        if (node instanceof List<?> list) {
+            int n = 1;
+            for (Object v : list) {
+                n += countNodes(v);
+            }
+            return n;
+        }
+        return 1;
+    }
+
+    private static int countSpecLeaves(Object spec) {
+        if (spec instanceof Map<?, ?> map) {
+            int n = 0;
+            for (Object v : map.values()) {
+                n += countSpecLeaves(v);
+            }
+            return Math.max(1, n);
+        }
+        if (spec instanceof List<?> list) {
+            int n = 0;
+            for (Object v : list) {
+                n += countSpecLeaves(v);
+            }
+            return Math.max(1, n);
+        }
+        return 1;
+    }
+
+    private static void guardPadWidths(Object node) {
+        if (node instanceof String s) {
+            rejectWidePad(s);
+        } else if (node instanceof Map<?, ?> map) {
+            for (Object v : map.values()) {
+                guardPadWidths(v);
+            }
+        } else if (node instanceof List<?> list) {
+            for (Object v : list) {
+                guardPadWidths(v);
+            }
+        }
+    }
+
+    private static void rejectWidePad(String s) {
+        int from = 0;
+        while (from < s.length()) {
+            int left = s.indexOf("leftPad", from);
+            int right = s.indexOf("rightPad", from);
+            int hit = left < 0 ? right : right < 0 ? left : Math.min(left, right);
+            if (hit < 0) {
+                return;
+            }
+            int windowEnd = Math.min(s.length(), hit + 180);
+            int i = hit;
+            while (i < windowEnd) {
+                if (Character.isDigit(s.charAt(i))) {
+                    int numEnd = i;
+                    while (numEnd < windowEnd && Character.isDigit(s.charAt(numEnd))) {
+                        numEnd++;
+                    }
+                    if (numEnd - i >= 5 && Long.parseLong(s.substring(i, numEnd)) > MAX_PAD_WIDTH) {
+                        throw new IllegalStateException("pad width exceeds " + MAX_PAD_WIDTH);
+                    }
+                    i = numEnd;
+                } else {
+                    i++;
+                }
+            }
+            from = hit + 7;
+        }
+    }
+
     private Object applyShift(Object input, Map<String, Object> spec) {
         if (spec == null || spec.isEmpty()) {
             return input;
+        }
+        int inputNodes = countNodes(input);
+        int specLeaves = countSpecLeaves(spec);
+        if ((long) Math.max(1, inputNodes) * Math.max(1, specLeaves) > SHIFT_NODE_BUDGET) {
+            throw new IllegalStateException("jolt shift fan-out exceeds the node budget");
         }
         // A list-valued input root (function-port Add-Node merge: N invocation payloads)
         // is walked with the same list-transparency as a nested list: one hit unwraps,
@@ -886,8 +974,7 @@ public class JoltTransformService {
         Object defaultVal = null;
         for (DecodedArg a : decoded) {
             if (a.kind == ArgKind.SOURCE_REF) {
-                // TODO: Defaultr cannot resolve runtime path refs; multi-source default
-                // would need modify-default-beta. Prefer literal-arg default.
+                // Literal defaults only. A runtime path ref is skipped.
                 continue;
             }
             defaultVal = a.value;
@@ -927,6 +1014,12 @@ public class JoltTransformService {
             return "=" + operator;
         }
 
+        if (("leftPad".equals(operator) || "rightPad".equals(operator)) && !decoded.isEmpty()) {
+            DecodedArg width = decoded.get(0);
+            if (width.kind == ArgKind.NUMBER && width.value instanceof Number n && n.longValue() > MAX_PAD_WIDTH) {
+                throw new IllegalStateException("pad width exceeds " + MAX_PAD_WIDTH);
+            }
+        }
         List<String> exprArgs = new ArrayList<>();
         if (DRIVER_FIRST_FUNCTIONS.contains(operator)) {
             // Driver (sep / index) from args[0], then primary value, then remaining args.

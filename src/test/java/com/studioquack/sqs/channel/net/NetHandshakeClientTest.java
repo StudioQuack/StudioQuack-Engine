@@ -52,11 +52,13 @@ class NetHandshakeClientTest {
                         "a Running agent must be reported as session-up so the BE may skip the mint");
                 assertNotNull(body.get("listenerCsrPem"));
                 assertTrue(body.get("listenerCsrPem").toString().contains("BEGIN CERTIFICATE REQUEST"));
+                assertEquals(Boolean.TRUE, body.get("peerMtlsCapable"));
                 String resp = """
                         {"cellId":"cell-1","controlUrl":"https://hs.example/control","authKey":null,\
                         "hostname":"env-%s","hubAddresses":[{"gatewayId":"g1","address":"203.0.113.10","port":443}],\
                         "keyExpiresAt":"2027-01-01T00:00:00Z","meshToken":"tok","meshVerificationKey":null,\
-                        "meshPeers":[{"envId":"env-b","name":"gpu","scopes":["execute"]}],\
+                        "meshPeers":[{"envId":"env-b","name":"gpu","scopes":["execute"],"nodePublic":"nodekey:peer-b"},\
+                        {"envId":"env-c","name":"edge","scopes":["llm"]}],\
                         "envName":"self","networkRules":[],"outboundNetworkRules":[]}
                         """.formatted(ENV_ID);
                 return MockBackend.Response.json(200, resp);
@@ -68,6 +70,8 @@ class NetHandshakeClientTest {
             assertEquals("https://hs.example/control", result.controlUrl());
             assertFalse(result.hasAuthKey());
             assertEquals(0, agent.upCalls(), "null authKey + Running must skip sq-net up");
+            assertEquals("nodekey:peer-b", result.meshPeers().get(0).nodePublic());
+            assertEquals(null, result.meshPeers().get(1).nodePublic());
             MockBackend.Recorded rec = be.firstMatching(NetHandshakeClient.PATH);
             assertNotNull(rec);
             assertEquals("Bearer " + BEARER, rec.headers().get("authorization"));

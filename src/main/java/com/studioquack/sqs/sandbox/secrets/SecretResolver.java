@@ -154,6 +154,10 @@ public class SecretResolver {
         }
         SecretKeyStore.ResolvedSecret sec = resolved.get();
         String envKey = sanitizeEnvKey(chooseKey(hint, sec.key()));
+        if (isReservedEnvKey(envKey)) {
+            failures.add(new ResolveFailure(parsed.get().wire(), hint, "reserved env name"));
+            return null;
+        }
         entries.put(envKey, sec.value());
         return sec.value();
     }
@@ -182,6 +186,27 @@ public class SecretResolver {
             s = "_" + s;
         }
         return s;
+    }
+
+    /**
+     * Names the sandbox must keep for the platform: proxy, interpreter path, and helper/runtime prefixes.
+     */
+    static boolean isReservedEnvKey(String key) {
+        if (key == null || key.isEmpty()) {
+            return true;
+        }
+        if (com.studioquack.sqs.sandbox.runtime.ContainerEnv.isClientControl(key)) {
+            return true;
+        }
+        String upper = key.toUpperCase(java.util.Locale.ROOT);
+        if (upper.startsWith("SQ_HELPER_") || upper.startsWith("SQVM_")) {
+            return true;
+        }
+        return switch (upper) {
+            case "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "PYTHONPATH", "NODE_PATH",
+                    "PATH", "LD_PRELOAD", "LD_LIBRARY_PATH" -> true;
+            default -> false;
+        };
     }
 
     private static String renderDotenv(Map<String, String> entries) {

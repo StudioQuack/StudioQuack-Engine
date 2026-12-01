@@ -18,13 +18,14 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import com.studioquack.sqs.secrets.OwnerOnlyFiles;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
+import java.security.SecureRandom;
+import java.util.HexFormat;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -272,19 +273,19 @@ public class StatefulInstanceManager {
     public LoadResult loadImage(String envId, String ref, String displayName) {
         String safeRef = HardeningArgs.requireSafeImageRef(ref);
         if (!cli.available()) {
-            log.warn("[SQ-6] load-oci-image ref={} — no container runtime available; reporting FAILED", safeRef);
+            log.warn("load-oci-image ref={} — no container runtime available; reporting FAILED", safeRef);
             return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
         Path tar = blobStore.pathFor(safeRef);
         if (!Files.isRegularFile(tar)) {
-            log.warn("[SQ-6] load-oci-image ref={} — no blob at {} (upload it first); reporting FAILED",
+            log.warn("load-oci-image ref={} — no blob at {} (upload it first); reporting FAILED",
                     safeRef, tar);
             return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
         try {
             OciCli.Result r = cli.run(List.of(cli.cliPath(), "load", "-i", tar.toString()), lifecycleTimeout());
             if (!r.ok()) {
-                log.warn("[SQ-6] load-oci-image ref={} exit={} err={}", safeRef, r.exitCode(), r.firstErrLine());
+                log.warn("load-oci-image ref={} exit={} err={}", safeRef, r.exitCode(), r.firstErrLine());
                 return new LoadResult(safeRef, null, StatefulStatus.FAILED);
             }
             String digest = parseDigest(r.stdout());
@@ -292,10 +293,10 @@ public class StatefulInstanceManager {
                 // Fall back to inspecting the ref for its image id (digest-equivalent).
                 digest = inspectImageDigest(safeRef);
             }
-            log.info("[SQ-6] load-oci-image ref={} LOADED digest={}", safeRef, digest);
+            log.info("load-oci-image ref={} LOADED digest={}", safeRef, digest);
             return new LoadResult(safeRef, digest, StatefulStatus.LOADED);
         } catch (Exception e) {
-            log.warn("[SQ-6] load-oci-image ref={} error: {}", safeRef, e.toString());
+            log.warn("load-oci-image ref={} error: {}", safeRef, e.toString());
             return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
     }
@@ -368,29 +369,30 @@ public class StatefulInstanceManager {
             return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
         if (!cli.available()) {
-            log.warn("[SQ-6] build-image ref={} — no container runtime available; reporting FAILED", safeRef);
+            log.warn("build-image ref={} — no container runtime available; reporting FAILED", safeRef);
             return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
         try {
             List<String> argv = new ArrayList<>(List.of(cli.cliPath(), "build", "--pull=missing",
                     "-t", safeRef, "-f", containerFile.toString()));
             if (hostNetwork) {
-                argv.add("--network=host");
+                argv.add("--network");
+                argv.add("sqs-build");
             }
             argv.add(containerFile.getParent().toString());
             OciCli.Result r = cli.run(argv, timeout);
             if (!r.ok()) {
                 // buildah prints progress and warnings first — the REAL error is at the end of
                 // stderr, so log the tail, not the first line.
-                log.warn("[SQ-6] build-image ref={} exit={} — build output tail:\n{}",
+                log.warn("build-image ref={} exit={} — build output tail:\n{}",
                         safeRef, r.exitCode(), stderrTail(r.stderr(), 15));
                 return new LoadResult(safeRef, null, StatefulStatus.FAILED);
             }
             String digest = inspectImageDigest(safeRef);
-            log.info("[SQ-6] build-image ref={} ACTIVE digest={}", safeRef, digest);
+            log.info("build-image ref={} ACTIVE digest={}", safeRef, digest);
             return new LoadResult(safeRef, digest, StatefulStatus.ACTIVE);
         } catch (Exception e) {
-            log.warn("[SQ-6] build-image ref={} error: {}", safeRef, e.toString());
+            log.warn("build-image ref={} error: {}", safeRef, e.toString());
             return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
     }
@@ -421,7 +423,7 @@ public class StatefulInstanceManager {
         try {
             return cli.run(List.of(cli.cliPath(), "image", "exists", "--", safeRef), lifecycleTimeout()).ok();
         } catch (Exception e) {
-            log.debug("[SQ-6] image exists check failed ref={} (treating as absent): {}", safeRef, e.toString());
+            log.debug("image exists check failed ref={} (treating as absent): {}", safeRef, e.toString());
             return false;
         }
     }
@@ -540,13 +542,13 @@ public class StatefulInstanceManager {
             // loop (BuiltinNodeLibraryManager.startSupervisor, backoff up to 5 min), so at INFO it repeats
             // every ~5 minutes per live instance without signalling a problem. The sibling stale-record drop
             // below stays INFO — that one changes routing state.
-            log.debug("[SQ-6] start-stateful-instance env={} ref={} — instanceId={} is live on the "
+            log.debug("start-stateful-instance env={} ref={} — instanceId={} is live on the "
                     + "host; joining it instead of starting a second container",
                     envId, imageRef, live.instanceId());
             rebindToCaller(envId, imageRef, live);
             return new StartResult(live.instanceId(), live.containerId(), StatefulStatus.RUNNING, null);
         }
-        log.info("[SQ-6] start-stateful-instance env={} ref={} — tracked instanceId={} is gone on the "
+        log.info("start-stateful-instance env={} ref={} — tracked instanceId={} is gone on the "
                 + "host; dropping the stale record", envId, imageRef, live.instanceId());
         closeBrokerChannel(live.containerId());
         live.setBrokerReady(false);
@@ -569,7 +571,7 @@ public class StatefulInstanceManager {
         byKey.remove(live.key(), live);
         live.rebindEnv(envId);
         byKey.put(live.key(), live);
-        log.info("[SQ-6] start-stateful-instance instanceId={} ref={} — rebound from env={} to env={}",
+        log.info("start-stateful-instance instanceId={} ref={} — rebound from env={} to env={}",
                 live.instanceId(), imageRef, previousEnv, envId);
     }
 
@@ -594,7 +596,7 @@ public class StatefulInstanceManager {
             return StatefulStatus.RUNNING.equals(
                     mapPodmanState(container.path("State").path("Status").asText("")));
         } catch (Exception e) {
-            log.debug("[SQ-6] start-stateful-instance live-probe failed for {}: {}",
+            log.debug("start-stateful-instance live-probe failed for {}: {}",
                     inst.containerName(), e.toString());
             return false;
         }
@@ -622,7 +624,7 @@ public class StatefulInstanceManager {
      */
     private String startRefusal(String envId, String imageRef) {
         if (!cli.available()) {
-            log.warn("[SQ-6] start-stateful-instance env={} ref={} — no runtime; FAILED", envId, imageRef);
+            log.warn("start-stateful-instance env={} ref={} — no runtime; FAILED", envId, imageRef);
             return "";
         }
         // Stateful always attaches sqs-stateful; refuse while overlay egress is UNAVAILABLE.
@@ -630,7 +632,7 @@ public class StatefulInstanceManager {
             var readiness = egressManager.readiness();
             if (!readiness.internetAllowed()) {
                 String msg = readiness.refusalMessage();
-                log.warn("[SQ-6] start-stateful-instance env={} ref={} — {}", envId, imageRef, msg);
+                log.warn("start-stateful-instance env={} ref={} — {}", envId, imageRef, msg);
                 return msg == null ? "" : msg;
             }
         }
@@ -638,7 +640,7 @@ public class StatefulInstanceManager {
         // whose runsc went undetected must not run them on the shared kernel.
         Optional<String> shortfall = runtime == null ? Optional.empty() : runtime.isolationShortfall(null);
         if (shortfall.isPresent()) {
-            log.warn("[SQ-6] start-stateful-instance env={} ref={} — {}", envId, imageRef, shortfall.get());
+            log.warn("start-stateful-instance env={} ref={} — {}", envId, imageRef, shortfall.get());
             return shortfall.get();
         }
         return null;
@@ -679,7 +681,7 @@ public class StatefulInstanceManager {
                 r = runContainer(inst, runArgs);
             }
             if (!r.ok()) {
-                log.warn("[SQ-6] start-stateful-instance env={} ref={} exit={} err={}",
+                log.warn("start-stateful-instance env={} ref={} exit={} err={}",
                         envId, imageRef, r.exitCode(), r.firstErrLine());
                 // `podman run -d` can leave its deterministic named container in `created` when
                 // startup fails after creation. Remove it before reporting FAILED; the persistent
@@ -701,7 +703,7 @@ public class StatefulInstanceManager {
             // with curl exit 7 (connection refused).
             String readinessFailure = awaitAppListener(inst, containerId);
             if (readinessFailure != null) {
-                log.warn("[SQ-6] start-stateful-instance env={} ref={} — {}; FAILED",
+                log.warn("start-stateful-instance env={} ref={} — {}; FAILED",
                         envId, imageRef, readinessFailure);
                 removeFailedStartContainer(inst);
                 inst.setStatus(StatefulStatus.FAILED);
@@ -729,12 +731,12 @@ public class StatefulInstanceManager {
                         // Overlay DOWN at start: the reverse channel only serves cross-environment callers — the container
                         // itself is healthy and reachable on its loopback port. Reaping it here broke LOCAL-only use
                         // (Docling's primary path) on every daemon boot that raced the WireGuard bring-up.
-                        log.warn("[SQ-6] start-stateful-instance env={} ref={} — reverse publish of "
+                        log.warn("start-stateful-instance env={} ref={} — reverse publish of "
                                         + "port {} DEFERRED (overlay down: {}); handshake-time republish "
                                         + "will restore it from the container label",
                                 envId, imageRef, reversePort, pub.toString());
                     } else {
-                        log.warn("[SQ-6] start-stateful-instance env={} ref={} — reverse publish failed: {}",
+                        log.warn("start-stateful-instance env={} ref={} — reverse publish failed: {}",
                                 envId, imageRef, pub.toString());
                         removeFailedStartContainer(inst);
                         inst.setStatus(StatefulStatus.FAILED);
@@ -743,11 +745,11 @@ public class StatefulInstanceManager {
                     }
                 }
             }
-            log.info("[SQ-6] start-stateful-instance env={} ref={} instanceId={} containerId={} RUNNING",
+            log.info("start-stateful-instance env={} ref={} instanceId={} containerId={} RUNNING",
                     envId, imageRef, inst.instanceId(), shortId(containerId));
             return new StartResult(inst.instanceId(), containerId, StatefulStatus.RUNNING, health);
         } catch (Exception e) {
-            log.warn("[SQ-6] start-stateful-instance env={} ref={} error: {}", envId, imageRef, e.toString());
+            log.warn("start-stateful-instance env={} ref={} error: {}", envId, imageRef, e.toString());
             removeFailedStartContainer(inst);
             inst.setStatus(StatefulStatus.FAILED);
             return new StartResult(inst.instanceId(), inst.containerId(), StatefulStatus.FAILED, null);
@@ -765,7 +767,7 @@ public class StatefulInstanceManager {
             // Nothing tracked (e.g. the daemon restarted while the container kept running) — the
             // container name is deterministic (prefix + instanceId), so reap the orphan by name
             // instead of reporting STOPPED over a live container the user then cannot reach.
-            log.info("[SQ-6] stop-stateful-instance env={} instanceId={} — not tracked; reaping by "
+            log.info("stop-stateful-instance env={} instanceId={} — not tracked; reaping by "
                     + "deterministic name and reporting STOPPED", envId, instanceId);
             if (instanceId != null && !instanceId.isBlank()) {
                 stopByContainerName(containerNameFor(instanceId));
@@ -781,7 +783,7 @@ public class StatefulInstanceManager {
                 try {
                     reverseRelay.unpublish(inst.publishedReversePort(), inst.instanceId());
                 } catch (Exception unpub) {
-                    log.warn("[SQ-6] stop-stateful-instance instanceId={} — reverse unpublish failed: {}",
+                    log.warn("stop-stateful-instance instanceId={} — reverse unpublish failed: {}",
                             inst.instanceId(), unpub.toString());
                 }
                 inst.setPublishedReversePort(null);
@@ -792,7 +794,7 @@ public class StatefulInstanceManager {
                 cli.run(List.of(cli.cliPath(), "rm", "-f", inst.containerName()), lifecycleTimeout());
             }
         } catch (Exception e) {
-            log.warn("[SQ-6] stop-stateful-instance env={} instanceId={} error (marking STOPPED anyway): {}",
+            log.warn("stop-stateful-instance env={} instanceId={} error (marking STOPPED anyway): {}",
                     envId, instanceId, e.toString());
         }
         inst.setStatus(StatefulStatus.STOPPED);
@@ -800,7 +802,7 @@ public class StatefulInstanceManager {
         // Drop the routing entry so no dispatch routes to a stopped instance; keep the byInstanceId
         // record so a follow-up status() reports STOPPED rather than UNKNOWN.
         byKey.remove(inst.key(), inst);
-        log.info("[SQ-6] stop-stateful-instance env={} instanceId={} STOPPED", envId, instanceId);
+        log.info("stop-stateful-instance env={} instanceId={} STOPPED", envId, instanceId);
         return new StopResult(StatefulStatus.STOPPED);
     }
 
@@ -815,7 +817,7 @@ public class StatefulInstanceManager {
         try {
             egressManager.releaseContainerNetwork(inst.assignedBridgeIp());
         } catch (Exception rel) {
-            log.debug("[SQ-6] stop-stateful-instance instanceId={} — network release failed: {}",
+            log.debug("stop-stateful-instance instanceId={} — network release failed: {}",
                     inst.instanceId(), rel.toString());
         }
         inst.setAssignedBridgeIp(null);
@@ -885,7 +887,7 @@ public class StatefulInstanceManager {
                         + (err == null || err.isBlank() ? "exit=" + r.exitCode() : err));
             }
         }
-        log.info("[SQ-6] temporary container {} received {} staged file(s) for template {}",
+        log.info("temporary container {} received {} staged file(s) for template {}",
                 instanceId, files.size(), tid);
     }
 
@@ -907,11 +909,11 @@ public class StatefulInstanceManager {
                 cli.run(List.of(cli.cliPath(), "volume", "rm", "-f", inst.volumeName()), lifecycleTimeout());
             }
         } catch (Exception e) {
-            log.warn("[SQ-6] temporary container {} cleanup error (best-effort): {}", instanceId, e.toString());
+            log.warn("temporary container {} cleanup error (best-effort): {}", instanceId, e.toString());
         }
         inst.setStatus(StatefulStatus.STOPPED);
         inst.setContainerId(null);
-        log.info("[SQ-6] temporary container {} removed", instanceId);
+        log.info("temporary container {} removed", instanceId);
     }
 
     /**
@@ -926,7 +928,7 @@ public class StatefulInstanceManager {
                 "--filter", "label=" + StatefulRunArgs.TEMPORARY_LABEL + "=1",
                 "--format", "{{.Names}}"), lifecycleTimeout());
         if (!listed.ok()) {
-            log.warn("[SQ-6] temporary container reap: podman ps failed: {}", listed.firstErrLine());
+            log.warn("temporary container reap: podman ps failed: {}", listed.firstErrLine());
             return 0;
         }
         int reaped = 0;
@@ -979,13 +981,13 @@ public class StatefulInstanceManager {
                 }
                 instanceId = live.instanceId();
                 if (expectedContainerId != null && !expectedContainerId.equals(live.containerId())) {
-                    log.info("[SQ-6] recycleForImage env={} ref={} instanceId={} — routing already moved"
+                    log.info("recycleForImage env={} ref={} instanceId={} — routing already moved"
                                     + " to {}; not bouncing it", envId, imageRef, instanceId,
                             shortId(live.containerId()));
                     return new RecycleResult(false, instanceId, live.status(), "already replaced");
                 }
                 if (live.isPlatformManaged()) {
-                    log.info("[SQ-6] recycleForImage env={} ref={} instanceId={} — skip platform-managed",
+                    log.info("recycleForImage env={} ref={} instanceId={} — skip platform-managed",
                             envId, imageRef, instanceId);
                     return new RecycleResult(false, instanceId, live.status(), null);
                 }
@@ -999,17 +1001,17 @@ public class StatefulInstanceManager {
                 StartResult started = start(envId, imageRef, stateful, caps, null, null, null, null,
                         reversePort);
                 if (!StatefulStatus.RUNNING.equals(started.status())) {
-                    log.warn("[SQ-6] recycleForImage env={} ref={} instanceId={} — restart status={}",
+                    log.warn("recycleForImage env={} ref={} instanceId={} — restart status={}",
                             envId, imageRef, instanceId, started.status());
                     return new RecycleResult(false, started.instanceId(), started.status(),
                             started.message());
                 }
-                log.info("[SQ-6] recycleForImage env={} ref={} instanceId={} recycled",
+                log.info("recycleForImage env={} ref={} instanceId={} recycled",
                         envId, imageRef, started.instanceId());
                 return new RecycleResult(true, started.instanceId(), started.status(), started.message());
             }
         } catch (Exception e) {
-            log.warn("[SQ-6] recycleForImage env={} ref={} instanceId={} error={}",
+            log.warn("recycleForImage env={} ref={} instanceId={} error={}",
                     envId, imageRef, instanceId, e.getClass().getSimpleName());
             return new RecycleResult(false, instanceId, StatefulStatus.FAILED, e.getClass().getSimpleName());
         }
@@ -1061,7 +1063,7 @@ public class StatefulInstanceManager {
             inst.setHealthJson(reported == null ? null : reported.toString());
             return new StatusResult(status, containerId, reported);
         } catch (Exception e) {
-            log.warn("[SQ-6] status-stateful-instance env={} instanceId={} error: {}", envId, instanceId, e.toString());
+            log.warn("status-stateful-instance env={} instanceId={} error: {}", envId, instanceId, e.toString());
             return new StatusResult(inst.status() == null ? StatefulStatus.UNKNOWN : inst.status(),
                     inst.containerId(), withBrokerHealth(null, inst));
         }
@@ -1096,7 +1098,7 @@ public class StatefulInstanceManager {
         if (channel == null) {
             inst.setBrokerReady(false);
             inst.setBrokerNote(BROKER_NOTE_DIED);
-            log.warn("[SQ-6] stateful helper broker missing for instance={} container={} — helper callbacks "
+            log.warn("stateful helper broker missing for instance={} container={} — helper callbacks "
                             + "(studioquack.execute/llm/connect) unavailable until the instance is restarted",
                     inst.instanceId(), shortId(inst.containerId()));
             return false;
@@ -1105,7 +1107,7 @@ public class StatefulInstanceManager {
             closeBrokerChannel(inst.containerId());
             inst.setBrokerReady(false);
             inst.setBrokerNote(BROKER_NOTE_DIED);
-            log.warn("[SQ-6] stateful helper broker died for instance={} container={} — helper callbacks "
+            log.warn("stateful helper broker died for instance={} container={} — helper callbacks "
                             + "(studioquack.execute/llm/connect) unavailable until the instance is restarted",
                     inst.instanceId(), shortId(inst.containerId()));
             return false;
@@ -1175,7 +1177,7 @@ public class StatefulInstanceManager {
                 continue;
             }
             String cid = inst.containerId();
-            log.warn("[SQ-6] instance {} container {} has no network besides loopback (restarted in place "
+            log.warn("instance {} container {} has no network besides loopback (restarted in place "
                     + "under gVisor) — {}", inst.instanceId(), shortId(cid),
                     inst.isPlatformManaged() ? "stopping it for a fresh start" : "recycling it");
             if (inst.isPlatformManaged()) {
@@ -1230,7 +1232,7 @@ public class StatefulInstanceManager {
                 "--filter", "label=" + StatefulEndpointResolver.STATEFUL_LABEL + "=1",
                 "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}"), lifecycleTimeout());
         if (!listed.ok()) {
-            log.warn("[SQ-6] listStatefulContainers: podman ps failed: {}", listed.firstErrLine());
+            log.warn("listStatefulContainers: podman ps failed: {}", listed.firstErrLine());
             return List.of();
         }
         List<StatefulContainerView> out = new java.util.ArrayList<>();
@@ -1400,7 +1402,7 @@ public class StatefulInstanceManager {
                     if (reason == null || reason.isBlank()) {
                         reason = "successor start failed";
                     }
-                    log.warn("[SQ-6] image-replace instanceId={} — successor start failed exit={}",
+                    log.warn("image-replace instanceId={} — successor start failed exit={}",
                             instanceId, r.exitCode());
                     cli.run(List.of(cli.cliPath(), "rm", "-f", successorName), lifecycleTimeout());
                     return new ImageReplaceResult(false, reason, false);
@@ -1410,14 +1412,14 @@ public class StatefulInstanceManager {
                 plantHelperBroker(successor, successorId);
                 String successorReadinessFailure = awaitAppListener(successor, successorId);
                 if (successorReadinessFailure != null) {
-                    log.warn("[SQ-6] image-replace instanceId={} — successor not serving; reaped",
+                    log.warn("image-replace instanceId={} — successor not serving; reaped",
                             instanceId);
                     closeBrokerChannel(successorId);
                     cli.run(List.of(cli.cliPath(), "rm", "-f", successorName), lifecycleTimeout());
                     return new ImageReplaceResult(false, successorReadinessFailure, false);
                 }
                 if (brokerAlive(old) && !brokerAlive(successor)) {
-                    log.warn("[SQ-6] image-replace instanceId={} — successor helper broker is not alive; reaped",
+                    log.warn("image-replace instanceId={} — successor helper broker is not alive; reaped",
                             instanceId);
                     closeBrokerChannel(successorId);
                     cli.run(List.of(cli.cliPath(), "rm", "-f", successorName), lifecycleTimeout());
@@ -1433,7 +1435,7 @@ public class StatefulInstanceManager {
                     publishReversePort(successor, successorId, old.publishedReversePort());
                 }
             } catch (Exception e) {
-                log.warn("[SQ-6] image-replace instanceId={} — successor failed ({}); old keeps serving",
+                log.warn("image-replace instanceId={} — successor failed ({}); old keeps serving",
                         instanceId, e.toString());
                 closeBrokerChannel(successorId);
                 // Release successor's network pin (never old's) if assignInstanceNetwork already ran.
@@ -1453,7 +1455,7 @@ public class StatefulInstanceManager {
             try {
                 onPhase.accept("DRAINING");
             } catch (Exception listener) {
-                log.warn("[SQ-6] image-replace instanceId={} — onPhase listener failed: {}",
+                log.warn("image-replace instanceId={} — onPhase listener failed: {}",
                         instanceId, listener.toString());
             }
         }
@@ -1461,7 +1463,7 @@ public class StatefulInstanceManager {
         long deadlineNanos = System.nanoTime() + wait.toNanos();
         while (!closeForDispatchIfIdle(oldCid)) {
             if (System.nanoTime() >= deadlineNanos) {
-                log.warn("[SQ-6] image-replace instanceId={} container={} — drain timed out; "
+                log.warn("image-replace instanceId={} container={} — drain timed out; "
                         + "force-stopping old", instanceId, shortId(oldCid));
                 forceCloseForDispatch(oldCid);
                 oldForceStopped = true;
@@ -1471,7 +1473,7 @@ public class StatefulInstanceManager {
                 Thread.sleep(1_000L);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
-                log.warn("[SQ-6] image-replace instanceId={} container={} — drain interrupted; "
+                log.warn("image-replace instanceId={} container={} — drain interrupted; "
                         + "force-stopping old", instanceId, shortId(oldCid));
                 forceCloseForDispatch(oldCid);
                 oldForceStopped = true;
@@ -1484,7 +1486,7 @@ public class StatefulInstanceManager {
             try {
                 egressManager.releaseContainerNetwork(old.assignedBridgeIp());
             } catch (Exception rel) {
-                log.debug("[SQ-6] image-replace instanceId={} — old pin release failed: {}",
+                log.debug("image-replace instanceId={} — old pin release failed: {}",
                         instanceId, rel.toString());
             }
         }
@@ -1495,7 +1497,7 @@ public class StatefulInstanceManager {
         old.setStatus(StatefulStatus.STOPPED);
         old.setContainerId(null);
         drainingByContainerId.remove(oldCid);
-        log.info("[SQ-6] image-replace instanceId={} — successor {} RUNNING, old {} stopped",
+        log.info("image-replace instanceId={} — successor {} RUNNING, old {} stopped",
                 instanceId, shortId(successor.containerId()), shortId(oldCid));
         return new ImageReplaceResult(true, null, oldForceStopped);
     }
@@ -1551,7 +1553,7 @@ public class StatefulInstanceManager {
             cli.run(List.of(cli.cliPath(), "stop", containerName), lifecycleTimeout());
             cli.run(List.of(cli.cliPath(), "rm", "-f", containerName), lifecycleTimeout());
         } catch (Exception e) {
-            log.warn("[SQ-6] stopByContainerName {} error (best-effort): {}", containerName, e.toString());
+            log.warn("stopByContainerName {} error (best-effort): {}", containerName, e.toString());
         }
     }
 
@@ -1575,7 +1577,7 @@ public class StatefulInstanceManager {
                                 .filter(i -> i.isRunning() && i.containerId() != null))
                         .orElse(null);
                 if (routed != null && !containerRunningOnHost(routed)) {
-                    log.info("[SQ-6] singleton reconcile instanceId={} — routed container {} is not running "
+                    log.info("singleton reconcile instanceId={} — routed container {} is not running "
                             + "on the host; dropping it", instanceId, shortId(routed.containerId()));
                     closeBrokerChannel(routed.containerId());
                     routed.setBrokerReady(false);
@@ -1604,7 +1606,7 @@ public class StatefulInstanceManager {
                     if ((keep != null && sameContainerId(keep, c.containerId())) || isDraining(c.containerId())) {
                         continue;
                     }
-                    log.warn("[SQ-6] singleton reconcile instanceId={} — removing extra container {} ({}, "
+                    log.warn("singleton reconcile instanceId={} — removing extra container {} ({}, "
                             + "running={}); one container per platform singleton", instanceId, c.name(),
                             shortId(c.containerId()), c.running());
                     stopByContainerName(c.name());
@@ -1612,7 +1614,7 @@ public class StatefulInstanceManager {
                 }
                 return removed;
             } catch (Exception e) {
-                log.warn("[SQ-6] singleton reconcile instanceId={} failed (best-effort): {}",
+                log.warn("singleton reconcile instanceId={} failed (best-effort): {}",
                         instanceId, e.toString());
                 return 0;
             }
@@ -1632,7 +1634,7 @@ public class StatefulInstanceManager {
                 reconcileOne(containerId, c);
             }
         } catch (Exception e) {
-            log.warn("[SQ-6] singleton reconcile: adopting {} failed: {}", shortId(containerId), e.toString());
+            log.warn("singleton reconcile: adopting {} failed: {}", shortId(containerId), e.toString());
         }
     }
 
@@ -1660,11 +1662,11 @@ public class StatefulInstanceManager {
         if (exists.ok()) {
             return;
         }
-        String encryptedLabel = "studioquack.sqs.encrypted=" + (props.isEncryptVolume() ? "host-root" : "off");
+        String encryptedLabel = "studioquack.sqs.storage=" + (props.isEncryptVolume() ? "host-volume" : "off");
         OciCli.Result created = cli.run(List.of(cli.cliPath(), "volume", "create",
                 "--label", "studioquack.sqs.stateful=1", "--label", encryptedLabel, volumeName), lifecycleTimeout());
         if (!created.ok()) {
-            log.warn("[SQ-6] stateful volume create {} failed: {} (run may still succeed if it exists)",
+            log.warn("stateful volume create {} failed: {} (run may still succeed if it exists)",
                     volumeName, created.firstErrLine());
         }
     }
@@ -1734,23 +1736,43 @@ public class StatefulInstanceManager {
                 : ContainerEnv.dataDir().toAbsolutePath().normalize();
         try {
             Path dir = root.resolve("container-env");
-            Files.createDirectories(dir);
-            setPosixPermissionsQuietly(dir, "rwx------");
-            Path tmp = dir.resolve("stateful-env-" + UUID.randomUUID() + ".tmp");
-            Files.writeString(tmp, body.toString(), StandardCharsets.UTF_8);
-            setPosixPermissionsQuietly(tmp, "rw-------");
-            Path dest = dir.resolve("stateful-env-" + UUID.randomUUID() + ".env");
-            try {
-                Files.move(tmp, dest, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException ex) {
-                Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING);
-            }
-            setPosixPermissionsQuietly(dest, "rw-------");
+            Path dest = OwnerOnlyFiles.createOwnerOnlyTempFile(dir, "stateful-env-", ".env", false);
+            Files.writeString(dest, body.toString(), StandardCharsets.UTF_8);
+            OwnerOnlyFiles.restrictFileToOwner(dest);
             return dest;
         } catch (IOException e) {
             throw new IllegalStateException("could not write stateful container env-file: "
                     + e.getClass().getSimpleName(), e);
         }
+    }
+
+    private static final SecureRandom INVOKE_TOKEN_RNG = new SecureRandom();
+
+    /** 32 bytes, hex-encoded. Never log the result. */
+    private static String mintInvokeToken() {
+        byte[] raw = new byte[32];
+        INVOKE_TOKEN_RNG.nextBytes(raw);
+        return HexFormat.of().formatHex(raw);
+    }
+
+    /** Reads one container env value from inspect without logging it. */
+    private static String containerEnvValue(JsonNode inspect, String key) {
+        if (inspect == null || key == null || key.isBlank()) {
+            return null;
+        }
+        JsonNode env = inspect.path("Config").path("Env");
+        if (!env.isArray()) {
+            return null;
+        }
+        String prefix = key + "=";
+        for (JsonNode entry : env) {
+            String text = entry.asText("");
+            if (text.startsWith(prefix)) {
+                String value = text.substring(prefix.length());
+                return value.isBlank() ? null : value;
+            }
+        }
+        return null;
     }
 
     private static String sanitizeEnvValue(String raw) {
@@ -1765,14 +1787,6 @@ public class StatefulInstanceManager {
             }
         }
         return sb.toString();
-    }
-
-    private static void setPosixPermissionsQuietly(Path path, String mode) {
-        try {
-            Files.setPosixFilePermissions(path, PosixFilePermissions.fromString(mode));
-        } catch (UnsupportedOperationException | IOException ignored) {
-            // non-POSIX filesystem or best-effort chmod
-        }
     }
 
     private volatile ContainerScope containerScope;
@@ -1826,7 +1840,7 @@ public class StatefulInstanceManager {
                 // Daemon-owned DNS pins: a stateful instance never resolves via the bridge gateway's forwarder
                 // into the host's internal DNS.
                 .dnsServers(dnsServers)
-                .pidsLimit(pidsLimit)
+                .pidsLimit(pidsLimit > 0 ? pidsLimit : 1024)
                 .unlimited(StatefulInstance.isBuiltinNodeLibrary(inst.instanceId()))
                 // Signals to the in-instance app / helper SDK that it is a stateful runner.
                 .env("SQ_STATEFUL_RUNNER", "1")
@@ -1834,6 +1848,13 @@ public class StatefulInstanceManager {
                 .env("SQ_APP_PATH", props.getAppPath())
                 // BYO contract prefers SQ_HELPER_SOCKET when set — honour that name exactly.
                 .env("SQ_HELPER_SOCKET", HelperBroker.SOCKET_PATH);
+        if (StatefulInstance.isBuiltinNodeLibrary(inst.instanceId())) {
+            if (inst.invokeToken() == null || inst.invokeToken().isBlank()) {
+                inst.setInvokeToken(mintInvokeToken());
+            }
+            b.env("SQ_INVOKE_TOKEN", inst.invokeToken());
+            b.env("SQ_DISPATCH_BIND", "127.0.0.1");
+        }
         if (extraEnv != null) {
             for (Map.Entry<String, String> e : extraEnv.entrySet()) {
                 String k = e.getKey();
@@ -1863,7 +1884,7 @@ public class StatefulInstanceManager {
             return caps;
         }
         if (diskQuotaDropLogged.compareAndSet(false, true)) {
-            log.warn("[SQ-6] stateful disk cap unsupported on this host (podman store backing FS is "
+            log.warn("stateful disk cap unsupported on this host (podman store backing FS is "
                     + "not XFS) — starting instances WITHOUT --storage-opt size= "
                     + "(ram/cpu caps still apply)");
         }
@@ -1884,7 +1905,7 @@ public class StatefulInstanceManager {
                 "--filter", "label=" + StatefulEndpointResolver.STATEFUL_LABEL + "=1"),
                 lifecycleTimeout());
         if (!listed.ok()) {
-            log.warn("[SQ-6] reverse republish: podman ps failed: {}", listed.firstErrLine());
+            log.warn("reverse republish: podman ps failed: {}", listed.firstErrLine());
             return;
         }
         String out = listed.out() == null ? "" : listed.out().trim();
@@ -1902,7 +1923,7 @@ public class StatefulInstanceManager {
             }
         }
         if (republished > 0) {
-            log.info("[SQ-6] reverse republish: restored {} surviving reverse port(s)", republished);
+            log.info("reverse republish: restored {} surviving reverse port(s)", republished);
         }
     }
 
@@ -1941,7 +1962,7 @@ public class StatefulInstanceManager {
             }
             // Wholesale handshake projection: a rule deleted while we were down is already gone.
             if (networkRuleStore.allowedSourceEngineIds(port).isEmpty()) {
-                log.info("[SQ-6] reverse republish: skipping port {} — no inbound Network Access "
+                log.info("reverse republish: skipping port {} — no inbound Network Access "
                         + "Control rule after handshake", port);
                 return false;
             }
@@ -1954,7 +1975,7 @@ public class StatefulInstanceManager {
             String claimant = instanceId;
             String ip = containerBridgeIp(containerId);
             if (ip == null) {
-                log.warn("[SQ-6] reverse republish: container {} has no bridge address — skipped",
+                log.warn("reverse republish: container {} has no bridge address — skipped",
                         shortId(containerId));
                 return false;
             }
@@ -1966,7 +1987,7 @@ public class StatefulInstanceManager {
                 try {
                     egressManager.assignContainerNetworkTo(ip, networkKey);
                 } catch (Exception assign) {
-                    log.warn("[SQ-6] reverse republish: network re-pin of container {} failed: {}",
+                    log.warn("reverse republish: network re-pin of container {} failed: {}",
                             shortId(containerId), assign.toString());
                 }
             }
@@ -2005,7 +2026,7 @@ public class StatefulInstanceManager {
             }
             return true;
         } catch (Exception e) {
-            log.warn("[SQ-6] reverse republish: container {} failed: {}", shortId(containerId), e.toString());
+            log.warn("reverse republish: container {} failed: {}", shortId(containerId), e.toString());
             return false;
         }
     }
@@ -2052,10 +2073,10 @@ public class StatefulInstanceManager {
                 inst.setAssignedBridgeIp(ip);
                 register(inst);
             }
-            log.info("[SQ-6] reverse ensure: published overlay port {} for container {} "
+            log.info("reverse ensure: published overlay port {} for container {} "
                     + "(instanceId={})", port, containerName, instanceId);
         } catch (Exception e) {
-            log.warn("[SQ-6] reverse ensure: instanceId={} port={} failed (handshake republish "
+            log.warn("reverse ensure: instanceId={} port={} failed (handshake republish "
                     + "remains the fallback): {}", instanceId, port, e.toString());
         }
     }
@@ -2083,7 +2104,7 @@ public class StatefulInstanceManager {
         if (!cli.available()) {
             StatefulReconcileReport report = StatefulReconcileReport.noRuntime(java.time.Instant.now().toString());
             lastReconcile = report;
-            log.info("[SQ-6] stateful reconcile skipped — no container runtime at boot");
+            log.info("stateful reconcile skipped — no container runtime at boot");
             return report;
         }
         List<StatefulReconcileReport.Entry> entries = new java.util.ArrayList<>();
@@ -2091,7 +2112,7 @@ public class StatefulInstanceManager {
                 "--filter", "label=" + StatefulEndpointResolver.STATEFUL_LABEL + "=1",
                 "--format", "{{.ID}}"), lifecycleTimeout());
         if (!listed.ok()) {
-            log.warn("[SQ-6] stateful reconcile: podman ps failed: {}", listed.firstErrLine());
+            log.warn("stateful reconcile: podman ps failed: {}", listed.firstErrLine());
             StatefulReconcileReport report = StatefulReconcileReport.of(java.time.Instant.now().toString(),
                     entries);
             lastReconcile = report;
@@ -2127,7 +2148,7 @@ public class StatefulInstanceManager {
                 }
                 survivors.add(new Survivor(containerId, c, created));
             } catch (Exception e) {
-                log.warn("[SQ-6] stateful reconcile: inspect {} failed: {}", shortId(containerId), e.toString());
+                log.warn("stateful reconcile: inspect {} failed: {}", shortId(containerId), e.toString());
             }
         }
         survivors.sort(java.util.Comparator.comparing(Survivor::created,
@@ -2138,7 +2159,7 @@ public class StatefulInstanceManager {
         }
         StatefulReconcileReport report = StatefulReconcileReport.of(java.time.Instant.now().toString(), entries);
         lastReconcile = report;
-        log.info("[SQ-6] stateful reconcile: adopted={} reaped={} reapedDuplicate={} ignored={} (containers={})",
+        log.info("stateful reconcile: adopted={} reaped={} reapedDuplicate={} ignored={} (containers={})",
                 report.adopted(), report.reaped(), report.reapedDuplicate(), report.ignored(), entries.size());
         return report;
     }
@@ -2171,19 +2192,19 @@ public class StatefulInstanceManager {
             if ("exited".equals(state) || "created".equals(state) || "dead".equals(state)
                     || "stopped".equals(state) || "removing".equals(state)) {
                 cli.run(List.of(cli.cliPath(), "rm", "-f", containerId), lifecycleTimeout());
-                log.info("[SQ-6] stateful reconcile: reaped non-running container {} ({}) instance={}",
+                log.info("stateful reconcile: reaped non-running container {} ({}) instance={}",
                         shortId(containerId), state, instanceId);
                 return new StatefulReconcileReport.Entry(instanceId, containerId, containerName, imageRef,
                         state, StatefulReconcileReport.ACTION_REAPED, "container not running — residue removed (volume kept)");
             }
             // paused / unknown live-ish state: not ours to kill on a guess.
-            log.info("[SQ-6] stateful reconcile: ignoring container {} in unhandled state '{}'", shortId(containerId), state);
+            log.info("stateful reconcile: ignoring container {} in unhandled state '{}'", shortId(containerId), state);
             return new StatefulReconcileReport.Entry(instanceId, containerId, containerName, imageRef,
                     state, StatefulReconcileReport.ACTION_IGNORED, "unhandled state '" + state + "' — left untouched");
         }
         if (envId.isEmpty() || imageRef.isEmpty()) {
             // Running but unidentifiable — a running workload is never reaped on a guess.
-            log.warn("[SQ-6] stateful reconcile: running container {} lacks env/ref provenance labels — left running, reported",
+            log.warn("stateful reconcile: running container {} lacks env/ref provenance labels — left running, reported",
                     shortId(containerId));
             return new StatefulReconcileReport.Entry(instanceId, containerId, containerName, imageRef,
                     state, StatefulReconcileReport.ACTION_IGNORED, "missing env/ref provenance labels");
@@ -2218,7 +2239,7 @@ public class StatefulInstanceManager {
                 // this one goes (container only — its volume survives).
                 cli.run(List.of(cli.cliPath(), "stop", containerId), lifecycleTimeout());
                 cli.run(List.of(cli.cliPath(), "rm", "-f", containerId), lifecycleTimeout());
-                log.warn("[SQ-6] stateful reconcile: REAPED DUPLICATE container {} instance={} — one live "
+                log.warn("stateful reconcile: REAPED DUPLICATE container {} instance={} — one live "
                                 + "instance per (env, image) is the hard invariant; kept {}",
                         shortId(containerId), instanceId, shortId(existing.containerId()));
                 return new StatefulReconcileReport.Entry(instanceId, containerId, containerName, imageRef,
@@ -2237,6 +2258,9 @@ public class StatefulInstanceManager {
                     props.getVolumeNamePrefix() + instanceId, restoredCaps, true);
             adopted.setContainerId(containerId);
             adopted.setStatus(StatefulStatus.RUNNING);
+            if (StatefulInstance.isBuiltinNodeLibrary(instanceId)) {
+                adopted.setInvokeToken(containerEnvValue(c, "SQ_INVOKE_TOKEN"));
+            }
             adopted.setDispatchCapable(dispatchCapableFromLabels(labels));
             String networkKey = labels.path(StatefulRunArgs.NETWORK_LABEL).asText("").trim();
             if (!networkKey.isEmpty()) {
@@ -2250,7 +2274,7 @@ public class StatefulInstanceManager {
                         try {
                             egressManager.assignContainerNetworkTo(ip, networkKey);
                         } catch (Exception assign) {
-                            log.warn("[SQ-6] stateful reconcile: network re-pin of {} failed: {}",
+                            log.warn("stateful reconcile: network re-pin of {} failed: {}",
                                     shortId(containerId), assign.toString());
                         }
                     }
@@ -2261,7 +2285,7 @@ public class StatefulInstanceManager {
             // studioquack.execute/llm callbacks on the adopted instance resume. Degrades loudly
             // (brokerReady=false + note), never fails the adoption.
             plantHelperBroker(adopted, containerId);
-            log.info("[SQ-6] stateful reconcile: adopted running container {} instance={} ref={}",
+            log.info("stateful reconcile: adopted running container {} instance={} ref={}",
                     shortId(containerId), instanceId, imageRef);
             return new StatefulReconcileReport.Entry(instanceId, containerId, containerName, imageRef,
                     state, StatefulReconcileReport.ACTION_ADOPTED, "adopted into the daemon registry");
@@ -2294,7 +2318,7 @@ public class StatefulInstanceManager {
         }
         String ip = containerBridgeIp(containerId);
         if (ip == null) {
-            log.debug("[SQ-6] instance={} container={} — no bridge address resolved; network "
+            log.debug("instance={} container={} — no bridge address resolved; network "
                     + "assignment skipped", inst.instanceId(),
                     shortId(containerId));
             return;
@@ -2350,6 +2374,42 @@ public class StatefulInstanceManager {
         }
     }
 
+    /** Root-owned broker script. The broker process itself runs as UID 65533:65533. */
+    private static final String STATEFUL_BROKER_SCRIPT = "/usr/local/lib/sq/sq_helper_broker.py";
+
+    /**
+     * Installs the broker on a root-owned 0755 path instead of a world-writable {@code /tmp} script.
+     */
+    private static String statefulBrokerPlantScript() {
+        String raw = HelperBroker.plantScript();
+        String from = "base64 -d > " + HelperBroker.SCRIPT_PATH;
+        String to = "mkdir -p /usr/local/lib/sq && base64 -d > " + STATEFUL_BROKER_SCRIPT
+                + " && chmod 0755 " + STATEFUL_BROKER_SCRIPT;
+        return raw.contains(from) ? raw.replace(from, to) : raw;
+    }
+
+    /** Broker process only. Numeric UID so the image does not need a passwd entry. */
+    private Process startStatefulBroker(String containerId) throws IOException {
+        ProcessBuilder pb = new ProcessBuilder(
+                cli.cliPath(), "exec",
+                "--user", "65533:65533",
+                "-e", "SQ_HELPER_SOCKET",
+                "-i", containerId,
+                "python3", "-u", STATEFUL_BROKER_SCRIPT);
+        pb.environment().put("SQ_HELPER_SOCKET", HelperBroker.SOCKET_PATH);
+        pb.redirectErrorStream(false);
+        return pb.start();
+    }
+
+    /** Waits for the socket, then opens it to the workload UID after the broker's own mode set. */
+    private static String statefulBrokerReadyScript(int timeoutSec) {
+        int checks = Math.max(1, timeoutSec) * 10;
+        return "for i in $(seq 1 " + checks + "); do "
+                + "if [ -S " + HelperBroker.SOCKET_PATH + " ]; then "
+                + "sleep 0.2; chmod 0666 " + HelperBroker.SOCKET_PATH + "; exit 0; fi; "
+                + "sleep 0.1; done; exit 1";
+    }
+
     /**
      * Plants + launches {@code sq_helper_broker.py} (same plant→launch→readiness→HelperPipeChannel
      * pattern as {@code OciWarmer.startHelperBroker}), but degrades loudly instead of failing start:
@@ -2363,22 +2423,22 @@ public class StatefulInstanceManager {
         Process process = null;
         try {
             OciCli.Result plant = cli.run(List.of(cli.cliPath(), "exec", containerId, "sh", "-c",
-                    HelperBroker.plantScript()), lifecycleTimeout());
+                    statefulBrokerPlantScript()), lifecycleTimeout());
             if (!plant.ok()) {
                 String detail = plant.firstErrLine();
                 String note = (detail == null || detail.isBlank())
                         ? BROKER_NOTE_NO_RUNTIME
                         : BROKER_NOTE_NO_RUNTIME + " — " + detail;
-                log.warn("[SQ-6] helper-broker plant failed for instance={} container={} (exit={}): {} — "
+                log.warn("helper-broker plant failed for instance={} container={} (exit={}): {} — "
                                 + "helper callbacks (studioquack.execute/llm/connect) unavailable for this "
                                 + "instance — the image needs python3",
                         inst.instanceId(), shortId(containerId), plant.exitCode(), detail);
                 markBrokerUnavailable(inst, note);
                 return;
             }
-            process = HelperBroker.launch(cli.cliPath(), containerId).start();
+            process = startStatefulBroker(containerId);
             OciCli.Result ready = cli.run(List.of(cli.cliPath(), "exec", containerId, "sh", "-c",
-                            HelperBroker.readinessScript(helperBrokerReadyTimeoutSec)),
+                            statefulBrokerReadyScript(helperBrokerReadyTimeoutSec)),
                     Duration.ofSeconds(helperBrokerReadyTimeoutSec + 5L));
             if (!ready.ok()) {
                 process.destroyForcibly();
@@ -2386,7 +2446,7 @@ public class StatefulInstanceManager {
                 String note = (detail == null || detail.isBlank())
                         ? BROKER_NOTE_NO_RUNTIME
                         : BROKER_NOTE_NO_RUNTIME + " — " + detail;
-                log.warn("[SQ-6] helper-broker readiness failed for instance={} container={} within {}s — "
+                log.warn("helper-broker readiness failed for instance={} container={} within {}s — "
                                 + "helper callbacks (studioquack.execute/llm/connect) unavailable for this "
                                 + "instance — the image needs python3",
                         inst.instanceId(), shortId(containerId), helperBrokerReadyTimeoutSec);
@@ -2395,11 +2455,8 @@ public class StatefulInstanceManager {
             }
             HelperPipeChannel channel = new HelperPipeChannel(process, helperRouter);
             brokerChannels.put(containerId, channel);
-            // End-to-end probe: the readiness poll above only proves the UDS FILE exists. The probe pushes a
-            // frame through broker → pipe → daemon router → pipe → broker and requires the daemon's 401 back.
-            // 2026-08-28 incident: a broker was alive with the socket present while its stdout pipe to the
-            // daemon never delivered a frame — every helper call parked until its curl budget and nodes died
-            // on the 300s sandbox deadline with zero daemon-side trace.
+            // End-to-end probe: the readiness poll only proves the socket file exists. The probe requires
+            // the daemon's 401 back through the pipe.
             OciCli.Result probe = cli.run(List.of(cli.cliPath(), "exec", containerId, "sh", "-c",
                             HelperBroker.probeScript()),
                     Duration.ofSeconds(20));
@@ -2407,7 +2464,7 @@ public class StatefulInstanceManager {
                 brokerChannels.remove(containerId);
                 channel.close();
                 String detail = probe.firstErrLine();
-                log.warn("[SQ-6] helper-broker probe FAILED for instance={} container={} (exit={}): {} — "
+                log.warn("helper-broker probe FAILED for instance={} container={} (exit={}): {} — "
                                 + "helper callbacks unavailable for this instance — the broker bound "
                                 + "the socket but a frame round-trip to the daemon did not complete",
                         inst.instanceId(), shortId(containerId), probe.exitCode(), detail);
@@ -2417,13 +2474,13 @@ public class StatefulInstanceManager {
             }
             inst.setBrokerReady(true);
             inst.setBrokerNote(null);
-            log.info("[SQ-6] stateful helper-broker ready instance={} container={} (probe ok)",
+            log.info("stateful helper-broker ready instance={} container={} (probe ok)",
                     inst.instanceId(), shortId(containerId));
         } catch (IOException e) {
             if (process != null) {
                 process.destroyForcibly();
             }
-            log.warn("[SQ-6] helper-broker launch failed for instance={} container={}: {} — "
+            log.warn("helper-broker launch failed for instance={} container={}: {} — "
                             + "helper callbacks (studioquack.execute/llm/connect) unavailable for this "
                             + "instance — the image needs python3",
                     inst.instanceId(), shortId(containerId), e.toString());
@@ -2432,7 +2489,7 @@ public class StatefulInstanceManager {
             if (process != null) {
                 process.destroyForcibly();
             }
-            log.warn("[SQ-6] helper-broker setup failed for instance={} container={}: {} — "
+            log.warn("helper-broker setup failed for instance={} container={}: {} — "
                             + "helper callbacks (studioquack.execute/llm/connect) unavailable for this "
                             + "instance — the image needs python3",
                     inst.instanceId(), shortId(containerId), e.toString());
@@ -2475,19 +2532,19 @@ public class StatefulInstanceManager {
                 // error, missing sh, wedged exec, wall-clock timeout) is a BROKEN probe, and a broken probe must
                 // not brick an otherwise healthy start: the launcher request is the real test (same fail-open
                 // posture as the catch).
-                log.warn("[SQ-6] app-readiness probe unusable for instance={} container={} exit={} "
+                log.warn("app-readiness probe unusable for instance={} container={} exit={} "
                         + "err={} — skipping the gate", inst.instanceId(), shortId(containerId),
                         probe.exitCode(), probe.firstErrLine());
                 return null;
             }
-            log.warn("[SQ-6] app-readiness probe instance={} container={} exit={} err={}",
+            log.warn("app-readiness probe instance={} container={} exit={} err={}",
                     inst.instanceId(), shortId(containerId), probe.exitCode(), probe.firstErrLine());
             return "app listener not ready within " + timeoutSec + "s";
         } catch (Exception e) {
             // A probe ERROR (exec failed, runtime hiccup) must not brick an otherwise healthy
             // start — the launcher request is the real test. Only a clean non-zero probe
             // (timeout, listener never came up) fails the gate.
-            log.warn("[SQ-6] app-readiness probe errored for instance={} container={}: {} — skipping gate",
+            log.warn("app-readiness probe errored for instance={} container={}: {} — skipping gate",
                     inst.instanceId(), shortId(containerId), e.toString());
             return null;
         }
@@ -2532,7 +2589,7 @@ public class StatefulInstanceManager {
                 return note;
             }
             inst.setLastBootOutput(tail);
-            log.warn("[SQ-6] container={} boot output (last {} lines) before removal:\n{}",
+            log.warn("container={} boot output (last {} lines) before removal:\n{}",
                     shortId(containerId), BOOT_OUTPUT_TAIL_LINES, tail);
             String last = ContainerLogMerge.stripTimestamp(
                     tail.substring(tail.lastIndexOf('\n') + 1)).trim();
@@ -2560,7 +2617,7 @@ public class StatefulInstanceManager {
             String combined = ContainerLogMerge.merge(r.stdout(), r.stderr()).trim();
             return combined.isEmpty() ? null : stderrTail(combined, BOOT_OUTPUT_TAIL_LINES);
         } catch (Exception e) {
-            log.debug("[SQ-6] boot output read failed for container={}: {}", shortId(containerId),
+            log.debug("boot output read failed for container={}: {}", shortId(containerId),
                     e.toString());
             return null;
         }
@@ -2650,7 +2707,7 @@ public class StatefulInstanceManager {
         try {
             cli.run(List.of(cli.cliPath(), "rm", "-f", inst.containerName()), lifecycleTimeout());
         } catch (Exception cleanupError) {
-            log.warn("[SQ-6] failed-start cleanup instance={} error: {}", inst.instanceId(), cleanupError.toString());
+            log.warn("failed-start cleanup instance={} error: {}", inst.instanceId(), cleanupError.toString());
         }
     }
 
@@ -2685,7 +2742,7 @@ public class StatefulInstanceManager {
             JsonNode labels = mapper.readTree(out);
             return dispatchCapableFromLabels(labels);
         } catch (Exception e) {
-            log.debug("[SQ-6] image dispatch-label inspect failed for {}: {}", ref, e.toString());
+            log.debug("image dispatch-label inspect failed for {}: {}", ref, e.toString());
             return false;
         }
     }

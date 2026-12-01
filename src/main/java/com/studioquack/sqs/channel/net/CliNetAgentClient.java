@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.function.Predicate;
 import java.nio.file.attribute.AclEntry;
 import java.nio.file.attribute.AclEntryPermission;
 import java.nio.file.attribute.AclEntryType;
@@ -39,6 +40,8 @@ public final class CliNetAgentClient implements NetAgentClient {
      */
     private static final int STDOUT_CAP = 4 * 1024 * 1024;
     private static final int STDERR_CAP = 64 * 1024;
+    static final String MAC_LIBRARY_CLI = "/Library/StudioQuack/bin/sq-net";
+    static final String USR_LOCAL_CLI = "/usr/local/bin/sq-net";
 
     private final String cliPath;
     private final String socketPath;
@@ -51,7 +54,7 @@ public final class CliNetAgentClient implements NetAgentClient {
 
     public CliNetAgentClient(String cliPath, String fallbackInterfaceName, ObjectMapper mapper,
             String socketPath) {
-        this.cliPath = (cliPath == null || cliPath.isBlank()) ? "sq-net" : cliPath.trim();
+        this.cliPath = resolveCliPath(cliPath);
         this.socketPath = socketPath == null ? "" : socketPath.trim();
         this.fallbackInterfaceName = (fallbackInterfaceName == null || fallbackInterfaceName.isBlank())
                 ? "sqnet0" : fallbackInterfaceName.trim();
@@ -62,12 +65,54 @@ public final class CliNetAgentClient implements NetAgentClient {
      * {@code true} when {@code sq-net version} exits 0 within the short timeout.
      */
     public static boolean available(String cliPath) {
-        String cli = (cliPath == null || cliPath.isBlank()) ? "sq-net" : cliPath.trim();
+        String cli = resolveCliPath(cliPath);
         try {
             return exec(List.of(cli, "version"), SHORT_TIMEOUT).exitCode() == 0;
         } catch (Exception ex) {
             return false;
         }
+    }
+
+    /**
+     * Absolute {@code sq-net} path. On macOS a bare name prefers the library install, then
+     * {@code /usr/local/bin/sq-net}. A path whose file name is {@code sq-net-agent} is never returned.
+     */
+    public static String resolveCliPath(String configured) {
+        return resolveCliPath(configured, System.getProperty("os.name"), Files::isExecutable);
+    }
+
+    static String resolveCliPath(String configured, String osName, Predicate<Path> executable) {
+        String raw = (configured == null || configured.isBlank()) ? "sq-net" : configured.trim();
+        if (namesAgentBinary(raw)) {
+            raw = "sq-net";
+        }
+        Path asPath = Path.of(raw);
+        if (asPath.isAbsolute() && !namesAgentBinary(asPath.toString())) {
+            return asPath.toString();
+        }
+        if (isMac(osName)) {
+            Path library = Path.of(MAC_LIBRARY_CLI);
+            if (executable.test(library)) {
+                return library.toString();
+            }
+            Path usrLocal = Path.of(USR_LOCAL_CLI);
+            if (executable.test(usrLocal) && !namesAgentBinary(usrLocal.toString())) {
+                return usrLocal.toString();
+            }
+        }
+        return raw;
+    }
+
+    static boolean namesAgentBinary(String path) {
+        if (path == null || path.isBlank()) {
+            return false;
+        }
+        String name = Path.of(path).getFileName().toString().toLowerCase(Locale.ROOT);
+        return "sq-net-agent".equals(name) || "sq-net-agent.exe".equals(name);
+    }
+
+    private static boolean isMac(String osName) {
+        return osName != null && osName.toLowerCase(Locale.ROOT).contains("mac");
     }
 
     @Override
@@ -199,14 +244,16 @@ public final class CliNetAgentClient implements NetAgentClient {
         if (peerMap != null && peerMap.isObject()) {
             Iterator<Map.Entry<String, JsonNode>> it = peerMap.fields();
             while (it.hasNext()) {
-                JsonNode n = it.next().getValue();
+                Map.Entry<String, JsonNode> entry = it.next();
+                JsonNode n = entry.getValue();
                 if (n == null || n.isNull()) {
                     continue;
                 }
                 peers.add(new NetAgentStatus.Peer(
                         text(n, "HostName"),
                         stringList(n.get("TailscaleIPs")),
-                        n.path("Online").asBoolean(false)));
+                        n.path("Online").asBoolean(false),
+                        peerNodeKey(n, entry.getKey())));
             }
         }
         return new NetAgentStatus(backendState, hostname, publicKey, selfIps, iface, peers);
@@ -295,6 +342,42 @@ public final class CliNetAgentClient implements NetAgentClient {
             throw new IOException("could not run " + argv.getFirst() + ": " + trim(r.stderr()));
         }
         return r;
+    }
+
+    /**
+     * Node key from {@code PublicKey} when it is set; otherwise the peer-map key when that key
+     * itself is a node key. The value is not logged.
+     */
+    static String peerNodeKey(JsonNode node, String mapKey) {
+        String fromField = text(node, "PublicKey");
+        if (!fromField.isBlank()) {
+            return fromField;
+        }
+        if (looksLikeNodeKey(mapKey)) {
+            return mapKey;
+        }
+        return null;
+    }
+
+    static boolean looksLikeNodeKey(String value) {
+        if (value == null || value.isBlank()) {
+            return false;
+        }
+        if (value.startsWith("nodekey:") && value.length() > "nodekey:".length()) {
+            return true;
+        }
+        if (value.length() < 32) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            boolean ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                    || c == '+' || c == '/' || c == '=' || c == '_' || c == '-';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static String text(JsonNode node, String field) {

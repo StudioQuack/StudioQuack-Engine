@@ -77,7 +77,7 @@ public class StatefulShellSessionManager {
     /** Trailing chars retained across forced mid-line flushes so secrets split across 8 KiB reads redact cleanly. */
     static final int REDACTION_TAIL_HOLD_CHARS = 256;
     /** Force-flush threshold for newline-free streams while retaining {@link #REDACTION_TAIL_HOLD_CHARS}. */
-    static final int PENDING_FORCE_FLUSH_CHARS = 4096;
+    static final int PENDING_FORCE_FLUSH_CHARS = 8192;
     static final int BATCH_BYTES = 8 * 1024;
     static final int MAX_CHUNK_CHARS = 16_384;
     static final Duration REAPER_PERIOD = Duration.ofSeconds(30);
@@ -227,8 +227,12 @@ public class StatefulShellSessionManager {
                         sessionId, ex.toString());
                 return OpenResult.fail("stateful-shell-open: failed to start shell: " + message(ex));
             }
+            Set<String> literals = new java.util.LinkedHashSet<>();
+            if (inst.invokeToken() != null && !inst.invokeToken().isBlank()) {
+                literals.add(inst.invokeToken());
+            }
             session = new Session(sessionId, resolvedEnv, resolvedInstance, process,
-                    cli.cliPath(), inst.containerName(), pidFile);
+                    cli.cliPath(), inst.containerName(), pidFile, literals);
             sessions.put(sessionId, session);
         }
 
@@ -657,12 +661,18 @@ public class StatefulShellSessionManager {
                 emitRedactedAndCapped(session, streamName, completeLines);
             }
             if (lineBuf.buf.length() >= PENDING_FORCE_FLUSH_CHARS) {
-                // Hold trailing REDACTION_TAIL_HOLD_CHARS so tokens/secrets spanning chunk boundaries
-                // are redacted intact when the next chunk arrives.
+                // Hold a 256-byte raw tail so a secret split across an 8 KiB read is still one string
+                // when redacted.
                 int splitAt = lineBuf.buf.length() - REDACTION_TAIL_HOLD_CHARS;
-                String prefix = lineBuf.buf.substring(0, splitAt);
+                String window = lineBuf.buf.toString();
+                String tail = window.substring(splitAt);
+                String redactedAll = redactor.redact(window, session.secretLiterals);
+                String redactedTail = redactor.redact(tail, session.secretLiterals);
+                String toEmit = redactedAll.endsWith(redactedTail)
+                        ? redactedAll.substring(0, redactedAll.length() - redactedTail.length())
+                        : redactedAll.substring(0, Math.max(0, Math.min(splitAt, redactedAll.length())));
                 lineBuf.buf.delete(0, splitAt);
-                emitRedactedAndCapped(session, streamName, prefix);
+                emitAlreadyRedacted(session, streamName, toEmit);
             }
             if (lineBuf.buf.length() > 0 && !session.outputSuppressed.get()) {
                 scheduleIdle = true;
@@ -708,12 +718,19 @@ public class StatefulShellSessionManager {
         }
     }
 
+    private void emitAlreadyRedacted(Session session, String streamName, String redacted) {
+        emitCapped(session, streamName, redacted);
+    }
+
     private void emitRedactedAndCapped(Session session, String streamName, String raw) {
         if (raw == null || raw.isEmpty() || session.closed.get() || session.outputSuppressed.get()) {
             return;
         }
-        String redacted = redactor.redact(raw);
-        if (redacted == null || redacted.isEmpty()) {
+        emitCapped(session, streamName, redactor.redact(raw, session.secretLiterals));
+    }
+
+    private void emitCapped(Session session, String streamName, String redacted) {
+        if (redacted == null || redacted.isEmpty() || session.closed.get() || session.outputSuppressed.get()) {
             return;
         }
         int cap = maxBytesPerCommand.get();
@@ -943,10 +960,11 @@ public class StatefulShellSessionManager {
         final AtomicLong bytesSinceCmdDone = new AtomicLong();
         final AtomicBoolean outputSuppressed = new AtomicBoolean(false);
         final AtomicBoolean truncationNotified = new AtomicBoolean(false);
+        final Set<String> secretLiterals;
         volatile Instant lastActivityAt;
 
         Session(String sessionId, String envId, String instanceId, Process process,
-                String cliPath, String containerName, String pidFile) {
+                String cliPath, String containerName, String pidFile, Set<String> secretLiterals) {
             this.sessionId = sessionId;
             this.envId = envId;
             this.instanceId = instanceId;
@@ -954,6 +972,14 @@ public class StatefulShellSessionManager {
             this.cliPath = cliPath;
             this.containerName = containerName;
             this.pidFile = pidFile;
+            this.secretLiterals = java.util.concurrent.ConcurrentHashMap.newKeySet();
+            if (secretLiterals != null) {
+                for (String lit : secretLiterals) {
+                    if (lit != null && !lit.isBlank()) {
+                        this.secretLiterals.add(lit);
+                    }
+                }
+            }
             this.openedAt = Instant.now();
             this.lastActivityAt = this.openedAt;
         }

@@ -101,7 +101,7 @@ public class EngineTriggerService {
      * ERROR handler needs: {@link EngineVariableNames#ERROR_KIND} (one of
      * {@code com.studioquack.sqs.sandbox.SandboxJobResponse.FailureKind}) and {@link
      * EngineVariableNames#ERROR_EXIT_CODE} (the sandbox process exit code, when one exists). Both are
-     * non-PHI, whitelist-allowed sentinels (Mapping Invariant #15) — omitted entirely when {@code null}
+     * non-PHI, whitelist-allowed sentinels — omitted entirely when {@code null}
      * so a daemon-side failure that never reached a container carries no misleading exit code.
      *
      * @param kind     coarse failure classification (e.g. {@code SCRIPT}/{@code CONTAINER}/{@code

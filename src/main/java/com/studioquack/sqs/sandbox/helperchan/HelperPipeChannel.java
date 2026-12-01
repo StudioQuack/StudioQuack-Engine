@@ -16,6 +16,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -32,6 +33,9 @@ public final class HelperPipeChannel implements AutoCloseable {
      * misbehaving broker can never flood the daemon log — the stream is still drained past the cap
      * so the child process's stderr pipe never fills and blocks it. */
     private static final int MAX_STDERR_LOG_LINES = 200;
+
+    /** Concurrent routed requests per channel. */
+    static final int MAX_CONCURRENT_REQUESTS = 32;
 
     /** Chunked frame reassembly bounds per pipe channel. */
     static final int MAX_CONCURRENT_CHUNKED = 32;
@@ -58,6 +62,7 @@ public final class HelperPipeChannel implements AutoCloseable {
     private final Process process;
     private final HelperRequestRouter router;
     private final ExecutorService dispatchPool;
+    private final Semaphore requestSlots = new Semaphore(MAX_CONCURRENT_REQUESTS);
     private final Object writeLock = new Object();
     private final BufferedWriter stdin;
     private final Thread pumpThread;
@@ -129,17 +134,39 @@ public final class HelperPipeChannel implements AutoCloseable {
 
     /** Hands one raw frame line off to a fresh virtual thread — never parsed/executed on the pump thread. */
     private void dispatchFrame(String line) {
+        if (!requestSlots.tryAcquire()) {
+            rejectBusy(line);
+            return;
+        }
         try {
             dispatchPool.execute(() -> {
-                // Fat-jar TCCL fix: a dispatch thread that ends up starting a sub-PI (studioquack.execute) needs
-                // the app classloader as its context CL for jakarta.el's ExpressionFactory lookup. Builder-made
-                // virtual threads start with the system classloader, so set it on the task itself.
-                Thread.currentThread().setContextClassLoader(HelperPipeChannel.class.getClassLoader());
-                handleFrame(line);
+                try {
+                    // Fat-jar TCCL fix: a dispatch thread that ends up starting a sub-PI (studioquack.execute) needs
+                    // the app classloader as its context CL for jakarta.el's ExpressionFactory lookup. Builder-made
+                    // virtual threads start with the system classloader, so set it on the task itself.
+                    Thread.currentThread().setContextClassLoader(HelperPipeChannel.class.getClassLoader());
+                    handleFrame(line);
+                } finally {
+                    requestSlots.release();
+                }
             });
         } catch (RejectedExecutionException rejected) {
+            requestSlots.release();
             // Pool is shutting down (channel closing) — drop; nobody is waiting on this frame's id.
             log.debug("helper-pipe: dropped a frame during shutdown");
+        }
+    }
+
+    private void rejectBusy(String line) {
+        String id = null;
+        try {
+            JsonNode node = MAPPER.readTree(line);
+            id = node.path("id").asText(null);
+        } catch (Exception ignored) {
+            id = null;
+        }
+        if (id != null && !id.isEmpty()) {
+            writeResponse(id, 429, "{\"error\":\"too_many_requests\"}".getBytes(StandardCharsets.UTF_8));
         }
     }
 
@@ -239,12 +266,23 @@ public final class HelperPipeChannel implements AutoCloseable {
 
     /** Hands a fully reassembled chunked request to a fresh virtual thread (same as a normal frame). */
     private void dispatchAssembled(RequestFrame req) {
+        if (!requestSlots.tryAcquire()) {
+            if (req != null && req.id() != null) {
+                writeResponse(req.id(), 429, "{\"error\":\"too_many_requests\"}".getBytes(StandardCharsets.UTF_8));
+            }
+            return;
+        }
         try {
             dispatchPool.execute(() -> {
-                Thread.currentThread().setContextClassLoader(HelperPipeChannel.class.getClassLoader());
-                routeRequest(req);
+                try {
+                    Thread.currentThread().setContextClassLoader(HelperPipeChannel.class.getClassLoader());
+                    routeRequest(req);
+                } finally {
+                    requestSlots.release();
+                }
             });
         } catch (RejectedExecutionException rejected) {
+            requestSlots.release();
             log.debug("helper-pipe: dropped a reassembled frame during shutdown");
         }
     }

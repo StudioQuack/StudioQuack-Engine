@@ -237,7 +237,7 @@ class StatefulInstanceReconcileTest {
         StatefulInstance adopted = manager.resolveRunning("env-1", "sq-local/sq_built-in_node_library:1")
                 .orElseThrow();
         assertTrue(adopted.dispatchCapable(),
-                "D109 must rebuild dispatchCapable from the container label");
+                "reconcile must rebuild dispatchCapable from the container label");
     }
 
     @Test

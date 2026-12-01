@@ -135,13 +135,13 @@ public class MessageSenderExecutionListener implements ExecutionListener {
     private static final String OUTPUT_SUCCESS_PORT = "success";
     /** Sender OUTPUT port field: ISO-8601 UTC instant when the throw completed. */
     private static final String OUTPUT_TIMESTAMP_PORT = "timestamp";
-    /** Sender OUTPUT port field: engine-assigned unique id for the emitted message (v1.1.0). */
+    /** Sender OUTPUT port field: engine-assigned unique id for the emitted message. */
     private static final String OUTPUT_MESSAGE_ID_PORT = "messageId";
-    /** Sender OUTPUT port field: pointer into the append-only audit chain (F-02, v1.1.0). */
+    /** Sender OUTPUT port field: pointer into the append-only delivery chain. */
     private static final String OUTPUT_AUDIT_REF_PORT = "auditRef";
-    /** Sender OUTPUT port field: number of delivery attempts actually made (v1.1.0). */
+    /** Sender OUTPUT port field: number of delivery attempts actually made. */
     private static final String OUTPUT_ATTEMPTS_PORT = "attempts";
-    /** Sender OUTPUT port field: effective delivery mode used (v1.1.0). */
+    /** Sender OUTPUT port field: effective delivery mode used. */
     private static final String OUTPUT_DELIVERY_MODE_PORT = "deliveryMode";
 
     /** Delivery mode: in-thread delivery with the configured retry policy; the token waits for the outcome. */
@@ -281,7 +281,7 @@ public class MessageSenderExecutionListener implements ExecutionListener {
     }
 
     // ---------------------------------------------------------------------
-    // Delivery with retry (v1.1.0 — retryPolicy configuration parameter).
+    // Delivery with retry (retryPolicy configuration parameter).
     // ---------------------------------------------------------------------
 
     private static DeliveryOutcome deliverWithRetry(MessageCorrelationService correlationService,
@@ -710,7 +710,7 @@ public class MessageSenderExecutionListener implements ExecutionListener {
         }
 
         String isoTimestamp = OffsetDateTime.now(ZoneOffset.UTC).toString();
-        // v1.1.0: locally minted messageId + auditRef marker. The auditRef prefix "local-"
+        // Locally minted messageId + auditRef marker. The auditRef prefix "local-"
         // signals the append to the F-02 audit chain has not been performed at this seam —
         // MessageCorrelationService is expected to overwrite it with a real audit_event id in
         // a follow-up change (phase D of the control plane impact report).

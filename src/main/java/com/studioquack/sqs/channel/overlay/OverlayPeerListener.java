@@ -8,6 +8,9 @@ import com.studioquack.sqs.channel.BoundedExchangeBody;
 import com.studioquack.sqs.channel.ListenerExecutors;
 import com.studioquack.sqs.channel.net.MeshTls;
 import com.studioquack.sqs.channel.net.OverlayAddressChangedEvent;
+import com.studioquack.sqs.channel.net.PeerAddressResolver;
+import com.studioquack.sqs.channel.wg.OverlayPeerDirectory;
+import com.studioquack.sqs.docling.DoclingContainer;
 import com.studioquack.sqs.sandbox.helperchan.HelperExecuteService;
 import com.studioquack.sqs.sandbox.helperchan.HelperJob;
 import com.studioquack.sqs.sandbox.helperchan.HelperRequestRouter;
@@ -18,18 +21,27 @@ import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsParameters;
 import com.sun.net.httpserver.HttpsServer;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.event.EventListener;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLPeerUnverifiedException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.security.cert.X509Certificate;
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -51,6 +63,14 @@ public final class OverlayPeerListener {
      * the sub-path handed to {@link AiModelProviderProxy}.
      */
     public static final String LLM_PATH_PREFIX = "/sqs/v1/overlay/llm/";
+    /** Overlay document submit. Proxies to the local {@code /v1/convert/file/async} route. */
+    public static final String DOCLING_CONVERT_PATH = "/sqs/v1/overlay/docling/convert/file/async";
+    /** Overlay task-status prefix. The task id is the remainder; local path is {@code /v1/status/poll/}. */
+    public static final String DOCLING_STATUS_PREFIX = "/sqs/v1/overlay/docling/status_poll/";
+    /** Overlay task-result prefix. The task id is the remainder; local path is {@code /v1/result/}. */
+    public static final String DOCLING_RESULT_PREFIX = "/sqs/v1/overlay/docling/result/";
+    private static final int DOCLING_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
+    private static final Duration DOCLING_TIMEOUT = Duration.ofSeconds(60);
 
     /**
      * Concurrent peer requests served at once; each parks on a virtual thread while it runs.
@@ -80,6 +100,20 @@ public final class OverlayPeerListener {
      * that speak HTTP to {@code 127.0.0.1}.
      */
     private final SSLContext sslContext;
+    /**
+     * Same-owner overlay addresses. Null in tests that never install a directory; a missing entry
+     * does not reject the call.
+     */
+    private volatile OverlayPeerDirectory peerDirectory;
+    /**
+     * Local document converter. Empty provider or an unusable port/key answers 503 on the three
+     * overlay document routes.
+     */
+    private volatile ObjectProvider<DoclingContainer> doclingContainer;
+    private final HttpClient doclingHttp = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(5))
+            .followRedirects(HttpClient.Redirect.NEVER)
+            .build();
 
     /**
      * Calls being served for peers, so each caller can cancel its own when its run ends.
@@ -143,6 +177,20 @@ public final class OverlayPeerListener {
      */
     public void setBindOverride(String bindOverride) {
         this.bindOverride = bindOverride == null ? "" : bindOverride.trim();
+    }
+
+    /**
+     * Directory used to pin an authenticated caller to its overlay address.
+     */
+    public void setOverlayPeerDirectory(OverlayPeerDirectory directory) {
+        this.peerDirectory = directory;
+    }
+
+    /**
+     * Local document converter behind the overlay document routes.
+     */
+    public void setDoclingContainer(ObjectProvider<DoclingContainer> docling) {
+        this.doclingContainer = docling;
     }
 
     /**
@@ -216,6 +264,8 @@ public final class OverlayPeerListener {
                 @Override
                 public void configure(HttpsParameters params) {
                     SSLParameters sp = HybridTls.hybridParameters(getSSLContext(), false);
+                    // Request a client certificate. Peers that have not yet presented one still connect.
+                    sp.setWantClientAuth(true);
                     params.setSSLParameters(sp);
                     // A refused peer handshake (handshake_failure / certificate_unknown) is
                     // otherwise silent on this side: the caller gets 502 and the run fails with
@@ -330,6 +380,8 @@ public final class OverlayPeerListener {
                 handleLlm(ex, path.substring(LLM_PATH_PREFIX.length()));
             } else if (PeerCallRegistry.CANCEL_PATH.equals(path)) {
                 handleCancel(ex);
+            } else if (doclingUpstream(path) != null) {
+                handleDocling(ex, path);
             } else {
                 writeError(ex, 404, "Error_NotFound", "no such overlay route: " + path);
             }
@@ -363,6 +415,10 @@ public final class OverlayPeerListener {
                 ex.getRequestHeaders().getFirst("Authorization"), PeerCallAuthenticator.SCOPE_EXECUTE);
         if (!auth.allowed()) {
             writeError(ex, auth.httpStatus(), auth.errorCode(), auth.message());
+            return;
+        }
+        if (!peerBound(ex, auth)) {
+            writeError(ex, 403, "Error_Forbidden", "forbidden");
             return;
         }
         byte[] raw;
@@ -430,6 +486,10 @@ public final class OverlayPeerListener {
             writeError(ex, preAuth.httpStatus(), preAuth.errorCode(), preAuth.message());
             return;
         }
+        if (preAuth.allowed() && !peerBound(ex, preAuth)) {
+            writeError(ex, 403, "Error_Forbidden", "forbidden");
+            return;
+        }
         String callId = ex.getRequestHeaders().getFirst(PeerCallRegistry.CALL_ID_HEADER);
         String scope = peerCalls.scopeOf(callId);
         if (scope == null) {
@@ -438,6 +498,10 @@ public final class OverlayPeerListener {
                         authHeader, PeerCallAuthenticator.SCOPE_LLM);
                 if (!llmAuth.allowed()) {
                     writeError(ex, llmAuth.httpStatus(), llmAuth.errorCode(), llmAuth.message());
+                    return;
+                }
+                if (!peerBound(ex, llmAuth)) {
+                    writeError(ex, 403, "Error_Forbidden", "forbidden");
                     return;
                 }
             }
@@ -449,6 +513,10 @@ public final class OverlayPeerListener {
                 : authenticator.authenticate(authHeader, scope);
         if (!auth.allowed()) {
             writeError(ex, auth.httpStatus(), auth.errorCode(), auth.message());
+            return;
+        }
+        if (auth != preAuth && !peerBound(ex, auth)) {
+            writeError(ex, 403, "Error_Forbidden", "forbidden");
             return;
         }
         boolean cancelled = peerCalls.cancel(callId, auth.callerEnvId());
@@ -477,6 +545,10 @@ public final class OverlayPeerListener {
                 ex.getRequestHeaders().getFirst("Authorization"), PeerCallAuthenticator.SCOPE_LLM);
         if (!auth.allowed()) {
             writeError(ex, auth.httpStatus(), auth.errorCode(), auth.message());
+            return;
+        }
+        if (!peerBound(ex, auth)) {
+            writeError(ex, 403, "Error_Forbidden", "forbidden");
             return;
         }
         String trimmedSub = sub.trim();
@@ -572,6 +644,245 @@ public final class OverlayPeerListener {
             }, runKey);
         } catch (UncheckedIOException io) {
             log.debug("channel/overlay: llm stream to peer failed mid-response: {}", io.toString());
+        }
+    }
+
+    /**
+     * Overlay document routes. The bearer is checked once for {@code docling} or {@code execute},
+     * then the body is forwarded to the local converter with only {@code X-Api-Key}.
+     */
+    private void handleDocling(HttpExchange ex, String path) throws IOException {
+        String upstream = doclingUpstream(path);
+        if (upstream == null) {
+            writeError(ex, 404, "Error_NotFound", "no such overlay route: " + path);
+            return;
+        }
+        boolean submit = DOCLING_CONVERT_PATH.equals(path);
+        String method = ex.getRequestMethod();
+        if (submit && !"POST".equalsIgnoreCase(method)) {
+            writeError(ex, 405, "Error_MethodNotAllowed", "POST required");
+            return;
+        }
+        if (!submit && !"GET".equalsIgnoreCase(method)) {
+            writeError(ex, 405, "Error_MethodNotAllowed", "GET required");
+            return;
+        }
+        PeerCallAuthenticator.AuthResult auth = authenticator.authenticateAny(
+                ex.getRequestHeaders().getFirst("Authorization"),
+                PeerCallAuthenticator.SCOPE_DOCLING, PeerCallAuthenticator.SCOPE_EXECUTE);
+        if (!auth.allowed()) {
+            writeError(ex, auth.httpStatus(), auth.errorCode(), auth.message());
+            return;
+        }
+        if (!peerBound(ex, auth)) {
+            writeError(ex, 403, "Error_Forbidden", "forbidden");
+            return;
+        }
+        DoclingTarget target = doclingTarget();
+        if (target == null) {
+            writeError(ex, 503, "Error_DoclingUnavailable", "document conversion is unavailable");
+            return;
+        }
+        byte[] body = new byte[0];
+        if (submit) {
+            try {
+                body = BoundedExchangeBody.read(ex.getRequestBody());
+            } catch (BoundedExchangeBody.TooLarge tooLarge) {
+                writeError(ex, 413, "Error_RequestBodyTooLarge", tooLarge.getMessage());
+                return;
+            }
+        }
+        HttpRequest.Builder req = HttpRequest.newBuilder(java.net.URI.create(
+                        "http://127.0.0.1:" + target.port() + upstream))
+                .timeout(DOCLING_TIMEOUT)
+                .header("X-Api-Key", target.apiKey());
+        String contentType = safeContentType(ex.getRequestHeaders().getFirst("Content-Type"));
+        if (contentType != null) {
+            req.header("Content-Type", contentType);
+        }
+        if (submit) {
+            req.POST(HttpRequest.BodyPublishers.ofByteArray(body));
+        } else {
+            req.GET();
+        }
+        try {
+            HttpResponse<InputStream> upstreamResp = doclingHttp.send(
+                    req.build(), HttpResponse.BodyHandlers.ofInputStream());
+            byte[] bytes;
+            try (InputStream in = upstreamResp.body()) {
+                bytes = BoundedExchangeBody.read(in == null ? InputStream.nullInputStream() : in,
+                        DOCLING_MAX_RESPONSE_BYTES);
+            }
+            String responseType = safeContentType(
+                    upstreamResp.headers().firstValue("content-type").orElse(null));
+            writeRaw(ex, upstreamResp.statusCode(), responseType, bytes);
+        } catch (BoundedExchangeBody.TooLarge tooLarge) {
+            writeError(ex, 502, "Error_DoclingUnavailable", "document conversion is unavailable");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            writeError(ex, 502, "Error_DoclingUnavailable", "document conversion is unavailable");
+        } catch (IOException io) {
+            log.warn("channel/overlay: docling proxy failed: {}", io.toString());
+            writeError(ex, 502, "Error_DoclingUnavailable", "document conversion is unavailable");
+        }
+    }
+
+    /**
+     * Local path for an overlay document route, or null when the path is not one of the three
+     * allowed routes. {@code /v1/convert/source} is never produced.
+     */
+    public static String doclingUpstream(String path) {
+        if (DOCLING_CONVERT_PATH.equals(path)) {
+            return "/v1/convert/file/async";
+        }
+        if (path != null && path.startsWith(DOCLING_STATUS_PREFIX)) {
+            String task = safeTaskId(path.substring(DOCLING_STATUS_PREFIX.length()));
+            return task == null ? null : "/v1/status/poll/" + task;
+        }
+        if (path != null && path.startsWith(DOCLING_RESULT_PREFIX)) {
+            String task = safeTaskId(path.substring(DOCLING_RESULT_PREFIX.length()));
+            return task == null ? null : "/v1/result/" + task;
+        }
+        return null;
+    }
+
+    private static String safeTaskId(String rest) {
+        if (rest == null || rest.isEmpty() || rest.indexOf('/') >= 0 || rest.indexOf('\\') >= 0
+                || rest.contains("..") || !rest.matches("[A-Za-z0-9_-]{1,128}")) {
+            return null;
+        }
+        return rest;
+    }
+
+    private DoclingTarget doclingTarget() {
+        ObjectProvider<DoclingContainer> provider = this.doclingContainer;
+        if (provider == null) {
+            return null;
+        }
+        DoclingContainer container = provider.getIfAvailable();
+        if (container == null) {
+            return null;
+        }
+        int port;
+        String key;
+        try {
+            port = container.hostPort();
+            key = container.serveApiKey();
+        } catch (RuntimeException ex) {
+            return null;
+        }
+        if (port <= 0 || port > 65535 || key == null || !key.matches("[0-9a-f]{64}")) {
+            return null;
+        }
+        return new DoclingTarget(port, key);
+    }
+
+    private record DoclingTarget(int port, String apiKey) {
+    }
+
+    private static String safeContentType(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String value = raw.trim();
+        if (value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0 || value.length() > 200) {
+            return null;
+        }
+        return value;
+    }
+
+    /**
+     * Caller address and certificate checks. Plain HTTP with no thumbprint skips the certificate.
+     */
+    private boolean peerBound(HttpExchange ex, PeerCallAuthenticator.AuthResult auth) {
+        return addressMatches(ex, auth.callerEnvId()) && certificateMatches(ex, auth);
+    }
+
+    private boolean addressMatches(HttpExchange ex, String callerEnvId) {
+        OverlayPeerDirectory directory = this.peerDirectory;
+        if (directory == null || callerEnvId == null || callerEnvId.isBlank()) {
+            return true;
+        }
+        Optional<String> expected = directory.addressOf(callerEnvId);
+        if (expected.isEmpty() || expected.get().isBlank()) {
+            return true;
+        }
+        InetSocketAddress remote = ex.getRemoteAddress();
+        if (remote == null || remote.getAddress() == null) {
+            return false;
+        }
+        return samePeerAddress(expected.get(), remote.getAddress());
+    }
+
+    static boolean samePeerAddress(String expected, InetAddress remote) {
+        String want = stripIp(expected);
+        if (want.isEmpty() || remote == null) {
+            return false;
+        }
+        String got = stripIp(remote.getHostAddress());
+        if (want.equalsIgnoreCase(got)) {
+            return true;
+        }
+        try {
+            InetAddress parsed = InetAddress.getByName(want);
+            return parsed.equals(remote) || java.util.Arrays.equals(parsed.getAddress(), remote.getAddress());
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    private static String stripIp(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String value = raw.trim();
+        if (value.startsWith("[") && value.endsWith("]") && value.length() >= 2) {
+            value = value.substring(1, value.length() - 1);
+        }
+        int zone = value.indexOf('%');
+        if (zone >= 0) {
+            value = value.substring(0, zone);
+        }
+        return value;
+    }
+
+    private static boolean certificateMatches(HttpExchange ex, PeerCallAuthenticator.AuthResult auth) {
+        String thumb = auth.certThumbprint();
+        boolean thumbRequired = thumb != null && !thumb.isBlank();
+        X509Certificate peer = peerCertificate(ex);
+        if (!(ex instanceof com.sun.net.httpserver.HttpsExchange)) {
+            return !thumbRequired;
+        }
+        if (peer != null) {
+            String caller = auth.callerEnvId();
+            String cn = MeshTls.commonName(peer);
+            String want = PeerAddressResolver.hostnameFor(caller);
+            if (want.isEmpty() || cn == null || !cn.equalsIgnoreCase(want)) {
+                return false;
+            }
+        }
+        if (!thumbRequired) {
+            return true;
+        }
+        if (peer == null) {
+            return false;
+        }
+        String actual = MeshTls.sha256Thumbprint(peer);
+        return actual != null && thumb.equals(actual);
+    }
+
+    private static X509Certificate peerCertificate(HttpExchange ex) {
+        if (!(ex instanceof com.sun.net.httpserver.HttpsExchange https) || https.getSSLSession() == null) {
+            return null;
+        }
+        try {
+            java.security.cert.Certificate[] chain = https.getSSLSession().getPeerCertificates();
+            if (chain == null || chain.length == 0 || !(chain[0] instanceof X509Certificate x509)) {
+                return null;
+            }
+            return x509;
+        } catch (SSLPeerUnverifiedException unverified) {
+            return null;
         }
     }
 

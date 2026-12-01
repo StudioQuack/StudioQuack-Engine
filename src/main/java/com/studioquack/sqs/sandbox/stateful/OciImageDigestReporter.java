@@ -61,12 +61,12 @@ public class OciImageDigestReporter {
                           String error, String buildId) {
         ChannelHttpClients clients = httpClients.getIfAvailable();
         if (clients == null) {
-            log.info("[SQ-6] digest report skipped ref={} — secure channel not enabled; the load-oci-image "
+            log.info("digest report skipped ref={} — secure channel not enabled; the load-oci-image "
                     + "command result is the canonical digest path.", ref);
             return false;
         }
         if (backendBaseUrl == null || backendBaseUrl.isBlank()) {
-            log.warn("[SQ-6] digest report skipped ref={} — sqs.backend.base-url not set", ref);
+            log.warn("digest report skipped ref={} — sqs.backend.base-url not set", ref);
             return false;
         }
         String effectiveEnv = (envId == null || envId.isBlank()) ? channelProps.getEnvId() : envId;
@@ -91,14 +91,14 @@ public class OciImageDigestReporter {
             HttpResponse<String> resp = ChannelHttp.postJson(
                     clients.get(), url, channelProps.getBearer(), mapper.writeValueAsString(body), TIMEOUT);
             if (!ChannelHttp.isOk(resp.statusCode())) {
-                log.warn("[SQ-6] digest report ref={} → BE {}: {}", ref, resp.statusCode(),
+                log.warn("digest report ref={} to control plane {}: {}", ref, resp.statusCode(),
                         ChannelHttp.trim(resp.body()));
                 return false;
             }
-            log.info("[SQ-6] digest report ref={} env={} status={} → BE ok", ref, effectiveEnv, status);
+            log.info("digest report ref={} env={} status={} to control plane ok", ref, effectiveEnv, status);
             return true;
         } catch (Exception e) {
-            log.warn("[SQ-6] digest report ref={} failed: {}", ref, e.toString());
+            log.warn("digest report ref={} failed: {}", ref, e.toString());
             return false;
         }
     }

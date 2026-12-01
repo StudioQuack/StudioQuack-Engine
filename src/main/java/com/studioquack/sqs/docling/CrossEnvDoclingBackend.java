@@ -38,6 +38,9 @@ public class CrossEnvDoclingBackend {
     private final DoclingConvertSettings convertSettings;
     private final int convertTimeoutSeconds;
     private final int connectTimeoutSeconds;
+    /** Production peer listener. Tests may point this at a loopback HTTP stand-in. */
+    private String peerScheme = "https";
+    private int peerPort = 8443;
 
     public CrossEnvDoclingBackend(OverlayPeerDirectory peerDirectory,
                                   NetworkRuleStore networkRuleStore,
@@ -59,6 +62,12 @@ public class CrossEnvDoclingBackend {
      * @throws IllegalStateException With an operator-actionable message when the route cannot work (no
      * rule, no such peer, target unreachable)
      */
+    /** Loopback stand-in used by tests. Production stays {@code https} on port 8443. */
+    void usePlainLoopbackPeerForTest(int port) {
+        this.peerScheme = "http";
+        this.peerPort = port;
+    }
+
     public String convert(String targetEnvId, byte[] bytes, String filename, String mimeType) {
         return convert(targetEnvId, bytes, filename, mimeType, null);
     }
@@ -93,12 +102,13 @@ public class CrossEnvDoclingBackend {
         // image still reaches convert with the original bytes.
         DoclingImagePreprocessor.PreparedDocument prepared =
                 imagePreprocessor.prepare(bytes, filename, mimeType);
-        String peerBaseUrl = "http://"
-                + OverlayAddresses.formatHostPort(overlayAddress.get(), DOCLING_OVERLAY_PORT);
+        String peerBaseUrl = peerScheme + "://"
+                + OverlayAddresses.formatHostPort(overlayAddress.get(), peerPort)
+                + "/sqs/v1/overlay/docling";
         // A peer-scoped client per call: conversions are seconds-to-minutes, so the construction
         // cost is noise, and nothing per-target needs caching between runs.
         DoclingClient peerClient = new DoclingClient(peerBaseUrl, convertTimeoutSeconds,
-                connectTimeoutSeconds, convertSettings);
+                connectTimeoutSeconds, convertSettings, true);
         // Names/ids only — never document bytes or converted text (REF-only logging invariant).
         log.info("docling: cross-env convert → engine={} via {} ({} bytes, name={})",
                 targetEnvId, peerBaseUrl, prepared.bytes() == null ? 0 : prepared.bytes().length,
@@ -114,6 +124,8 @@ public class CrossEnvDoclingBackend {
             throw new IllegalStateException("cross-environment Docling conversion on engine "
                     + targetEnvId + " failed on the target's Docling: " + failed.getMessage()
                     + sanitisedHint(failed.getMessage()), failed);
+        } catch (org.springframework.web.client.HttpClientErrorException.NotFound missing) {
+            throw new IllegalStateException("peer docling route unavailable", missing);
         } catch (RestClientResponseException served) {
             // Any HTTP error body still proves the request reached a serving Docling, so quote it
             // (bounded) rather than the enable/port advice — the old sync API's 404 "Task result

@@ -10,7 +10,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Enforces the REF-ONLY invariant (Mapping Invariant 15): only the encrypted
+ * Enforces the REF-ONLY invariant: only the encrypted
  * {@code studioquackRef} handle plus a small, fixed set of non-PHI routing/error/epoch
  * tokens may ever enter the engine's {@code ACT_RU_VARIABLE} / {@code ACT_HI_VARINST}
  * tables. Every other key is PHI-bearing payload that must stay sealed in the

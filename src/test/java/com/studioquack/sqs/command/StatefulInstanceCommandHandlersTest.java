@@ -271,7 +271,7 @@ class StatefulInstanceCommandHandlersTest {
         stop.setChannelProperties(ch);
         status.setChannelProperties(ch);
 
-        // Env mismatch rejected on all handlers (SH-081).
+        // Env mismatch rejected on all handlers.
         assertFalse(pull.handle(cmd("pull-oci-image",
                 "{\"envId\":\"env-other\",\"ref\":\"library/postgres:16\"}")).succeeded());
         assertFalse(delete.handle(cmd("delete-oci-image",
@@ -285,7 +285,7 @@ class StatefulInstanceCommandHandlersTest {
         assertFalse(status.handle(cmd("status-stateful-instance",
                 "{\"envId\":\"env-other\",\"instanceId\":\"inst_1\"}")).succeeded());
 
-        // CLI flag injection rejected on OCI commands (SH-087).
+        // CLI flag injection rejected on OCI commands.
         assertFalse(pull.handle(cmd("pull-oci-image",
                 "{\"envId\":\"env-1\",\"ref\":\"--tls-verify=false\"}")).succeeded());
         assertFalse(delete.handle(cmd("delete-oci-image",
@@ -293,7 +293,7 @@ class StatefulInstanceCommandHandlersTest {
         assertFalse(load.handle(cmd("load-oci-image",
                 "{\"envId\":\"env-1\",\"ref\":\"--quiet\"}")).succeeded());
 
-        // Platform-managed images and instances refused (SH-004 / SH-061).
+        // Platform-managed images and instances refused.
         assertFalse(pull.handle(cmd("pull-oci-image",
                 "{\"envId\":\"env-1\",\"ref\":\"sq-local/sq-builtin-node-library:1.0.0\"}")).succeeded());
         assertFalse(delete.handle(cmd("delete-oci-image",
@@ -305,7 +305,7 @@ class StatefulInstanceCommandHandlersTest {
         assertFalse(stop.handle(cmd("stop-stateful-instance",
                 "{\"envId\":\"env-1\",\"instanceId\":\"docling\"}")).succeeded());
 
-        // Exec + Logs redaction and platform guards (SH-004 / SH-032).
+        // Exec and logs redaction and platform guards.
         StatefulInstanceExecCommandHandler execHandler = new StatefulInstanceExecCommandHandler(mapper, manager, cli);
         execHandler.setChannelProperties(ch);
         StatefulInstanceLogsCommandHandler logsHandler = new StatefulInstanceLogsCommandHandler(mapper, manager, cli);

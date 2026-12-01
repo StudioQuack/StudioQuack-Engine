@@ -119,6 +119,12 @@ public class SqsChannelBootstrap {
     @Value("${sqs.overlay.legacy-jobs-endpoint.enabled:false}")
     private boolean legacyJobsEndpointEnabled;
 
+    @Value("${sqs.secrets.require-custody:true}")
+    private boolean requireSecretCustody = true;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ObjectProvider<com.studioquack.sqs.docling.DoclingContainer> doclingContainer;
+
     private volatile HeartbeatClient heartbeatClient;
     private volatile ExecChannelClient execChannelClient;
     private volatile NetHandshakeClient handshakeClient;
@@ -305,7 +311,8 @@ public class SqsChannelBootstrap {
                 new BackendBaseResolver(environmentBase, props.getNet().getOutboundFailureThreshold());
         this.resolver = resolver;
         outboundBaseHolder.bind(resolver);
-        KemIkmStore kemStore = KemIkmStore.under(Path.of(props.getDataDir()), kemIkmCustody());
+        KemIkmStore kemStore = KemIkmStore.under(
+                Path.of(props.getDataDir()), kemIkmCustody(), requireSecretCustody);
         byte[] persistedIkm = kemStore.load().orElse(null);
         if (persistedIkm != null) {
             props.installChannelCredential(
@@ -716,8 +723,12 @@ public class SqsChannelBootstrap {
             DaemonFileCustody custody = fileCustody == null ? null : fileCustody.getIfAvailable();
             ListenerKeyStore keys = ListenerKeyStore.loadOrCreate(
                     Path.of(props.getDataDir()), props.getEnvId(),
-                    custody == null ? null : custody.netListenerKey());
+                    custody == null ? null : custody.netListenerKey(),
+                    requireSecretCustody);
             this.listenerKeys = keys;
+            if (meshPeerHttp != null) {
+                meshPeerHttp.installListenerKeys(keys);
+            }
             NetHandshakeClient hs = new NetHandshakeClient(
                     environmentBase, props.getEnvId(), props.getBearer(),
                     httpClients, mapper, agent, keys, meshIdentity, grantedPeerDirectory,
@@ -1327,6 +1338,10 @@ public class SqsChannelBootstrap {
             OverlayPeerListener listener = new OverlayPeerListener(
                     bindHost, overlayExecutePort, peerExecute, meshPeerAuthenticator(),
                     aiModelProviderProxy, mapper, ssl);
+            listener.setOverlayPeerDirectory(overlayPeerDirectory);
+            if (doclingContainer != null) {
+                listener.setDoclingContainer(doclingContainer);
+            }
             listener.start();
             this.overlayPeerListener = listener;
             log.info("channel/overlay: peer listener started bind={} port={} (mesh HTTPS inside the tunnel)",
@@ -1533,7 +1548,7 @@ public class SqsChannelBootstrap {
         }
 
         // Taking it down here made every daemon restart a network event: the node flapped
-        // in headscale, peers lost this engine mid-call, and the relaunched daemon raced the agent
+        // in the mesh coordinator, peers lost this engine mid-call, and the relaunched daemon raced the agent
         // coming back ("wg-not-up" at boot — the source of the Online-but-Unreachable restarts).
         // Uninstall keeps its explicit teardown (the side-car's mesh logout). A stopped daemon
         // leaves nothing listening on the overlay IP, so the standing tunnel exposes no new surface.

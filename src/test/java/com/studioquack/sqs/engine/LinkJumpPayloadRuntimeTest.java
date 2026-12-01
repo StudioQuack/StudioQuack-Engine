@@ -25,7 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Runtime proof for the link throw/catch data contract (deep-audit C3): a
+ * Runtime proof for the link throw/catch data contract: a
  * {@code link.intermediate.throw.event} carries an {@code end} execution listener that reads the
  * throw's DuckTape-mapped {@code link} IN {@code payload} and fans the paired catch's
  * template-promised {@code link_payload} OUT envelope ({@code name}, {@code payload}) out to the

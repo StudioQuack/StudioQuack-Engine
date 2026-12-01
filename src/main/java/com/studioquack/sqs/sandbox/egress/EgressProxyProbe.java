@@ -97,7 +97,7 @@ public class EgressProxyProbe {
         this.unreachableSkips = !configured || meterRegistry == null ? null
                 : Counter.builder(UNREACHABLE_METRIC)
                         .description("Sandbox dispatches that skipped egress-proxy injection "
-                                + "because the configured proxy was unreachable (D67 degrade)")
+                                + "because the configured proxy was unreachable")
                         .register(meterRegistry);
         if (!configured) {
             this.host = null;

@@ -63,6 +63,15 @@ public class HelperExecuteService {
     public static final String PEER_ORIGINATED_KEY = "__sq_peer_originated";
     public static final String ERROR_PEER_TLS_NOT_READY = "PeerTlsNotReady";
     static final int MAX_PEER_RESPONSE_BYTES = 32 * 1024 * 1024;
+    /** Nested {@code studioquack.execute()} calls stop at this depth. */
+    static final int MAX_SUB_PI_DEPTH = 16;
+    public static final String EXECUTE_DEPTH_HEADER = "X-SQ-Execute-Depth";
+    static final String EXECUTE_DEPTH_KEY = "__sqExecuteDepth";
+    private static final long DEFAULT_SUB_PI_WAIT_MS = java.util.concurrent.TimeUnit.MINUTES.toMillis(15);
+    private static final ThreadLocal<Integer> INBOUND_EXECUTE_DEPTH = new ThreadLocal<>();
+    /** Child run id → depth, so a later dispatch thread sees the depth Jackson dropped. */
+    private final java.util.concurrent.ConcurrentHashMap<String, Integer> depthByRun =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     private final ObjectMapper mapper;
     private final SqsEngine sqsEngine;
@@ -114,6 +123,15 @@ public class HelperExecuteService {
      */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private HelperPartialEventBus partialBus;
+
+    /**
+     * Air-gapped script transforms for function-port request/response legs.
+     * Looked up on use so this service does not construct the sandbox while the
+     * helper router is still being created.
+     */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.beans.factory.ObjectProvider<
+            com.studioquack.sqs.execution.transform.EdgeTransformPreStep> edgeTransformPreStep;
 
     /**
      * Cancels a child run whose caller is gone (its sandbox, and through the helper revoke, any
@@ -216,6 +234,7 @@ public class HelperExecuteService {
         logExecute(portValue, "helper-execute.input job={} port={} {}",
                 job.id(), portValue, describePayload(payload));
 
+        nextExecuteDepth(ec);
         List<Object> results = new ArrayList<>();
         for (ConnectionDetail detail : details) {
             Object txPayload = applyRequestTransforms(ec, portValue, payload);
@@ -272,6 +291,7 @@ public class HelperExecuteService {
         // executeLocalStream, so a function-port call that failed before dispatch left no trace.
         logExecute(portValue, "helper-execute.stream.start job={} port={} details={} crossEnv={} {}",
                 job.id(), portValue, details.size(), crossEnv, describePayload(payload));
+        nextExecuteDepth(ec);
         List<Object> results = new ArrayList<>();
         for (ConnectionDetail detail : details) {
             Object txPayload = applyRequestTransforms(ec, portValue, payload);
@@ -335,6 +355,9 @@ public class HelperExecuteService {
         String callerNodeId = str(srcEc.get("currentNodeId"));
         recordSubPiInvocationSafely(parentWfeId, childWfeId, callerNodeId, targetNodeId);
         Map<String, Object> childEcMap = buildExecuteEc(srcEc, detail, portValue, payload, str(srcEc.get("envId")));
+        int childDepth = nextExecuteDepth(srcEc);
+        depthByRun.put(childWfeId, childDepth);
+        childEcMap.put(EXECUTE_DEPTH_KEY, childDepth);
         ExecutionContext childCtx = mapper.convertValue(childEcMap, ExecutionContext.class);
         childCtx.setWorkflowExecutionId(childWfeId);
         childCtx.createCurrentNode();
@@ -398,14 +421,15 @@ public class HelperExecuteService {
      */
     private Map<String, Object> awaitSubPi(CompletableFuture<Map<String, Object>> completion,
                                            HelperJob parent, String childWfeId) throws Exception {
+        long waitMs = subPiDeadlineMs(parent);
         if (parent == null) {
-            return completion.get();
+            return awaitSubPiDeadline(completion, childWfeId, waitMs);
         }
         Runnable callerGone = () -> completion.completeExceptionally(new CancellationException(
                 "the calling node ended before sub-process " + childWfeId + " finished"));
         parent.onRevoke(callerGone);
         try {
-            return completion.get();
+            return awaitSubPiDeadline(completion, childWfeId, waitMs);
         } catch (CancellationException | ExecutionException e) {
             if (parent.revoked()) {
                 cancelOrphanedChild(childWfeId);
@@ -414,6 +438,85 @@ public class HelperExecuteService {
         } finally {
             parent.removeRevokeListener(callerGone);
         }
+    }
+
+    private Map<String, Object> awaitSubPiDeadline(CompletableFuture<Map<String, Object>> completion,
+                                                   String childWfeId, long waitMs) throws Exception {
+        try {
+            return completion.get(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException timedOut) {
+            completion.completeExceptionally(timedOut);
+            cancelOrphanedChild(childWfeId);
+            throw new IllegalStateException("sub-process deadline exceeded", timedOut);
+        }
+    }
+
+    private static long subPiDeadlineMs(HelperJob parent) {
+        if (parent != null && parent.limits() != null) {
+            Object raw = parent.limits().get("timeoutMs");
+            if (raw == null) {
+                raw = parent.limits().get("wallMs");
+            }
+            if (raw instanceof Number n && n.longValue() > 0) {
+                return n.longValue();
+            }
+            if (raw != null) {
+                try {
+                    long parsed = Long.parseLong(String.valueOf(raw).trim());
+                    if (parsed > 0) {
+                        return parsed;
+                    }
+                } catch (NumberFormatException ignored) {
+                    // fall through to the default deadline
+                }
+            }
+        }
+        return DEFAULT_SUB_PI_WAIT_MS;
+    }
+
+    /** Listener binds the inbound {@code X-SQ-Execute-Depth} value for {@link #executeForPeer}. */
+    public static void bindInboundExecuteDepth(int depth) {
+        INBOUND_EXECUTE_DEPTH.set(Math.max(0, depth));
+    }
+
+    public static void clearInboundExecuteDepth() {
+        INBOUND_EXECUTE_DEPTH.remove();
+    }
+
+    private int currentExecuteDepth(Map<String, Object> ec) {
+        Integer bound = INBOUND_EXECUTE_DEPTH.get();
+        if (bound != null) {
+            return bound;
+        }
+        if (ec != null) {
+            String wfe = str(ec.get("workflowExecutionId"));
+            if (!wfe.isBlank()) {
+                Integer recorded = depthByRun.get(wfe);
+                if (recorded != null) {
+                    return recorded;
+                }
+            }
+            Object raw = ec.get(EXECUTE_DEPTH_KEY);
+            if (raw instanceof Number n) {
+                return Math.max(0, n.intValue());
+            }
+            if (raw != null) {
+                try {
+                    return Math.max(0, Integer.parseInt(String.valueOf(raw).trim()));
+                } catch (NumberFormatException ignored) {
+                    return 0;
+                }
+            }
+        }
+        return 0;
+    }
+
+    private int nextExecuteDepth(Map<String, Object> ec) {
+        int next = currentExecuteDepth(ec) + 1;
+        if (next > MAX_SUB_PI_DEPTH) {
+            throw new IllegalStateException("sub-process depth exceeded " + MAX_SUB_PI_DEPTH);
+        }
+        return next;
     }
 
     /**
@@ -460,6 +563,9 @@ public class HelperExecuteService {
         logExecute(portValue, "helper-execute.stream starting sub-pi bpmn={} targetNode={} child={}",
                 bpmnProcessId, targetNodeId, childWfeId);
         Map<String, Object> childEcMap = buildExecuteEc(srcEc, detail, portValue, payload, str(srcEc.get("envId")));
+        int childDepth = nextExecuteDepth(srcEc);
+        depthByRun.put(childWfeId, childDepth);
+        childEcMap.put(EXECUTE_DEPTH_KEY, childDepth);
         ExecutionContext childCtx = mapper.convertValue(childEcMap, ExecutionContext.class);
         childCtx.setWorkflowExecutionId(childWfeId);
         childCtx.createCurrentNode();
@@ -541,7 +647,9 @@ public class HelperExecuteService {
             throw new CrossEnvCallException(ERROR_PEER_TLS_NOT_READY,
                     "cross-env execute to " + targetEnvId + " refused: mesh TLS CA is not yet initialized");
         }
+        int childDepth = nextExecuteDepth(srcEc);
         Map<String, Object> childEc = buildPeerOutboundEc(srcEc, detail, portValue, payload, targetEnvId);
+        childEc.put(EXECUTE_DEPTH_KEY, childDepth);
         HttpClient http = peerHttp(targetEnvId);
         String baseUrl = peerScheme() + "://" + OverlayAddresses.formatHostPort(address, overlayExecutePort);
         String url = baseUrl + "/sqs/v1/overlay/execute";
@@ -557,7 +665,7 @@ public class HelperExecuteService {
             body.put("portValue", portValue);
             body.put("payload", payload);
             String bodyJson = mapper.writeValueAsString(body);
-            HttpResponse<String> response = awaitPeer(http, peerExecuteRequest(url, meshToken, bodyJson, callId), parent, cancelOnPeer);
+            HttpResponse<String> response = awaitPeer(http, peerExecuteRequest(url, meshToken, bodyJson, callId, childDepth), parent, cancelOnPeer);
             if (response.statusCode() == 401 && refreshMeshIdentity()) {
                 // The callee authenticates BEFORE parsing the body or touching execution
                 // (MeshPeerAuthenticator), so a 401 means nothing ran on the peer — one retry
@@ -566,7 +674,7 @@ public class HelperExecuteService {
                 if (fresh != null && !fresh.equals(meshToken)) {
                     log.info("helper-execute.cross-env: peer {} refused the mesh token (401) — "
                             + "re-handshook; retrying once with the fresh identity", targetEnvId);
-                    response = awaitPeer(http, peerExecuteRequest(url, fresh, bodyJson, callId), parent, cancelOnPeer);
+                    response = awaitPeer(http, peerExecuteRequest(url, fresh, bodyJson, callId, childDepth), parent, cancelOnPeer);
                 }
             }
             if (response.statusCode() == 401) {
@@ -738,11 +846,12 @@ public class HelperExecuteService {
     }
 
     /** One cross-env execute request against the peer's overlay endpoint with {@code token}. */
-    private HttpRequest peerExecuteRequest(String url, String token, String bodyJson, String callId) {
+    private HttpRequest peerExecuteRequest(String url, String token, String bodyJson, String callId, int depth) {
         return HttpRequest.newBuilder(URI.create(url))
                 .header("Content-Type", "application/json")
                 .header("Authorization", "Bearer " + token)
                 .header(com.studioquack.sqs.channel.overlay.PeerCallRegistry.CALL_ID_HEADER, callId)
+                .header(EXECUTE_DEPTH_HEADER, Integer.toString(depth))
                 .POST(HttpRequest.BodyPublishers.ofString(bodyJson))
                 .build();
     }
@@ -868,7 +977,12 @@ public class HelperExecuteService {
         }
         inboundItem.put("value", payload);
 
+        int inboundDepth = currentExecuteDepth(executionContext);
+        if (inboundDepth > MAX_SUB_PI_DEPTH) {
+            throw new IllegalStateException("sub-process depth exceeded " + MAX_SUB_PI_DEPTH);
+        }
         Map<String, Object> localEc = new LinkedHashMap<>();
+        localEc.put(EXECUTE_DEPTH_KEY, inboundDepth);
         localEc.put("workflowId", workflowId);
         localEc.put("envId", localEnvId);
         localEc.put("currentNodeId", targetNodeId);
@@ -877,6 +991,7 @@ public class HelperExecuteService {
         localEc.put("peerOriginated", Boolean.TRUE);
 
         String childWfeId = UUID.randomUUID().toString();
+        depthByRun.put(childWfeId, inboundDepth);
         ExecutionContext childCtx = mapper.convertValue(localEc, ExecutionContext.class);
         childCtx.setWorkflowExecutionId(childWfeId);
         childCtx.setWorkflowId(workflowId);
@@ -1020,7 +1135,7 @@ public class HelperExecuteService {
             return payload;
         }
         TransformDirectiveApplier.ValueResult vr = transformApplier.applyToValue(transforms.getRequest(), payload);
-        return vr.value();
+        return finishScriptTransforms(vr, str(ec.get("currentNodeId")));
     }
 
     private Object applyResponseTransforms(Map<String, Object> ec, String portValue, Object raw) {
@@ -1029,7 +1144,19 @@ public class HelperExecuteService {
             return raw;
         }
         TransformDirectiveApplier.ValueResult vr = transformApplier.applyToValue(transforms.getResponse(), raw);
-        return vr.value();
+        return finishScriptTransforms(vr, str(ec.get("currentNodeId")));
+    }
+
+    private Object finishScriptTransforms(TransformDirectiveApplier.ValueResult vr, String nodeId) {
+        if (vr.pending() == null || vr.pending().isEmpty()) {
+            return vr.value();
+        }
+        com.studioquack.sqs.execution.transform.EdgeTransformPreStep step =
+                edgeTransformPreStep == null ? null : edgeTransformPreStep.getIfAvailable();
+        if (step == null) {
+            throw new IllegalStateException("script transform pending but the transform sandbox is unavailable");
+        }
+        return step.applyPendingValue(vr.value(), vr.pending(), nodeId);
     }
 
     private FunctionPortTransformsDto lookupTransforms(Map<String, Object> ec, String portValue) {

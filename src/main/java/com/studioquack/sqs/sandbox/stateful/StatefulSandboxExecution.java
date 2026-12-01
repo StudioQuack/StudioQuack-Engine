@@ -68,6 +68,11 @@ public class StatefulSandboxExecution {
     private final ConcurrentHashMap<String, ConcurrentHashMap<String, AtomicInteger>> inFlightRunsByInstance =
             new ConcurrentHashMap<>();
 
+    /** Concurrent instance-gate bypasses allowed for re-entrant sub-process dispatches. */
+    static final int MAX_REENTRANT_BYPASSES = 16;
+
+    private final ConcurrentHashMap<String, AtomicInteger> reentrantBypasses = new ConcurrentHashMap<>();
+
     /** One fair semaphore plus the permit count it was created with. */
     private record InstanceGate(Semaphore lock, int permits) {}
 
@@ -114,10 +119,23 @@ public class StatefulSandboxExecution {
                 jobRunId == null ? null : inFlightRunsByInstance.get(instance.instanceId());
         Set<String> inFlight = inFlightMap == null ? null : inFlightMap.keySet();
         if (inFlight != null && !inFlight.isEmpty() && subProcessRegistry.hasAncestorIn(jobRunId, inFlight)) {
-            log.info("[SQ-6] stateful.dispatch job={} node={} instance={} — re-entrant sub-PI "
-                            + "dispatch (ancestor run in flight on this instance); bypassing the FIFO",
-                    job.jobId(), job.currentNodeId(), instance.instanceId());
-            return executeQueued(job, instance);
+            AtomicInteger bypasses = reentrantBypasses.computeIfAbsent(
+                    instance.instanceId(), k -> new AtomicInteger());
+            if (bypasses.incrementAndGet() > MAX_REENTRANT_BYPASSES) {
+                bypasses.decrementAndGet();
+                return SandboxJobResponse.failure(-1, "", "", Map.of(), "SANDBOX_OVERLOADED",
+                        "stateful instance re-entrant dispatch cap (" + MAX_REENTRANT_BYPASSES
+                                + ") reached for instance=" + instance.instanceId(),
+                        0L, instance.containerId(), SandboxJobResponse.FailureKind.INFRA);
+            }
+            try {
+                log.info("stateful.dispatch job={} node={} instance={} — re-entrant sub-PI "
+                                + "dispatch (ancestor run in flight on this instance); bypassing the FIFO",
+                        job.jobId(), job.currentNodeId(), instance.instanceId());
+                return executeQueued(job, instance);
+            } finally {
+                bypasses.decrementAndGet();
+            }
         }
         int permits = permitsFor(instance);
         InstanceGate gate = instanceLocks.compute(instance.instanceId(), (k, existing) -> {
@@ -269,7 +287,7 @@ public class StatefulSandboxExecution {
             String helperSocket = brokerUp ? HelperBroker.SOCKET_PATH : null;
             if (!brokerUp && usesHelperCallbacks(job)) {
                 // Naming the real cause beats letting the script report "couldn't connect".
-                log.warn("[SQ-6] stateful.dispatch job={} instance={} — helper broker still down after a"
+                log.warn("stateful.dispatch job={} instance={} — helper broker still down after a"
                                 + " restart; refusing a dispatch that needs helper callbacks",
                         job.jobId(), target.instanceId());
                 return SandboxJobResponse.failure(-1, "",
@@ -279,7 +297,7 @@ public class StatefulSandboxExecution {
                         target.containerId(), SandboxJobResponse.FailureKind.CONTAINER);
             }
             if (!brokerUp) {
-                log.warn("[SQ-6] stateful.dispatch job={} instance={} — helper broker not alive; "
+                log.warn("stateful.dispatch job={} instance={} — helper broker not alive; "
                                 + "dispatch runs without helper callbacks (studioquack.execute/llm/connect)",
                         job.jobId(), target.instanceId());
             }
@@ -372,7 +390,7 @@ public class StatefulSandboxExecution {
      * (platform-managed instances such as Docling) and it is still up.
      */
     private Recycled recycleForDeadBroker(SandboxJobRequest job, StatefulInstance instance) {
-        log.warn("[SQ-6] stateful.dispatch job={} instance={} — helper broker is dead; restarting the"
+        log.warn("stateful.dispatch job={} instance={} — helper broker is dead; restarting the"
                         + " instance to restore studioquack.execute/llm/connect",
                 job.jobId(), instance.instanceId());
         String failure = null;
@@ -384,7 +402,7 @@ public class StatefulSandboxExecution {
                         : "restart status=" + r.status();
             }
         } catch (Exception e) {
-            log.warn("[SQ-6] stateful.dispatch job={} instance={} — broker restart failed: {}",
+            log.warn("stateful.dispatch job={} instance={} — broker restart failed: {}",
                     job.jobId(), instance.instanceId(), e.toString());
             failure = e.toString();
         }
@@ -484,7 +502,18 @@ public class StatefulSandboxExecution {
         if (job.bespokeDir() != null && !job.bespokeDir().isBlank()) {
             req.put("bespokeDir", job.bespokeDir());
         }
-        req.put("executionContext", job.executionContext());
+        req.put("jobMode", job.jobMode() == null || job.jobMode().isBlank() ? "user" : job.jobMode());
+        String nodeId = job.currentNodeId();
+        Object projected = com.studioquack.sqs.sandbox.helperchan.NodeScopedHelperContext.project(
+                job.executionContext());
+        if (nodeId != null && !nodeId.isBlank() && projected instanceof Map<?, ?> projectedMap
+                && !projectedMap.containsKey("currentNodeId")) {
+            Map<String, Object> withNode = new LinkedHashMap<>();
+            projectedMap.forEach((k, v) -> withNode.put(String.valueOf(k), v));
+            withNode.put("currentNodeId", nodeId);
+            projected = withNode;
+        }
+        req.put("executionContext", projected);
         req.put("inputVariables", job.inputVariables());
         if (job.executionContext() != null) {
             Object mode = job.executionContext().get("invocationMode");
@@ -533,7 +562,7 @@ public class StatefulSandboxExecution {
         // Data-flow checkpoint (shape only): the launcher stdout IS the result transport, so its
         // byte count + the parsed port keys are the two facts that decide whether the caller sees
         // the node's outputs. An empty parsedPorts on a non-blank stdout is the truncation tell.
-        log.info("[SQ-6] stateful.result job={} node={} exit={} stdoutBytes={} parsedPorts={}",
+        log.info("stateful.result job={} node={} exit={} stdoutBytes={} parsedPorts={}",
                 job.jobId(), job.currentNodeId(), outcome.exitCode(),
                 rawStdout == null ? -1 : rawStdout.length(), outputs.keySet());
         if (outcome.exitCode() == 0 && !outcome.timedOut() && outputs.isEmpty() && webhookOutcome == null
@@ -557,7 +586,7 @@ public class StatefulSandboxExecution {
                 // A successful app that answers non-JSON violates the stateful reply contract
                 // (reply keys = output ports). Keep the soft empty-outputs behaviour for BYO
                 // compatibility, but name it once so it is never a silent drop again.
-                log.warn("[SQ-6] stateful.result job={} node={} — app response is not a JSON "
+                log.warn("stateful.result job={} node={} — app response is not a JSON "
                                 + "port-map ({} bytes); outputs treated as empty",
                         job.jobId(), job.currentNodeId(), rawStdout.length());
             }

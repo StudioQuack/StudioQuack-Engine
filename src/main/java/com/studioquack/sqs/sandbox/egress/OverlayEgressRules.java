@@ -148,7 +148,18 @@ public final class OverlayEgressRules {
      * the skeleton (host-egress MASQUERADE + local fail-closed), then add this network's
      * daemon-listener denies and overlay-iface hairpin DROP.
      */
+    /**
+     * Resolved proxy the forward chain may reach when proxy fail-closed is on.
+     * {@code null} keeps the broad host-egress accept.
+     */
+    public record ProxyPin(List<String> addresses, int port, List<String> dnsServers) {
+    }
+
     public static List<List<String>> reconcileCommands(NetworkPlan first, List<SandboxNet> nets) {
+        return reconcileCommands(first, nets, null);
+    }
+
+    public static List<List<String>> reconcileCommands(NetworkPlan first, List<SandboxNet> nets, ProxyPin proxy) {
         Objects.requireNonNull(first, "first");
         List<List<String>> out = new ArrayList<>();
 
@@ -196,8 +207,7 @@ public final class OverlayEgressRules {
         appendLocalDenies(out);
         // Hairpin deny (per-network -o overlay DROP) then host-egress ACCEPT.
         out.add(List.of("iptables", "-A", CHAIN_FWD, "-j", CHAIN_OUT));
-        out.add(List.of("iptables", "-A", CHAIN_FWD,
-                "-m", "comment", "--comment", "sq-host-egress", "-j", "ACCEPT"));
+        appendInternetAccept(out, proxy);
         out.add(List.of("iptables", "-A", CHAIN_FWD,
                 "-m", "comment", "--comment", "sq-sbx-fail-closed", "-j", "DROP"));
 
@@ -443,6 +453,39 @@ public final class OverlayEgressRules {
         return List.copyOf(out);
     }
 
+    private static void appendInternetAccept(List<List<String>> out, ProxyPin proxy) {
+        if (proxy == null || proxy.addresses() == null || proxy.addresses().isEmpty()) {
+            out.add(List.of("iptables", "-A", CHAIN_FWD,
+                    "-m", "comment", "--comment", "sq-host-egress", "-j", "ACCEPT"));
+            return;
+        }
+        String port = Integer.toString(proxy.port() > 0 ? proxy.port() : 80);
+        boolean accepted = false;
+        for (String ip : proxy.addresses()) {
+            if (ip == null || ip.isBlank() || ip.indexOf(':') >= 0) {
+                continue;
+            }
+            accepted = true;
+            out.add(List.of("iptables", "-A", CHAIN_FWD, "-d", ip, "-p", "tcp", "--dport", port,
+                    "-m", "comment", "--comment", "sq-host-egress-proxy", "-j", "ACCEPT"));
+        }
+        if (proxy.dnsServers() != null) {
+            for (String dns : proxy.dnsServers()) {
+                if (dns == null || dns.isBlank() || dns.indexOf(':') >= 0) {
+                    continue;
+                }
+                out.add(List.of("iptables", "-A", CHAIN_FWD, "-d", dns, "-p", "udp", "--dport", "53",
+                        "-m", "comment", "--comment", "sq-host-egress-dns", "-j", "ACCEPT"));
+                out.add(List.of("iptables", "-A", CHAIN_FWD, "-d", dns, "-p", "tcp", "--dport", "53",
+                        "-m", "comment", "--comment", "sq-host-egress-dns", "-j", "ACCEPT"));
+            }
+        }
+        if (!accepted) {
+            // No resolved IPv4 proxy: do not fall open to a broad accept.
+            return;
+        }
+    }
+
     private static void appendLocalDenies(List<List<String>> out) {
         out.add(List.of("iptables", "-A", CHAIN_FWD, "-d", "127.0.0.0/8", "-j", "DROP"));
         out.add(List.of("iptables", "-A", CHAIN_FWD, "-d", "169.254.0.0/16", "-j", "DROP"));
@@ -452,6 +495,8 @@ public final class OverlayEgressRules {
         out.add(List.of("iptables", "-A", CHAIN_FWD, "-d", "224.0.0.0/4", "-j", "DROP"));
         out.add(List.of("iptables", "-A", CHAIN_FWD, "-d", "240.0.0.0/4", "-j", "DROP"));
         out.add(List.of("iptables", "-A", CHAIN_FWD, "-d", "10.0.0.0/8", "-j", "DROP"));
+        out.add(List.of("iptables", "-A", CHAIN_FWD, "-d", "168.63.129.16/32", "-j", "DROP"));
+        out.add(List.of("iptables", "-A", CHAIN_FWD, "-d", "198.18.0.0/15", "-j", "DROP"));
     }
 
     private static void createOrFlushFilter(List<List<String>> out, String chain) {

@@ -1,5 +1,5 @@
 {
-  "_comment": "RN-05 SQS seccomp baseline (ported from the Go daemon supervisor/seccomp_baseline.json). NOTE: `--security-opt seccomp=<path>` REPLACES the container runtime's default profile (the OCI spec carries exactly one seccomp filter — there is no stacking), so this file IS the whole filter: ALLOW by default with a hand-curated ERRNO deny-list of high-risk syscalls (kernel module loading, mount changes, reboot, ptrace, io_uring, etc.) so a sandbox escape via a kernel CVE has fewer levers. Because the default profile is displaced, every dangerous syscall the runtime default would have blocked must live on this deny-list — when in doubt, ADD here.",
+  "_comment": "Seccomp baseline. `--security-opt seccomp=<path>` REPLACES the container runtime's default profile (the OCI spec carries exactly one seccomp filter — there is no stacking), so this file IS the whole filter: ALLOW by default with an ERRNO deny-list of high-risk syscalls (kernel module loading, mount changes, reboot, ptrace, io_uring, namespace creation). Because the default profile is displaced, every dangerous syscall the runtime default would have blocked must live on this deny-list — when in doubt, ADD here. clone without namespace flag bits stays allowed so threads can still be created; clone3 returns ENOSYS so libc falls back to clone.",
   "defaultAction": "SCMP_ACT_ALLOW",
   "architectures": [
     "SCMP_ARCH_X86_64",
@@ -57,6 +57,7 @@
         "stime",
         "swapoff",
         "swapon",
+        "syslog",
         "sysfs",
         "umount",
         "umount2",
@@ -78,6 +79,61 @@
       "action": "SCMP_ACT_ERRNO",
       "errnoRet": 1,
       "comment": "Deny operations a sandbox script has no business performing. Rejected with EPERM so glibc-style fallbacks behave gracefully."
+    },
+    {
+      "names": ["clone3"],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 38,
+      "comment": "ENOSYS: libc falls back to clone. The struct clone_args pointer cannot be filtered, so clone3 is unconditional."
+    },
+    {
+      "names": ["clone"],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 1,
+      "args": [{ "index": 0, "value": 131072, "valueTwo": 131072, "op": "SCMP_CMP_MASKED_EQ" }],
+      "comment": "EPERM when CLONE_NEWNS (bit of 0x7e020000) is set. Argument 0 is the flags register on every architecture listed above. clone without these bits, including CLONE_THREAD, stays allowed."
+    },
+    {
+      "names": ["clone"],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 1,
+      "args": [{ "index": 0, "value": 33554432, "valueTwo": 33554432, "op": "SCMP_CMP_MASKED_EQ" }],
+      "comment": "EPERM when CLONE_NEWCGROUP is set."
+    },
+    {
+      "names": ["clone"],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 1,
+      "args": [{ "index": 0, "value": 67108864, "valueTwo": 67108864, "op": "SCMP_CMP_MASKED_EQ" }],
+      "comment": "EPERM when CLONE_NEWUTS is set."
+    },
+    {
+      "names": ["clone"],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 1,
+      "args": [{ "index": 0, "value": 134217728, "valueTwo": 134217728, "op": "SCMP_CMP_MASKED_EQ" }],
+      "comment": "EPERM when CLONE_NEWIPC is set."
+    },
+    {
+      "names": ["clone"],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 1,
+      "args": [{ "index": 0, "value": 268435456, "valueTwo": 268435456, "op": "SCMP_CMP_MASKED_EQ" }],
+      "comment": "EPERM when CLONE_NEWUSER is set."
+    },
+    {
+      "names": ["clone"],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 1,
+      "args": [{ "index": 0, "value": 536870912, "valueTwo": 536870912, "op": "SCMP_CMP_MASKED_EQ" }],
+      "comment": "EPERM when CLONE_NEWPID is set."
+    },
+    {
+      "names": ["clone"],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 1,
+      "args": [{ "index": 0, "value": 1073741824, "valueTwo": 1073741824, "op": "SCMP_CMP_MASKED_EQ" }],
+      "comment": "EPERM when CLONE_NEWNET is set. Together the clone rules match flags & 0x7e020000 != 0."
     }
   ]
 }

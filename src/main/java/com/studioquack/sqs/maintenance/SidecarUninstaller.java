@@ -255,9 +255,8 @@ public class SidecarUninstaller {
         b.append("# StudioQuack side-car uninstaller — detached teardown that OUTLIVES the daemon.\n");
         b.append("# Generated at runtime by SidecarUninstaller; it removes itself when done.\n");
         b.append("set -u\n");
-        // Common podman/homebrew locations so `command -v podman` works under the minimal
-        // LaunchAgent/systemd PATH the daemon may have inherited.
-        b.append("PATH=\"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}\"; export PATH\n\n");
+        // System directories first so uninstall tools are not shadowed by a user-writable prefix.
+        b.append("PATH=\"/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:${PATH:-}\"; export PATH\n\n");
 
         b.append("# Re-exec into a NEW SESSION so a launchd bootout / systemd stop of the daemon's job\n");
         b.append("# cannot take this teardown process down with it (that is why KeepAlive kept winning).\n");
@@ -343,7 +342,9 @@ public class SidecarUninstaller {
     private void appendNetTeardown(StringBuilder b, Plan plan) {
         b.append("# b') Tear down the mesh agent COMPLETELY (ALWAYS — a deleted engine must not leave\n");
         b.append("#     this host on StudioQuack's network). Operator CLI first, then root service.\n");
-        if (plan.netCli() == null || plan.netCli().isBlank()) {
+        if (plan.mac()) {
+            appendMacNetCli(b, plan);
+        } else if (plan.netCli() == null || plan.netCli().isBlank()) {
             b.append("# (no safe sq-net cli-path resolved — skipping CLI down/logout)\n");
         } else {
             String cli = shQuote(plan.netCli());
@@ -356,23 +357,13 @@ public class SidecarUninstaller {
             b.append("  echo \"side-car: sq-net CLI not found — continuing privileged agent removal\"\n");
             b.append("fi\n");
         }
-        b.append("if [ \"$(id -u)\" -eq 0 ]; then NETSUDO=\"\"\n");
-        b.append("elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then NETSUDO=\"sudo -n\"\n");
+        b.append("if [ \"$(/usr/bin/id -u)\" -eq 0 ]; then NETSUDO=\"\"\n");
+        b.append("elif [ -x /usr/bin/sudo ] && /usr/bin/sudo -n true >/dev/null 2>&1; then NETSUDO=\"/usr/bin/sudo -n\"\n");
         b.append("else NETSUDO=\"\"; echo \"side-car: no root/sudo -n — cannot unregister root sq-net-agent\"\n");
         b.append("fi\n");
-        b.append("net_root() { if [ -n \"$NETSUDO\" ]; then $NETSUDO \"$@\"; elif [ \"$(id -u)\" -eq 0 ]; then \"$@\"; else return 0; fi; }\n");
+        b.append("net_root() { if [ -n \"$NETSUDO\" ]; then $NETSUDO \"$@\"; elif [ \"$(/usr/bin/id -u)\" -eq 0 ]; then \"$@\"; else return 0; fi; }\n");
         if (plan.mac()) {
-            b.append("net_root launchctl bootout system/com.studioquack.sq-net-agent >/dev/null 2>&1 || true\n");
-            b.append("if [ -x /usr/local/bin/sq-net-agent ]; then\n");
-            b.append("  net_root /usr/local/bin/sq-net-agent uninstall-system-daemon >/dev/null 2>&1 || true\n");
-            b.append("fi\n");
-            b.append("net_root rm -f /Library/LaunchDaemons/com.studioquack.sq-net-agent.plist\n");
-            b.append("net_root rm -f /etc/sudoers.d/studioquack-wg\n");
-            b.append("net_root rm -rf /var/lib/sq-net-agent /var/run/sq-net-agent \\\n");
-            b.append("  /Library/StudioQuack/net-agent /Library/Logs/StudioQuack/sq-net-agent.log \\\n");
-            b.append("  /Library/StudioQuack/sq-net-agent.state\n");
-            b.append("net_root rm -f /usr/local/bin/sq-net /usr/local/bin/sq-net-agent\n");
-            b.append("net_root rmdir /Library/Logs/StudioQuack /Library/StudioQuack >/dev/null 2>&1 || true\n");
+            appendMacNetAgentRemoval(b);
         } else {
             b.append("if command -v systemctl >/dev/null 2>&1; then\n");
             b.append("  net_root systemctl disable --now sq-net-agent >/dev/null 2>&1 || true\n");
@@ -387,6 +378,69 @@ public class SidecarUninstaller {
             b.append("net_root rm -f /usr/local/sbin/sq-net-agent /usr/local/bin/sq-net /usr/local/bin/sq-net-agent\n");
         }
         b.append("echo \"side-car: sq-net-agent service and key material removed\"\n\n");
+    }
+
+    /**
+     * Library prefix wins over {@code /usr/local/bin}. A legacy CLI symlink is used only when the
+     * library binary is absent. The agent binary is never selected here.
+     */
+    private void appendMacNetCli(StringBuilder b, Plan plan) {
+        b.append("if [ -x /Library/StudioQuack/bin/sq-net ]; then\n");
+        b.append("  NETCLI='/Library/StudioQuack/bin/sq-net'\n");
+        b.append("elif [ -x /usr/local/bin/sq-net ]; then\n");
+        b.append("  NETCLI='/usr/local/bin/sq-net'\n");
+        if (isAcceptableConfiguredNetCli(plan.netCli())) {
+            b.append("elif [ -x ").append(shQuote(plan.netCli())).append(" ]; then\n");
+            b.append("  NETCLI=").append(shQuote(plan.netCli())).append("\n");
+        }
+        b.append("else\n");
+        b.append("  NETCLI=''\n");
+        b.append("fi\n");
+        b.append("if [ -n \"$NETCLI\" ]; then\n");
+        b.append("  \"$NETCLI\" down >/dev/null 2>&1 || true\n");
+        b.append("  \"$NETCLI\" logout >/dev/null 2>&1 || true\n");
+        b.append("  echo \"side-car: sq-net session torn down\"\n");
+        b.append("else\n");
+        b.append("  echo \"side-car: sq-net CLI not found — continuing privileged agent removal\"\n");
+        b.append("fi\n");
+    }
+
+    /** launchctl plus file removal. The agent binary is deleted, not executed. */
+    private static void appendMacNetAgentRemoval(StringBuilder b) {
+        b.append("if launchctl help 2>&1 | /usr/bin/grep -q bootout; then\n");
+        b.append("  net_root launchctl bootout system/com.studioquack.sq-net-agent >/dev/null 2>&1 || true\n");
+        b.append("else\n");
+        b.append("  net_root launchctl unload /Library/LaunchDaemons/com.studioquack.sq-net-agent.plist >/dev/null 2>&1 || true\n");
+        b.append("fi\n");
+        b.append("net_root rm -f /Library/LaunchDaemons/com.studioquack.sq-net-agent.plist\n");
+        b.append("net_root rm -f /etc/sudoers.d/studioquack-wg\n");
+        b.append("net_root rm -rf /var/lib/sq-net-agent /var/run/sq-net-agent \\\n");
+        b.append("  /Library/StudioQuack/net-agent /Library/Logs/StudioQuack/sq-net-agent.log \\\n");
+        b.append("  /Library/StudioQuack/sq-net-agent.state\n");
+        b.append("if [ -e /Library/StudioQuack/bin/sq-net-agent ] || [ -L /Library/StudioQuack/bin/sq-net-agent ]; then\n");
+        b.append("  net_root rm -f /Library/StudioQuack/bin/sq-net-agent\n");
+        b.append("fi\n");
+        b.append("if [ -e /Library/StudioQuack/bin/sq-net ] || [ -L /Library/StudioQuack/bin/sq-net ]; then\n");
+        b.append("  net_root rm -f /Library/StudioQuack/bin/sq-net\n");
+        b.append("fi\n");
+        b.append("if [ -e /usr/local/bin/sq-net-agent ] || [ -L /usr/local/bin/sq-net-agent ]; then\n");
+        b.append("  net_root rm -f /usr/local/bin/sq-net-agent\n");
+        b.append("fi\n");
+        b.append("if [ -e /usr/local/bin/sq-net ] || [ -L /usr/local/bin/sq-net ]; then\n");
+        b.append("  net_root rm -f /usr/local/bin/sq-net\n");
+        b.append("fi\n");
+        b.append("net_root rmdir /Library/Logs/StudioQuack /Library/StudioQuack >/dev/null 2>&1 || true\n");
+    }
+
+    /** Absolute CLI paths only; never the user-writable agent binary. */
+    private static boolean isAcceptableConfiguredNetCli(String configured) {
+        if (configured == null || configured.isBlank() || !configured.startsWith("/")) {
+            return false;
+        }
+        if (configured.indexOf('\n') >= 0 || configured.indexOf(';') >= 0) {
+            return false;
+        }
+        return !configured.endsWith("/sq-net-agent");
     }
 
     /**
@@ -484,6 +538,9 @@ public class SidecarUninstaller {
     private static Spawner defaultSpawner() {
         return command -> {
             ProcessBuilder pb = new ProcessBuilder(command);
+            String inherited = pb.environment().get("PATH");
+            pb.environment().put("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"
+                    + (inherited == null || inherited.isBlank() ? "" : ":" + inherited));
             pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
             pb.redirectError(ProcessBuilder.Redirect.DISCARD);
             Process p = pb.start();

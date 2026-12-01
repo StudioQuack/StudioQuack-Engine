@@ -109,7 +109,7 @@ public class OciImageBlobStore {
                 // Best-effort cleanup of superseded legacy filename after atomic replacement.
             }
         }
-        log.info("[SQ-6] oci-blob stored ref={} path={} bytes={}", ref, target, n);
+        log.info("oci-blob stored ref={} path={} bytes={}", ref, target, n);
         return new StoredBlob(target, n);
     }
 

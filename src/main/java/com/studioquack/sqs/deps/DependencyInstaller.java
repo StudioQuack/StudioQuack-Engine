@@ -3,6 +3,7 @@ package com.studioquack.sqs.deps;
 import com.studioquack.sqs.sandbox.EgressPolicy;
 import com.studioquack.sqs.sandbox.SandboxLanguage;
 import com.studioquack.sqs.sandbox.egress.SandboxDns;
+import com.studioquack.sqs.sandbox.egress.SandboxEgressManager;
 import com.studioquack.sqs.sandbox.oci.CgroupCaps;
 import com.studioquack.sqs.sandbox.oci.SandboxHostBudget;
 import com.studioquack.sqs.sandbox.oci.SandboxNetworkEnsure;
@@ -14,6 +15,7 @@ import com.studioquack.sqs.sandbox.runtime.ContainerRuntime;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.lang.Nullable;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.core.env.Environment;
@@ -102,6 +104,14 @@ public class DependencyInstaller {
     /** One-shot guard for the on-disk cache discovery (runs once, after the channel is up). */
     private final AtomicBoolean discoveryDone = new AtomicBoolean(false);
 
+    /** Absent in unit tests: installs then keep their current behavior. */
+    private SandboxEgressManager egressManager;
+
+    private static final Set<String> PYTHON_STDLIB = Set.of(
+            "sys", "os", "json", "ssl", "urllib", "http", "encodings", "importlib", "pathlib",
+            "subprocess", "socket", "hashlib", "base64", "ctypes", "pickle", "site", "posix", "nt",
+            "__future__", "asyncio", "email", "xml", "html", "wsgiref", "venv");
+
     @Autowired
     public DependencyInstaller(DependencyManifestHolder holder,
                                DependencyStatusReporter reporter,
@@ -116,6 +126,12 @@ public class DependencyInstaller {
         this.installPids = SandboxHostBudget.pidsLimit(
                 environment.getProperty("sqs.sandbox.pids-limit", Integer.class, 1024));
         this.installDns = SandboxDns.parse(environment.getProperty(SandboxDns.CONFIG_KEY, ""));
+    }
+
+    /** When present, install containers wait until outbound network is allowed. */
+    @Autowired(required = false)
+    void setEgressManager(@Nullable SandboxEgressManager egressManager) {
+        this.egressManager = egressManager;
     }
 
     private static CliRunner.Result runCli(List<String> argv, Duration timeout, Map<String, String> env) {
@@ -188,7 +204,22 @@ public class DependencyInstaller {
                 present.add(key(e));
             }
         }
+        Set<String> before = new HashSet<>(installedKeys.keySet());
         installedKeys.keySet().retainAll(present);
+        Set<String> removed = new HashSet<>(before);
+        removed.removeAll(present);
+        Set<String> rebuilt = new HashSet<>();
+        for (String removedKey : removed) {
+            String bucket = languageBucket(removedKey);
+            if (bucket != null) {
+                rebuilt.add(bucket);
+            }
+        }
+        for (String bucket : rebuilt) {
+            // A removal or downgrade must drop the old files, not leave them beside the new tree.
+            rebuildLanguageBucket(bucket);
+            installedKeys.keySet().removeIf(k -> bucket.equals(languageBucket(k)));
+        }
         // Cancel: a dep removed from the manifest while its install is still running (the operator
         // clicked remove/cancel on an "installing" row) → force-kill its install container.
         for (String key : new HashSet<>(inFlightContainer.keySet())) {
@@ -244,6 +275,14 @@ public class DependencyInstaller {
                         "network egress is disabled for this environment (egress=none); cannot install "
                                 + entry.name());
                 return;
+            }
+            if (egressManager != null) {
+                var readiness = egressManager.readiness();
+                if (readiness == null || !readiness.internetAllowed()) {
+                    reporter.report(entry, STATE_FAILED, null, null, null,
+                            "dependency installation requires outbound network");
+                    return;
+                }
             }
 
             String lang = entry.language() == null ? "python" : entry.language().trim().toLowerCase(Locale.ROOT);
@@ -642,6 +681,8 @@ public class DependencyInstaller {
         argv.add("ALL");
         argv.add("--security-opt");
         argv.add("no-new-privileges");
+        argv.add("--user");
+        argv.add("65534:65534");
         argv.add("--read-only");
         argv.add("--tmpfs");
         argv.add("/tmp:rw,noexec,nosuid,size=256m");
@@ -689,7 +730,7 @@ public class DependencyInstaller {
         argv.add(containerName);
         appendInstallHardening(argv, env);
         argv.add("-v");
-        argv.add(targetHostDir + ":/target:rw");
+        argv.add(targetHostDir + ":/target:rw,nosuid,nodev");
         argv.add(image);
         argv.add("python");
         argv.add("-m");
@@ -699,6 +740,8 @@ public class DependencyInstaller {
         argv.add("--disable-pip-version-check");
         argv.add("--no-warn-script-location");
         argv.add("--prefer-binary");
+        argv.add("--only-binary");
+        argv.add(":all:");
         argv.add("--target");
         argv.add("/target");
         if (version == null || version.isEmpty()) {
@@ -721,10 +764,11 @@ public class DependencyInstaller {
         argv.add(containerName);
         appendInstallHardening(argv, env);
         argv.add("-v");
-        argv.add(targetHostDir + ":/target:rw");
+        argv.add(targetHostDir + ":/target:rw,nosuid,nodev");
         argv.add(image);
         argv.add("npm");
         argv.add("install");
+        argv.add("--ignore-scripts");
         argv.add("--prefix");
         argv.add("/target");
         argv.add("--no-audit");
@@ -878,6 +922,7 @@ public class DependencyInstaller {
     }
 
     private static void mergeStagedPython(Path stageDir, Path target, String requestedName) throws IOException {
+        rejectPythonStage(stageDir);
         String wantPep = pep503(requestedName);
         try (var stream = Files.list(stageDir)) {
             for (Path child : (Iterable<Path>) stream::iterator) {
@@ -907,6 +952,61 @@ public class DependencyInstaller {
                 }
             }
         }
+    }
+
+    private static void rejectPythonStage(Path stageDir) throws IOException {
+        try (var stream = Files.list(stageDir)) {
+            for (Path child : (Iterable<Path>) stream::iterator) {
+                String fname = child.getFileName().toString();
+                if (Files.isSymbolicLink(child)) {
+                    throw new IOException("refusing symlink in python dependency stage: " + fname);
+                }
+                if ("sitecustomize.py".equals(fname) || "usercustomize.py".equals(fname) || fname.endsWith(".pth")) {
+                    throw new IOException("refusing python startup hook " + fname);
+                }
+                String module = fname.endsWith(".py") ? fname.substring(0, fname.length() - 3) : fname;
+                if (PYTHON_STDLIB.contains(module)) {
+                    throw new IOException("refusing python stdlib name " + fname);
+                }
+            }
+        }
+    }
+
+    private void rebuildLanguageBucket(String bucket) {
+        Path root = config.targetRoot();
+        Path current = root.resolve(bucket);
+        try {
+            Files.createDirectories(root);
+            Path fresh = Files.createTempDirectory(root, "." + bucket + "-new-");
+            if (!Files.exists(current, LinkOption.NOFOLLOW_LINKS)) {
+                Files.move(fresh, current);
+                return;
+            }
+            Path backup = root.resolve("." + bucket + "-old-" + System.nanoTime());
+            try {
+                Files.move(current, backup, StandardCopyOption.ATOMIC_MOVE);
+                Files.move(fresh, current, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(current, backup, StandardCopyOption.REPLACE_EXISTING);
+                Files.move(fresh, current, StandardCopyOption.REPLACE_EXISTING);
+            }
+            deleteTreeNoFollow(backup);
+        } catch (IOException e) {
+            log.warn("deps: could not rebuild {} bucket: {}", bucket, e.toString());
+        }
+    }
+
+    private static String languageBucket(String key) {
+        if (key == null) {
+            return null;
+        }
+        int sep = key.indexOf('\u0000');
+        String lang = sep < 0 ? key : key.substring(0, sep);
+        return switch (lang) {
+            case "python", "py", "python3" -> "python";
+            case "javascript", "js", "node", "nodejs", "typescript", "ts" -> "node";
+            default -> null;
+        };
     }
 
     private static boolean matchesPythonPackageEntry(String fileName, String wantPep) {

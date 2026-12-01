@@ -147,7 +147,7 @@ class SandboxEgressManagerDrainTest {
         assertNull(manager.networkOfContainer("10.89.0.6"));
         assertEquals(List.of("10.89.0.6", "10.89.0.7"), released,
                 "every release nudges the drain manager's occupancy");
-        assertTrue(ran.isEmpty(), "D159 assignment and release program no host rule: " + ran);
+        assertTrue(ran.isEmpty(), "assignment and release program no host rule: " + ran);
     }
 
     private List<List<String>> grantsOf(String containerIp) {

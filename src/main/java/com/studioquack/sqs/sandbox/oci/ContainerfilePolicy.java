@@ -5,12 +5,13 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Fail-closed check of the Containerfile {@code podman build} will actually compile. Buildah
- * honors per-instruction {@code RUN --network} and {@code RUN --mount} (CVE-2024-1753 /
- * CVE-2024-9675 class): a staged file can escape the build network and bind-mount the host even
- * when the CLI {@code --network} flag is pinned to {@code sqs-build}.
+ * honors per-instruction {@code RUN --network} and {@code RUN --mount}: a staged file can escape
+ * the build network and bind-mount the host even when the CLI {@code --network} flag is pinned
+ * to {@code sqs-build}. Only the instruction allow-list is accepted.
  */
 public final class ContainerfilePolicy {
 
@@ -65,6 +66,7 @@ public final class ContainerfilePolicy {
         boolean directives = true;
         boolean sawEscape = false;
         List<Here> heredocs = new ArrayList<>();
+        StageBook stages = new StageBook();
         int i = 0;
         while (i < lines.size()) {
             if (!heredocs.isEmpty()) {
@@ -83,6 +85,9 @@ public final class ContainerfilePolicy {
                 continue;
             }
             if (isComment(phys.text)) {
+                if (isSyntaxDirective(phys.text)) {
+                    throw new Violation(phys.number, "parser directive syntax= is not allowed");
+                }
                 if (directives && isDirective(phys.text)) {
                     escape = applyDirective(phys, escape, sawEscape);
                     // Only an escape directive consumes the one-shot slot. A
@@ -126,12 +131,16 @@ public final class ContainerfilePolicy {
                 break;
             }
             String instruction = logical.toString();
-            parseRun(instruction, startLine);
+            checkInstruction(instruction, startLine, stages);
             heredocs.addAll(findHeredocs(instruction, startLine));
         }
         if (!heredocs.isEmpty()) {
             throw new Violation(heredocs.get(0).openLine, "unterminated heredoc");
         }
+    }
+
+    private static boolean isSyntaxDirective(String text) {
+        return isDirective(text) && "syntax".equals(directiveKey(text));
     }
 
     private static String directiveKey(String text) {
@@ -157,31 +166,91 @@ public final class ContainerfilePolicy {
         return value.charAt(0);
     }
 
-    private static void parseRun(String instruction, int line) {
-        List<String> tokens = tokens(instruction, line);
+    private static final Set<String> INSTRUCTIONS = Set.of(
+            "FROM", "ARG", "ENV", "WORKDIR", "COPY", "RUN", "EXPOSE", "USER", "ENTRYPOINT", "CMD", "LABEL");
+
+    private static final Set<String> MOUNT_KEYS = Set.of(
+            "type", "target", "dst", "destination", "ro", "readonly", "id", "sharing", "mode", "uid", "gid");
+
+    private static final Set<String> COPY_FLAGS = Set.of(
+            "--from", "--chown", "--chmod", "--link", "--parents", "--exclude", "--checksum");
+
+    private static void checkInstruction(String instruction, int line, StageBook stages) {
+        List<Tok> tokens = tokens(instruction, line);
         if (tokens.isEmpty()) {
             return;
         }
-        int idx = 0;
-        if (!tokens.get(0).equalsIgnoreCase("RUN")) {
-            if (!(tokens.get(0).equalsIgnoreCase("ONBUILD") && tokens.size() > 1
-                    && tokens.get(1).equalsIgnoreCase("RUN"))) {
-                return;
-            }
-            idx = 1;
+        String op = tokens.get(0).text.toUpperCase(Locale.ROOT);
+        if (!INSTRUCTIONS.contains(op)) {
+            throw new Violation(line, "instruction " + bound(op) + " is not allowed");
         }
-        // Exec form has no RUN flags. JSON contents are the command, not flags.
-        if (idx + 1 < tokens.size() && tokens.get(idx + 1).startsWith("[")) {
-            return;
+        switch (op) {
+            case "FROM" -> stages.open(parseFrom(tokens, line));
+            case "RUN" -> parseRun(tokens, line);
+            case "COPY" -> parseCopy(tokens, line, stages);
+            default -> {
+                // ARG, ENV, WORKDIR, EXPOSE, USER, ENTRYPOINT, CMD, LABEL have no host-mount flags.
+            }
+        }
+    }
+
+    private static String parseFrom(List<Tok> tokens, int line) {
+        int idx = 1;
+        while (idx < tokens.size() && tokens.get(idx).text.startsWith("-")) {
+            Tok flag = tokens.get(idx);
+            if (flag.tainted || !(flag.text.equals("--platform") || flag.text.startsWith("--platform="))) {
+                throw new Violation(line, "FROM flag " + bound(flag.text) + " is not allowed");
+            }
+            if (!flag.text.contains("=")) {
+                idx++;
+            }
+            idx++;
+        }
+        if (idx >= tokens.size()) {
+            throw new Violation(line, "FROM image is not allowed");
+        }
+        Tok imageTok = tokens.get(idx);
+        if (imageTok.tainted) {
+            throw new Violation(line, "FROM image is not allowed");
+        }
+        String image = imageTok.text;
+        rejectInternalImage(line, image);
+        try {
+            HardeningArgs.requireSafeImageRef(image);
+        } catch (IllegalArgumentException e) {
+            throw new Violation(line, "FROM image is not allowed");
         }
         idx++;
-        while (idx < tokens.size()) {
-            String token = tokens.get(idx);
-            if (!token.startsWith("--")) {
-                return;
+        if (idx < tokens.size() && tokens.get(idx).text.equalsIgnoreCase("AS")) {
+            if (idx + 1 >= tokens.size() || tokens.get(idx + 1).tainted || tokens.get(idx + 1).text.isBlank()) {
+                throw new Violation(line, "FROM stage alias is not allowed");
             }
+            String alias = tokens.get(idx + 1).text;
+            if (alias.indexOf('/') >= 0 || alias.indexOf(':') >= 0 || alias.startsWith("-")) {
+                throw new Violation(line, "FROM stage alias is not allowed");
+            }
+            return alias;
+        }
+        return null;
+    }
+
+    private static void parseRun(List<Tok> tokens, int line) {
+        // Exec form has no RUN flags. JSON contents are the command, not flags.
+        if (tokens.size() > 1 && tokens.get(1).text.startsWith("[")) {
+            return;
+        }
+        int idx = 1;
+        while (idx < tokens.size()) {
+            Tok tok = tokens.get(idx);
+            String token = tok.text;
             if ("--".equals(token)) {
                 return;
+            }
+            if (!token.startsWith("-")) {
+                return;
+            }
+            if (tok.tainted) {
+                throw new Violation(line, "RUN flag " + bound(token) + " is not allowed");
             }
             String name = token;
             String inline = null;
@@ -190,14 +259,17 @@ public final class ContainerfilePolicy {
                 name = token.substring(0, eq);
                 inline = token.substring(eq + 1);
             }
-            if (name.startsWith("--network") || name.startsWith("--security") || name.startsWith("--device")
-                    || !"--mount".equals(name)) {
+            if (!"--mount".equals(name)) {
                 throw new Violation(line, "RUN flag " + bound(name) + " is not allowed");
             }
             String spec = inline;
             if (spec == null) {
-                if (idx + 1 < tokens.size() && !tokens.get(idx + 1).startsWith("--")) {
-                    spec = tokens.get(++idx);
+                if (idx + 1 < tokens.size() && !tokens.get(idx + 1).text.startsWith("-")) {
+                    Tok next = tokens.get(++idx);
+                    if (next.tainted) {
+                        throw new Violation(line, "RUN flag --mount is not allowed");
+                    }
+                    spec = next.text;
                 } else {
                     throw new Violation(line, "RUN --mount is missing its spec");
                 }
@@ -207,30 +279,94 @@ public final class ContainerfilePolicy {
         }
     }
 
-    private static void checkMount(int line, String spec) {
-        if (spec.length() >= 2) {
-            char q = spec.charAt(0);
-            if ((q == '\'' || q == '"') && spec.charAt(spec.length() - 1) == q) {
-                spec = spec.substring(1, spec.length() - 1);
+    private static void parseCopy(List<Tok> tokens, int line, StageBook stages) {
+        int idx = 1;
+        while (idx < tokens.size()) {
+            Tok tok = tokens.get(idx);
+            String token = tok.text;
+            if ("--".equals(token)) {
+                return;
             }
+            if (!token.startsWith("-")) {
+                return;
+            }
+            if (tok.tainted) {
+                throw new Violation(line, "COPY flag " + bound(token) + " is not allowed");
+            }
+            String name = token;
+            String inline = null;
+            int eq = token.indexOf('=');
+            if (eq >= 0) {
+                name = token.substring(0, eq);
+                inline = token.substring(eq + 1);
+            }
+            if (!COPY_FLAGS.contains(name)) {
+                throw new Violation(line, "COPY flag " + bound(name) + " is not allowed");
+            }
+            if ("--from".equals(name)) {
+                String ref = inline;
+                if (ref == null) {
+                    if (idx + 1 < tokens.size() && !tokens.get(idx + 1).text.startsWith("-")) {
+                        Tok next = tokens.get(++idx);
+                        if (next.tainted) {
+                            throw new Violation(line, "COPY --from is not allowed");
+                        }
+                        ref = next.text;
+                    } else {
+                        throw new Violation(line, "COPY --from is not allowed");
+                    }
+                }
+                checkCopyFrom(line, ref, stages);
+            }
+            idx++;
         }
+    }
+
+    private static void checkCopyFrom(int line, String ref, StageBook stages) {
+        if (ref == null || ref.isBlank()) {
+            throw new Violation(line, "COPY --from is not allowed");
+        }
+        rejectInternalImage(line, ref);
+        if (ref.chars().allMatch(Character::isDigit)) {
+            int index;
+            try {
+                index = Integer.parseInt(ref);
+            } catch (NumberFormatException e) {
+                throw new Violation(line, "COPY --from " + bound(ref) + " is not allowed");
+            }
+            if (!stages.priorIndex(index)) {
+                throw new Violation(line, "COPY --from " + bound(ref) + " is not allowed");
+            }
+            return;
+        }
+        if (!stages.priorAlias(ref)) {
+            throw new Violation(line, "COPY --from " + bound(ref) + " is not allowed");
+        }
+    }
+
+    private static void rejectInternalImage(int line, String image) {
+        String lower = image.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("sq-local/") || lower.contains("/sq-local/")
+                || lower.startsWith("localhost/") || lower.startsWith("localhost:")) {
+            throw new Violation(line, "image " + bound(image) + " is not allowed");
+        }
+    }
+
+    private static void checkMount(int line, String spec) {
         String type = null;
-        boolean forbiddenOpt = false;
         for (String opt : splitOptions(spec)) {
             int eq = opt.indexOf('=');
             String key = (eq < 0 ? opt : opt.substring(0, eq)).trim().toLowerCase(Locale.ROOT);
             String value = eq < 0 ? "" : opt.substring(eq + 1).trim();
+            if (key.isEmpty() || !MOUNT_KEYS.contains(key)) {
+                throw new Violation(line, "RUN --mount key " + bound(key) + " is not allowed");
+            }
             if ("type".equals(key)) {
                 type = value.toLowerCase(Locale.ROOT);
-            } else if ("source".equals(key) || "src".equals(key) || "from".equals(key)) {
-                forbiddenOpt = true;
             }
         }
         if (!"cache".equals(type) && !"tmpfs".equals(type)) {
             throw new Violation(line, "RUN --mount type " + bound(type == null ? "" : type) + " is not allowed");
-        }
-        if (forbiddenOpt) {
-            throw new Violation(line, "RUN --mount type=" + type + " must not set source, src, or from");
         }
     }
 
@@ -265,8 +401,8 @@ public final class ContainerfilePolicy {
         return opts;
     }
 
-    private static List<String> tokens(String instruction, int line) {
-        List<String> out = new ArrayList<>();
+    private static List<Tok> tokens(String instruction, int line) {
+        List<Tok> out = new ArrayList<>();
         int i = 0;
         int n = instruction.length();
         while (i < n) {
@@ -278,21 +414,31 @@ public final class ContainerfilePolicy {
             }
             StringBuilder sb = new StringBuilder();
             char quote = 0;
+            boolean tainted = false;
             while (i < n) {
                 char c = instruction.charAt(i);
                 if (quote != 0) {
                     if (c == quote) {
                         quote = 0;
+                        i++;
+                        continue;
+                    }
+                    if (c == '\\' || c == '$' || c == '\'' || c == '"') {
+                        tainted = true;
                     }
                     sb.append(c);
                     i++;
                     continue;
                 }
                 if (c == '\'' || c == '"') {
+                    // Quotes are not part of the token, so a quoted flag is still a flag.
+                    tainted = true;
                     quote = c;
-                    sb.append(c);
                     i++;
                     continue;
+                }
+                if (c == '\\' || c == '$') {
+                    tainted = true;
                 }
                 if (Character.isWhitespace(c)) {
                     break;
@@ -304,7 +450,7 @@ public final class ContainerfilePolicy {
                 throw new Violation(line, "unterminated quote");
             }
             if (!sb.isEmpty()) {
-                out.add(sb.toString());
+                out.add(new Tok(sb.toString(), tainted));
             }
         }
         return out;
@@ -432,5 +578,40 @@ public final class ContainerfilePolicy {
     }
 
     private record Here(String word, boolean stripTabs, int openLine) {
+    }
+
+    /** One lexer token. {@code tainted} means the raw text contained a quote, backslash, or {@code $}. */
+    private record Tok(String text, boolean tainted) {
+    }
+
+    /**
+     * Stages opened by {@code FROM} in this file. An alias becomes usable by {@code COPY --from}
+     * only after a later {@code FROM} starts the next stage.
+     */
+    private static final class StageBook {
+        private final List<String> priorAliases = new ArrayList<>();
+        private int count;
+        private String currentAlias;
+
+        void open(String alias) {
+            if (count > 0 && currentAlias != null && !currentAlias.isBlank()) {
+                priorAliases.add(currentAlias);
+            }
+            count++;
+            currentAlias = alias;
+        }
+
+        boolean priorAlias(String ref) {
+            for (String alias : priorAliases) {
+                if (alias.equals(ref)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        boolean priorIndex(int index) {
+            return index >= 0 && index < count - 1;
+        }
     }
 }

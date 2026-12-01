@@ -16,6 +16,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Component;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -194,7 +196,7 @@ public class OciImageBuildService {
         try {
             executor.execute(() -> runBuild(req));
         } catch (RejectedExecutionException reject) {
-            log.warn("[T-31] oci-build rejected (executor full) buildId={} ref={}",
+            log.warn("oci-build rejected (executor full) buildId={} ref={}",
                     req.buildId(), req.ref());
             reportFailed(req.envId(), req.buildId(), req.ref(), "build executor saturated");
             contextStore.deleteContext(req.buildId());
@@ -219,7 +221,7 @@ public class OciImageBuildService {
      */
     public SyncBuildResult buildSync(String envId, String buildId, String ref, int wallClockSeconds) {
         String safeRef = HardeningArgs.requireSafeImageRef(ref);
-        log.debug("[T-31] oci-build-sync envId={} buildId={} ref={}", envId, buildId, safeRef);
+        log.debug("oci-build-sync envId={} buildId={} ref={}", envId, buildId, safeRef);
         if (!contextStore.contextExists(buildId)) {
             return new SyncBuildResult(false, "", "build context missing");
         }
@@ -246,14 +248,14 @@ public class OciImageBuildService {
                     outcomeRef.set(streamBuild(buildId, safeRef, wallSecs, chunk -> appendSyncLog(logBuf, chunk)));
                 } catch (Exception ex) {
                     errorRef.set(message(ex));
-                    log.warn("[T-31] oci-build-sync exception envId={} buildId={} ref={}: {}",
+                    log.warn("oci-build-sync exception envId={} buildId={} ref={}: {}",
                             envId, buildId, safeRef, ex.toString());
                 } finally {
                     latch.countDown();
                 }
             });
         } catch (RejectedExecutionException reject) {
-            log.warn("[T-31] oci-build-sync rejected (executor full) buildId={} ref={}",
+            log.warn("oci-build-sync rejected (executor full) buildId={} ref={}",
                     buildId, safeRef);
             return new SyncBuildResult(false, "", "build executor saturated");
         }
@@ -275,12 +277,12 @@ public class OciImageBuildService {
         }
         OciBuildLogStreamer.Outcome outcome = outcomeRef.get();
         if (outcome != null && outcome.exitCode() == 0 && !outcome.timedOut()) {
-            log.info("[T-31] oci-build-sync ok envId={} buildId={} ref={}", envId, buildId, safeRef);
+            log.info("oci-build-sync ok envId={} buildId={} ref={}", envId, buildId, safeRef);
             recycleAfterSuccessfulBuild(envId, safeRef);
             return new SyncBuildResult(true, snapshotSyncLog(logBuf), "");
         }
         String err = failureMessage(outcome);
-        log.warn("[T-31] oci-build-sync failed envId={} buildId={} ref={} err={}",
+        log.warn("oci-build-sync failed envId={} buildId={} ref={} err={}",
                 envId, buildId, safeRef, err);
         return new SyncBuildResult(false, snapshotSyncLog(logBuf), err);
     }
@@ -299,9 +301,8 @@ public class OciImageBuildService {
     /**
      * Package-visible for tests: build argv without running, with explicit DNS pins and
      * degraded-posture flag. {@code degraded} is the no-named-network shape — a DEGRADED egress
-     * posture or a rootless builder: the build rides the host's implicit default bridge — a rootless
-     * buildah RUN step cannot join a named netavark network — so the argv carries NO {@code --network}
-     * token at all.
+     * posture rides the host's implicit default bridge, so the argv carries NO {@code --network}
+     * token at all. A rootless builder still attaches {@code sqs-build} when that network exists.
      */
     static List<String> buildArgv(String cliPath, String ref, Path contextDir, List<String> dnsServers,
                                   boolean degraded) {
@@ -328,9 +329,13 @@ public class OciImageBuildService {
         }
         argv.add("--ulimit");
         argv.add(BUILD_FSIZE_ULIMIT);
+        argv.add("--cap-drop=ALL");
+        argv.add("--security-opt=no-new-privileges");
+        argv.add("--pids-limit=256");
         // The build reaches the internet (it resolves its own dependencies) but runs on its own network,
         // so untrusted source being compiled is not adjacent to a running job or stateful instance.
-        // Podman's default bridge would put it next to both.
+        // Podman's default bridge would put it next to both. Rootless attaches the same network when
+        // it exists; only a DEGRADED host omits the token.
         if (!degraded) {
             argv.add("--network");
             argv.add(SandboxNetworks.BUILD);
@@ -344,6 +349,9 @@ public class OciImageBuildService {
             argv.add("--dns");
             argv.add(dns);
         }
+        Path buildFile = validatedBuildFile(contextDir);
+        argv.add("-f");
+        argv.add(buildFile.toString());
         argv.add("-t");
         argv.add(safeRef);
         argv.add(contextDir.toAbsolutePath().normalize().toString());
@@ -353,26 +361,34 @@ public class OciImageBuildService {
         return List.copyOf(argv);
     }
 
+    /** Reads and allow-list-checks the Containerfile Buildah will compile. */
+    private static Path validatedBuildFile(Path contextDir) {
+        Path file = ContainerfilePolicy.resolveBuildFile(contextDir);
+        if (file == null) {
+            throw new IllegalArgumentException("Containerfile is missing");
+        }
+        try {
+            ContainerfilePolicy.validate(Files.readString(file));
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Containerfile is missing");
+        }
+        return file.toAbsolutePath().normalize();
+    }
+
     /**
      * Ensure + argv. Shared by {@link #runBuild} and {@link #buildSync} so both paths pin {@code
      * sqs-build}, DNS, and caps through {@link #buildArgv}.
      */
     private List<String> prepareBuildArgv(String buildId, String ref, boolean resourceCaps) {
-        // DEGRADED hosts (rootless podman machine on macOS/Windows) cannot attach a build step to a named
-        // netavark network — buildah fails with "cannot use networks as rootless". Like every other
-        // container on such a host, the build degrades to the implicit default bridge: no network to
-        // ensure, no --network token in the argv.
+        // DEGRADED hosts cannot attach a build step to a named network. The build then rides the
+        // implicit default bridge: no network to ensure, no --network token in the argv.
         boolean degraded = egressManager != null
                 && egressManager.readiness().state() == EgressReadiness.State.DEGRADED;
-        // An ENFORCED posture no longer implies a rootful builder: egress rules can live in a
-        // rootless machine's network namespace, yet rootless buildah still cannot join a named
-        // network. A rootless builder therefore takes the same no-network shape.
-        boolean rootless = !degraded && rootlessBuilder();
-        if (degraded || rootless) {
-            log.warn("[T-31] oci-build {} buildId={} ref={} — building on the host default bridge; "
-                    + "sqs-build isolation is not enforceable for this build",
-                    degraded ? "DEGRADED network posture" : "rootless builder", buildId, ref);
+        if (degraded) {
+            log.warn("oci-build DEGRADED network posture buildId={} ref={} — building on the host default bridge; "
+                    + "sqs-build isolation is not enforceable for this build", buildId, ref);
         } else {
+            // Rootless included: when sqs-build exists (or ensure creates it), the build joins it.
             // Drive the ensure through the injected OciCli seam, not the static CliRunner, so this
             // stays unit-testable against FakeOciCli with no runtime on the box.
             SandboxNetworkEnsure.ensure(cli.cliPath(), SandboxNetworks.BUILD, (argv, timeout) -> {
@@ -382,17 +398,17 @@ public class OciImageBuildService {
             });
         }
         Path contextDir = contextStore.contextDir(buildId);
-        return buildArgv(cli.cliPath(), ref, contextDir, dnsServers, degraded || rootless, resourceCaps);
+        return buildArgv(cli.cliPath(), ref, contextDir, dnsServers, degraded, resourceCaps);
     }
 
     /** Cached answer of {@link #rootlessBuilder()}; null until one probe has succeeded. */
     private volatile Boolean rootlessBuilderCache;
 
     /**
-     * True only when {@code podman info} positively reports a rootless engine — the one
-     * builder that cannot honour {@code --network sqs-build} ("cannot use networks as
-     * rootless"). A failed probe answers false without caching, so an engine that is still
-     * starting is asked again on the next build instead of being pinned to a guess.
+     * True only when {@code podman info} positively reports a rootless engine. A failed probe
+     * answers false without caching, so an engine that is still starting is asked again on the
+     * next build instead of being pinned to a guess. Rootless builds still attach {@code sqs-build}
+     * when that network exists.
      */
     private boolean rootlessBuilder() {
         Boolean known = rootlessBuilderCache;
@@ -474,7 +490,7 @@ public class OciImageBuildService {
         }
         trustedBuildCapsCache = supported;
         if (!supported && degradedBuildCapsLogged.compareAndSet(false, true)) {
-            log.warn("[T-31] oci-build: trusted runtime probe indicates memory/cpu cgroup controllers "
+            log.warn("oci-build: trusted runtime probe indicates memory/cpu cgroup controllers "
                     + "are unavailable on this host; building without --memory/--cpu caps (degraded posture)");
         }
         return supported;
@@ -558,18 +574,18 @@ public class OciImageBuildService {
                 String digest = newImageId != null ? newImageId : inspectDigest(safeRef);
                 digestReporter.report(envId, safeRef, digest, "ACTIVE", null, buildId);
                 progress.report(envId, buildId, safeRef, "building", null, "build complete");
-                log.info("[T-31] oci-build ok buildId={} ref={} digest={}", buildId, safeRef, digest);
+                log.info("oci-build ok buildId={} ref={} digest={}", buildId, safeRef, digest);
                 return;
             }
 
             // Failure must not delete: the tag never moved off the last working image.
             String err = failureMessage(outcome);
             reportFailed(envId, buildId, safeRef, err);
-            log.warn("[T-31] oci-build failed buildId={} ref={} err={}", buildId, safeRef, err);
+            log.warn("oci-build failed buildId={} ref={} err={}", buildId, safeRef, err);
         } catch (Exception ex) {
             // Same as failure path: leave any previously tagged working image alone.
             reportFailed(envId, buildId, ref, message(ex));
-            log.warn("[T-31] oci-build exception buildId={} ref={}: {}", buildId, ref, ex.toString());
+            log.warn("oci-build exception buildId={} ref={}: {}", buildId, ref, ex.toString());
         } finally {
             // ALWAYS delete staged context (success, failure, missing, reject path above).
             contextStore.deleteContext(buildId);
@@ -593,7 +609,7 @@ public class OciImageBuildService {
             }
             return null;
         } catch (Exception e) {
-            log.debug("[T-31] oci-build resolveImageId failed ref={}: {}", safeRef, e.toString());
+            log.debug("oci-build resolveImageId failed ref={}: {}", safeRef, e.toString());
             return null;
         }
     }
@@ -610,7 +626,7 @@ public class OciImageBuildService {
                     "--format", "{{range .RepoDigests}}{{.}}{{end}}", "--", safeRef), INSPECT_TIMEOUT);
             return digests.ok() && !digests.out().isEmpty() ? digests.out() : null;
         } catch (Exception e) {
-            log.warn("[T-31] oci-build inspect failed ref={}: {}", safeRef, e.toString());
+            log.warn("oci-build inspect failed ref={}: {}", safeRef, e.toString());
             return null;
         }
     }
@@ -627,7 +643,7 @@ public class OciImageBuildService {
             try {
                 statefulInstances.recycleForImage(envId, ref);
             } catch (Exception e) {
-                log.warn("[T-31] oci-build recycle skipped envId={} ref={}: {}",
+                log.warn("oci-build recycle skipped envId={} ref={}: {}",
                         envId, ref, e.toString());
             }
         }
@@ -635,7 +651,7 @@ public class OciImageBuildService {
             try {
                 warmPool.invalidateImage(ref);
             } catch (Exception e) {
-                log.warn("[T-31] oci-build warm-pool invalidate skipped envId={} ref={}: {}",
+                log.warn("oci-build warm-pool invalidate skipped envId={} ref={}: {}",
                         envId, ref, e.toString());
             }
         }
@@ -659,14 +675,14 @@ public class OciImageBuildService {
         try {
             OciCli.Result r = cli.run(List.of(cli.cliPath(), "rmi", previousImageId), RMI_TIMEOUT);
             if (r.ok()) {
-                log.info("[T-31] oci-build removed superseded image ref={} oldId={}",
+                log.info("oci-build removed superseded image ref={} oldId={}",
                         ref, shortId(previousImageId));
                 return;
             }
-            log.warn("[T-31] oci-build superseded-image cleanup skipped ref={} oldId={} (in use?): {}",
+            log.warn("oci-build superseded-image cleanup skipped ref={} oldId={} (in use?): {}",
                     ref, shortId(previousImageId), r.firstErrLine());
         } catch (Exception e) {
-            log.warn("[T-31] oci-build superseded-image cleanup skipped ref={} oldId={}: {}",
+            log.warn("oci-build superseded-image cleanup skipped ref={} oldId={}: {}",
                     ref, shortId(previousImageId), e.toString());
         }
     }
@@ -681,26 +697,26 @@ public class OciImageBuildService {
             OciCli.Result r = cli.run(List.of(cli.cliPath(), "image", "inspect",
                     "--format", "{{json .RepoTags}}", previousImageId), INSPECT_TIMEOUT);
             if (!r.ok()) {
-                log.warn("[T-31] oci-build superseded-image inspect skipped rmi ref={} oldId={}: {}",
+                log.warn("oci-build superseded-image inspect skipped rmi ref={} oldId={}: {}",
                         rebuiltRef, shortId(previousImageId), r.firstErrLine());
                 return true;
             }
             List<String> tags = parseRepoTags(r.out());
             if (tags == null) {
-                log.warn("[T-31] oci-build superseded-image RepoTags unparseable; skipping rmi ref={} oldId={}",
+                log.warn("oci-build superseded-image RepoTags unparseable; skipping rmi ref={} oldId={}",
                         rebuiltRef, shortId(previousImageId));
                 return true;
             }
             for (String tag : tags) {
                 if (tag != null && !tag.isBlank() && !tag.equals(rebuiltRef)) {
-                    log.info("[T-31] oci-build keeping image still tagged ref={} oldId={} remainingTag={}",
+                    log.info("oci-build keeping image still tagged ref={} oldId={} remainingTag={}",
                             rebuiltRef, shortId(previousImageId), tag);
                     return true;
                 }
             }
             return false;
         } catch (Exception e) {
-            log.warn("[T-31] oci-build superseded-image inspect skipped rmi ref={} oldId={}: {}",
+            log.warn("oci-build superseded-image inspect skipped rmi ref={} oldId={}: {}",
                     rebuiltRef, shortId(previousImageId), e.toString());
             return true;
         }

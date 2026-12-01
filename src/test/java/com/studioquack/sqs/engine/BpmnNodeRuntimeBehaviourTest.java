@@ -55,7 +55,7 @@ class BpmnNodeRuntimeBehaviourTest {
 
         Task parked = taskService.createTaskQuery().processInstanceId(instance.getId()).singleResult();
         assertNotNull(parked, "user.task parks as a real Activiti UserTask wait state");
-        assertNull(parked.getAssignee(), "recipients are resolved by sq-backend, never mapped onto Activiti");
+        assertNull(parked.getAssignee(), "recipients are resolved by the control plane, never mapped onto Activiti");
         assertTrue(taskService.getIdentityLinksForTask(parked.getId()).isEmpty(),
                 "no Activiti candidate users/groups either");
 

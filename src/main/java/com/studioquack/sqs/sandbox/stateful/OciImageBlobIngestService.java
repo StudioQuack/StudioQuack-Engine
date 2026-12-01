@@ -54,7 +54,7 @@ public class OciImageBlobIngestService {
         // 0) Fail-closed: no configured upload token → the endpoint is disabled.
         String configured = props.getUploadToken();
         if (StringUtils.isBlank(configured)) {
-            log.warn("[SQ-6] oci-image upload rejected reason=ingress_disabled (no sqs.sandbox.oci.upload-token)");
+            log.warn("oci-image upload rejected reason=ingress_disabled (no sqs.sandbox.oci.upload-token)");
             return error(503, "Error_IngressDisabled", "OCI image upload ingress is not enabled on this daemon.");
         }
 
@@ -63,7 +63,7 @@ public class OciImageBlobIngestService {
             return error(401, "Error_MissingToken", "Authorization bearer token is required.");
         }
         if (!constantTimeEquals(presentedBearer, configured.trim())) {
-            log.warn("[SQ-6] oci-image upload rejected reason=invalid_token ref={}", ref);
+            log.warn("oci-image upload rejected reason=invalid_token ref={}", ref);
             return error(401, "Error_InvalidToken", "Invalid upload token.");
         }
 
@@ -72,10 +72,10 @@ public class OciImageBlobIngestService {
         try (InputStream in = body) {
             stored = blobStore.store(ref, in);
         } catch (OciImageBlobStore.TooLarge e) {
-            log.warn("[SQ-6] oci-image upload rejected reason=too_large ref={}: {}", ref, e.getMessage());
+            log.warn("oci-image upload rejected reason=too_large ref={}: {}", ref, e.getMessage());
             return error(413, "Error_RequestBodyTooLarge", e.getMessage());
         } catch (Exception e) {
-            log.warn("[SQ-6] oci-image upload stream failed ref={}: {}", ref, e.toString());
+            log.warn("oci-image upload stream failed ref={}: {}", ref, e.toString());
             return error(500, "Error_UploadFailed", "Failed to store the uploaded image blob.");
         }
         if (stored.bytes() <= 0) {
@@ -98,7 +98,7 @@ public class OciImageBlobIngestService {
         body2.put("bytes", stored.bytes());
         body2.put("digestReported", reported);
         int code = StatefulStatus.LOADED.equals(load.status()) ? 200 : 502;
-        log.info("[SQ-6] oci-image upload ref={} bytes={} status={} digestReported={}",
+        log.info("oci-image upload ref={} bytes={} status={} digestReported={}",
                 ref, stored.bytes(), load.status(), reported);
         return new Result(code, body2);
     }

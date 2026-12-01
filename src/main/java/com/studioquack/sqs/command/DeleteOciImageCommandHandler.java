@@ -16,7 +16,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
- * ITEM 5 — handles the BE-pushed {@code delete-oci-image} command: {@code podman rmi} the given ref and purge
+ * Handles the {@code delete-oci-image} command: {@code podman rmi} the given ref and purge
  * any legacy uploaded blob for it. The BE removes its own canonical registry row separately, so this is a
  * best-effort daemon-store cleanup.
  */

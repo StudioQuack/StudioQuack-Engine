@@ -68,12 +68,10 @@ public final class SandboxNetworkGuard {
     }
 
     /**
-     * DEGRADED-host build validation. On a host where sandbox egress is not enforceable (every
-     * self-hosted macOS/Windows install), containers already start on the default Podman bridge
-     * (degraded posture) — and a rootless buildah RUN step cannot join a named netavark network at all
-     * ({@code setup network: cannot use networks as rootless}), so the build argv must state NO
-     * network flag and ride the implicit default bridge while still enforcing all shared pod/share,
-     * port-publish, and tail-zone guards.
+     * DEGRADED-host build validation. On a host where sandbox egress is not enforceable, containers
+     * already start on the default Podman bridge, so the build argv must state NO network flag and
+     * ride the implicit default bridge while still enforcing all shared pod/share, port-publish,
+     * and tail-zone guards. A rootless builder that has {@code sqs-build} is not this shape.
      */
     public static void validateBuildNetwork(List<String> argv, boolean degraded) {
         if (!degraded) {
@@ -115,7 +113,7 @@ public final class SandboxNetworkGuard {
                 String flag = tok.contains("=") ? tok.substring(0, tok.indexOf('=')) : tok;
                 throw new IllegalArgumentException(
                         "refused " + flag + ": DNS resolver selection is daemon-owned "
-                                + "(T-17 — the pinned --dns flags sit before the image; a "
+                                + "(the pinned --dns flags sit before the image; a "
                                 + "workload-supplied value would win podman's last-flag "
                                 + "precedence and re-open internal-DNS resolution)");
             }
@@ -166,14 +164,14 @@ public final class SandboxNetworkGuard {
                 String flag = tok.contains("=") ? tok.substring(0, tok.indexOf('=')) : tok;
                 throw new IllegalArgumentException(
                         "refused " + flag + ": namespace sharing is never permitted "
-                                + "(D90 — workloads may not join a host-like netns)");
+                                + "(workloads may not join a host-like netns)");
             }
 
             // Port publishing: only loopback-pinned daemon-managed publishes.
             if ("--publish-all".equals(tok) || tok.startsWith("--publish-all=")) {
                 throw new IllegalArgumentException(
                         "refused " + tok + ": publish-all is never permitted "
-                                + "(D90 — internet is outbound-only)");
+                                + "(internet is outbound-only)");
             }
             if ("--publish".equals(tok)) {
                 if (i + 1 >= argv.size()) {
@@ -197,7 +195,7 @@ public final class SandboxNetworkGuard {
                     if (ch == 'P') {
                         throw new IllegalArgumentException(
                                 "refused " + tok + ": publish-all is never permitted "
-                                        + "(D90 — internet is outbound-only)");
+                                        + "(internet is outbound-only)");
                     }
                     if (ch == 'p') {
                         String spec;
@@ -248,7 +246,7 @@ public final class SandboxNetworkGuard {
         if ("host".equals(lower)) {
             throw new IllegalArgumentException(
                     "refused --network " + shown + ": host networking is never permitted "
-                            + "(D90 — host netns voids every other containment rule)");
+                            + "(host netns voids every other containment rule)");
         }
         if ("bridge".equals(lower) || "private".equals(lower)
                 || lower.startsWith("ns:")
@@ -280,6 +278,6 @@ public final class SandboxNetworkGuard {
         throw new IllegalArgumentException(
                 "refused port publish " + shown + ": only loopback-pinned publishes "
                         + "(127.0.0.1:host:container or [::1]:host:container) are permitted "
-                        + "(D90 — internet is outbound-only)");
+                        + "(internet is outbound-only)");
     }
 }

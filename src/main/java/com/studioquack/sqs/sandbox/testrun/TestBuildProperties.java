@@ -17,7 +17,7 @@ public class TestBuildProperties {
      * Comma-separated image refs allowed to call test build-run. An entry containing {@code: } is an
      * exact match; an entry without a tag matches that repo with any tag.
      */
-    private String allowedImages = "sq-local/sq-builtin-node-library,sq-local/node-test-emulator";
+    private String allowedImages = "sq-local/node-test-emulator";
 
     /** Wall-clock budget (seconds) for {@code podman build} of the staged test context. */
     private int buildWallClockSeconds = 600;

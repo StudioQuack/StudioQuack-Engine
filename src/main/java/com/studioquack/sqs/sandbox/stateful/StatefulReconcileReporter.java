@@ -51,13 +51,13 @@ public class StatefulReconcileReporter {
         }
         ChannelHttpClients clients = httpClients.getIfAvailable();
         if (clients == null || backendBaseUrl == null || backendBaseUrl.isBlank()) {
-            log.info("[SQ-6] stateful reconcile report skipped — secure channel not enabled; the "
+            log.info("stateful reconcile report skipped — secure channel not enabled; the "
                     + "status command's statefulReconcile block remains the fallback path");
             return false;
         }
         String effectiveEnv = (envId == null || envId.isBlank()) ? channelProps.getEnvId() : envId;
         if (effectiveEnv == null || effectiveEnv.isBlank()) {
-            log.info("[SQ-6] stateful reconcile report skipped — no environment id configured");
+            log.info("stateful reconcile report skipped — no environment id configured");
             return false;
         }
         try {
@@ -82,16 +82,16 @@ public class StatefulReconcileReporter {
             HttpResponse<String> resp = ChannelHttp.postJson(clients.get(), reconcileUrl(effectiveEnv),
                     channelProps.getBearer(), mapper.writeValueAsString(body), TIMEOUT);
             if (!ChannelHttp.isOk(resp.statusCode())) {
-                log.warn("[SQ-6] stateful reconcile report env={} → BE {}: {}", effectiveEnv,
+                log.warn("stateful reconcile report env={} to control plane {}: {}", effectiveEnv,
                         resp.statusCode(), ChannelHttp.trim(resp.body()));
                 return false;
             }
-            log.info("[SQ-6] stateful reconcile report env={} adopted={} reaped={} reapedDuplicate={} "
-                            + "ignored={} → BE ok", effectiveEnv, outcome.adopted(), outcome.reaped(),
+            log.info("stateful reconcile report env={} adopted={} reaped={} reapedDuplicate={} "
+                            + "ignored={} to control plane ok", effectiveEnv, outcome.adopted(), outcome.reaped(),
                     outcome.reapedDuplicate(), outcome.ignored());
             return true;
         } catch (Exception e) {
-            log.warn("[SQ-6] stateful reconcile report env={} failed: {}", effectiveEnv, e.toString());
+            log.warn("stateful reconcile report env={} failed: {}", effectiveEnv, e.toString());
             return false;
         }
     }

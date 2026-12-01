@@ -28,8 +28,12 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 
+import java.net.InetAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.concurrent.Semaphore;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -65,6 +69,8 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
     private final String egressProxyUrl;
     private final String egressNoProxy;
     private volatile boolean egressProxyFailClosed;
+    /** Caps concurrent cold {@code podman run} creates. Released when create returns, before exec. */
+    private final Semaphore coldContainerPermits;
     /**
      * Advisory egress-proxy health. Null only in tests built without one: a null probe keeps the
      * legacy always-inject behaviour so pre-gate tests stay unchanged.
@@ -134,6 +140,12 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
         this.egressNoProxy = environment.getProperty("sqs.sandbox.egress-proxy.no-proxy", "").trim();
         this.egressProxyFailClosed = environment.getProperty(
                 "sqs.sandbox.egress-proxy.fail-closed", Boolean.class, false);
+        int maxContainers = environment.getProperty(
+                "sqs.sandbox.max-concurrent-containers", Integer.class, 16);
+        this.coldContainerPermits = new Semaphore(Math.max(1, maxContainers), true);
+        if (runtime != null && runtime.isolationEnforced()) {
+            CgroupCaps.setIsolationEnforce(true);
+        }
         // Step 3 — same helper-broker config keys OciWarmer reads, so a cold job gets the identical broker
         // posture (enabled/timeout) a warm slot would have. HelperRouter is null on a mock/test double
         // that never stubs it; ColdContainerLauncher treats that the same as "broker disabled".
@@ -220,6 +232,14 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
                 // Startup already warned once; per-dispatch WARN would flood the warm-pool path.
                 log.debug("sandbox.egress.degraded reason={}", readiness.reason());
             }
+        }
+        if (resolvedEgress != EgressPolicy.NONE && egressProxyFailClosed
+                && !egressProxyUrl.isBlank()
+                && !proxyHostResolves(egressProxyUrl)) {
+            return SandboxJobResponse.failure(-1, "", "sandbox egress proxy unavailable",
+                    Map.of(), SandboxJobResponse.ERROR_SANDBOX_FAILED,
+                    "sandbox egress proxy host did not resolve with fail-closed=true",
+                    elapsedMs(start), null, SandboxJobResponse.FailureKind.INFRA);
         }
         if (resolvedEgress != EgressPolicy.NONE && egressProxyFailClosed
                 && !egressProxyUrl.isBlank()
@@ -325,14 +345,9 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
             Map<String, String> containerEnv = containerEnv(job, helperToken, lang, slot);
             List<String> argv = buildArgv(job, lang, helperToken, slot, containerEnv);
             // Files ride the same stdin channel as the script and the .env, so an attachment or a spilled
-            // parameter reaches the container's tmpfs without ever touching the host disk. Entrypoint images
-            // skip the script bake + stdin bootstrap; context rides SQ_CONTEXT.
-            byte[] stdin = slot.isEntrypointImage()
-                    ? new byte[0]
-                    : ContainerBootstrap.stdinPayload(job.source(), envFileContent,
-                            job.attachedFiles().stream()
-                                    .map(f -> new ContainerBootstrap.SandboxFile(f.name(), f.content()))
-                                    .toList());
+            // parameter reaches the container's tmpfs without ever touching the host disk. Entrypoint
+            // images read the context from this stdin inside the container; it is not a host env-file entry.
+            byte[] stdin = stdinFor(job, slot, envFileContent);
             Duration deadline = deadlineFor(job.limits());
 
             long runStart = System.nanoTime();
@@ -519,11 +534,23 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
         // Prefer the per-node vCPU cap wired from the template's executionRequirements.cpu (a
         // previously-ignored gap) over the daemon-global sqs.sandbox.max-cpus fallback.
         double cpus = job.cpus() > 0 ? job.cpus() : maxCpus;
-        return coldContainerLauncher.create(lang, image, tier,
-                job.egress() == null ? EgressPolicy.DEFAULT : job.egress(),
-                job.limits(), cpus, job.diskMb(),
-                SeccompProfile.profilePath(runtime.isolationEnforced()), depCacheHostDir(lang),
-                deadlineFor(job.limits()).toMillis(), entrypointMode);
+        // Held only around podman run -d. The following exec can park on a nested call, and holding
+        // the permit across that wait deadlocks when the nested run also needs a cold container.
+        try {
+            coldContainerPermits.acquire();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("cold container launch interrupted");
+        }
+        try {
+            return coldContainerLauncher.create(lang, image, tier,
+                    job.egress() == null ? EgressPolicy.DEFAULT : job.egress(),
+                    job.limits(), cpus, job.diskMb(),
+                    SeccompProfile.profilePath(runtime.isolationEnforced()), depCacheHostDir(lang),
+                    deadlineFor(job.limits()).toMillis(), entrypointMode);
+        } finally {
+            coldContainerPermits.release();
+        }
     }
 
     private boolean canAcquireFromWarmPool(SandboxJobRequest job, String image, EgressPolicy resolvedEgress) {
@@ -610,7 +637,14 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
         // into the pre-warmed persistent interpreter via the tiny client so the job reuses
         // already-imported modules (no per-run `import openai/httpx/.`).
         if (slot.isEntrypointImage()) {
-            exec.addAll(slot.entrypoint());
+            String ctx = job.contextBase64();
+            if (ctx != null && !ctx.isBlank()) {
+                exec.add("sh");
+                exec.add("-c");
+                exec.add(ShExec.plantAndExec(contextExportScript(slot.entrypoint()), "sq_ctx"));
+            } else {
+                exec.addAll(slot.entrypoint());
+            }
         } else if (usesRunner(job, lang, slot)) {
             exec.addAll(lang == SandboxLanguage.PYTHON
                     ? PythonRunner.clientCommand(lang) : NodeRunner.clientCommand(lang));
@@ -654,7 +688,9 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
                     continue;
                 }
                 String upper = k.toUpperCase(java.util.Locale.ROOT);
-                if (upper.startsWith("SQ_HELPER_") || upper.startsWith("SQVM_")) {
+                if (upper.startsWith("SQ_HELPER_") || upper.startsWith("SQVM_")
+                        || "SQ_CONTEXT".equals(upper) || "PYTHONPATH".equals(upper)
+                        || "PYTHONHOME".equals(upper) || "PYTHONSAFEPATH".equals(upper)) {
                     continue;
                 }
                 env.put(k, e.getValue() == null ? "" : e.getValue());
@@ -681,12 +717,7 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
         // PYTHONPATH / NODE_PATH the interpreter can't see /opt/sq/deps/<bucket>, so scripts fail to
         // import pre-installed packages (and appear to need a re-install).
         applyDepImportEnv(env, lang);
-        // Context delivery for entrypoint images; the helper env (SQ_HELPER_SOCKET + bearers) is
-        // unchanged.
-        if (slot != null && slot.isEntrypointImage()
-                && job.contextBase64() != null && !job.contextBase64().isBlank()) {
-            env.put("SQ_CONTEXT", job.contextBase64());
-        }
+        // SQ_CONTEXT is delivered on stdin for entrypoint images, never via the host env-file.
         boolean networked = (job.egress() == null ? EgressPolicy.DEFAULT : job.egress()) != EgressPolicy.NONE;
         applyEgressProxyEnv(env, networked);
         return env;
@@ -722,6 +753,60 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
         env.put("no_proxy", noProxy);
     }
 
+    private byte[] stdinFor(SandboxJobRequest job, WarmSlot slot, String envFileContent) {
+        if (slot.isEntrypointImage()) {
+            String ctx = job.contextBase64();
+            if (ctx == null || ctx.isBlank()) {
+                return new byte[0];
+            }
+            return ctx.getBytes(StandardCharsets.UTF_8);
+        }
+        return ContainerBootstrap.stdinPayload(job.source(), envFileContent,
+                job.attachedFiles().stream()
+                        .map(f -> new ContainerBootstrap.SandboxFile(f.name(), f.content()))
+                        .toList());
+    }
+
+    /** Reads the context from stdin inside the container and exports it only there. */
+    private static String contextExportScript(List<String> entrypoint) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("umask 077\n");
+        sb.append("cat > /sandbox/.sq_context\n");
+        sb.append("SQ_CONTEXT=$(cat /sandbox/.sq_context)\n");
+        sb.append("rm -f /sandbox/.sq_context\n");
+        sb.append("export SQ_CONTEXT\n");
+        sb.append("exec");
+        if (entrypoint != null) {
+            for (String arg : entrypoint) {
+                sb.append(' ').append(shellSingleQuote(arg));
+            }
+        }
+        sb.append('\n');
+        return sb.toString();
+    }
+
+    private static String shellSingleQuote(String value) {
+        if (value == null) {
+            return "''";
+        }
+        return "'" + value.replace("'", "'\\''") + "'";
+    }
+
+    /** Fail closed when the proxy host cannot be resolved. The URL itself is not logged. */
+    private static boolean proxyHostResolves(String url) {
+        try {
+            URI uri = URI.create(url);
+            String host = uri.getHost();
+            if (host == null || host.isBlank()) {
+                return false;
+            }
+            InetAddress[] addrs = InetAddress.getAllByName(host);
+            return addrs != null && addrs.length > 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     /** Loopback always bypasses the proxy; operators may add more via config. */
     private String noProxyList() {
         LinkedHashSet<String> hosts = new LinkedHashSet<>();
@@ -738,10 +823,11 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
 
     /**
      * Sets the interpreter import path for the shared dep cache and the preload-module hint, when a
-     * dep bucket exists for this language. python → {@code PYTHONPATH=/opt/sq/deps/python}
-     * (+{@code PYTHONNOUSERSITE}); js/ts → {@code NODE_PATH=/opt/sq/deps/node/node_modules}. Preload
-     * modules (from the manifest, {@code preload=true} for this language) are passed as
-     * {@code SQ_PRELOAD_MODULES} so the helper preamble imports them up-front.
+     * dep bucket exists for this language. Python does not set {@code PYTHONPATH} to the cache
+     * (that prepends it ahead of the standard library); the bootstrap appends the cache instead.
+     * js/ts → {@code NODE_PATH=/opt/sq/deps/node/node_modules}. Preload modules (from the manifest,
+     * {@code preload=true} for this language) are passed as {@code SQ_PRELOAD_MODULES} so the helper
+     * preamble imports them up-front.
      */
     private void applyDepImportEnv(Map<String, String> env, SandboxLanguage lang) {
         if (lang == null || depCacheHostDir(lang) == null) {
@@ -750,8 +836,10 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
         String containerDepDir = HardeningArgs.depContainerDir(lang); // /opt/sq/deps/<bucket>
         String w = lang.wire();
         if ("python".equals(w)) {
-            env.put("PYTHONPATH", containerDepDir);
+            // Appended after stdlib by the bootstrap's daemon-owned sitecustomize. A PYTHONPATH
+            // prepend would let a cached package shadow json, ssl, and the rest of the stdlib.
             env.put("PYTHONNOUSERSITE", "1");
+            env.put("PYTHONSAFEPATH", "1");
         } else if ("javascript".equals(w) || "typescript".equals(w) || "node".equals(w)) {
             // npm --prefix installs under <bucket>/node_modules; NODE_PATH must point there.
             env.put("NODE_PATH", containerDepDir + "/node_modules");
@@ -779,6 +867,8 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
         HelperJob helperJob = HelperJob.builder(job.jobId(), job.language() == null ? "custom" : job.language().wire())
                 .executionContext(ec)
                 .jobMode(job.jobMode())
+                .allowTestBuildRun(HelperJob.grantsTestBuildRun(job.templateId(), job.jobMode()))
+                .egressPolicy(job.egress())
                 .secretLiterals(job.secretLiterals())
                 .build();
         return helperRouter.register(helperJob);

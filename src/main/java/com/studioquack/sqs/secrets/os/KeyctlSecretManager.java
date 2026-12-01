@@ -40,10 +40,31 @@ public class KeyctlSecretManager extends CliBackedSecretManager {
     /** Resolves the key id for a description, or empty when the keyring has no such key. */
     private Optional<String> keyId(String service, String account) {
         CliRunner.Result r = run(List.of(keyctlPath, "request", "user", desc(service, account)));
+        if (r.timedOut() || keyctlUnavailable(r)) {
+            throw new SecretStoreUnavailableException("keyctl request failed desc=" + desc(service, account));
+        }
         if (r.ok() && r.stdout() != null && !r.stdout().isBlank()) {
             return Optional.of(r.stdout().strip());
         }
+        String err = r.stderr() == null ? "" : r.stderr().toLowerCase(java.util.Locale.ROOT);
+        if (r.exitCode() != 0 && (err.isBlank() || err.contains("not found") || err.contains("required key"))) {
+            return Optional.empty();
+        }
+        if (!r.ok()) {
+            throw new SecretStoreUnavailableException("keyctl request failed desc=" + desc(service, account)
+                    + " exit=" + r.exitCode());
+        }
         return Optional.empty();
+    }
+
+    private static boolean keyctlUnavailable(CliRunner.Result r) {
+        if (r == null) {
+            return true;
+        }
+        String err = r.stderr() == null ? "" : r.stderr().toLowerCase(java.util.Locale.ROOT);
+        return err.contains("keyring") && err.contains("locked")
+                || err.contains("permission denied")
+                || err.contains("required key not available") && err.contains("expired");
     }
 
     @Override
@@ -53,15 +74,15 @@ public class KeyctlSecretManager extends CliBackedSecretManager {
             return Optional.empty();
         }
         CliRunner.Result r = run(List.of(keyctlPath, "pipe", id.get()));
-        if (r.ok() && r.stdout() != null && !r.stdout().isBlank()) {
-            try {
-                return Optional.of(dec(r.stdout()));
-            } catch (IllegalArgumentException e) {
-                log.warn("keyctl: payload for desc={} not valid Base64 — treating as absent",
-                        desc(service, account));
-            }
+        if (r.timedOut() || !r.ok() || r.stdout() == null || r.stdout().isBlank()) {
+            throw new SecretStoreUnavailableException("keyctl pipe failed desc=" + desc(service, account));
         }
-        return Optional.empty();
+        try {
+            return Optional.of(dec(r.stdout()));
+        } catch (IllegalArgumentException e) {
+            throw new SecretStoreUnavailableException("keyctl pipe returned an unreadable value desc="
+                    + desc(service, account));
+        }
     }
 
     @Override

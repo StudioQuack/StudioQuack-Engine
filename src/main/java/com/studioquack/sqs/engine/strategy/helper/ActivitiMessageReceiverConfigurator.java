@@ -15,7 +15,7 @@ import java.util.List;
 
 /**
  * Shared deploy-time configurator for {@code message.start.event} /
- * {@code message.intermediate.catch.event} — emits the node's authored v1.1.0 receiver
+ * {@code message.intermediate.catch.event} — emits the node's authored receiver
  * parameters onto the BPMN element as an {@code sq:receiverConfig} extension element so
  * runtime bridges (the correlation-pin listener) read them without re-parsing the authoring
  * graph. The catch-side {@code timeoutMs}/{@code onTimeoutBehavior} are consumed at DEPLOY time
@@ -42,7 +42,7 @@ public class ActivitiMessageReceiverConfigurator {
     public static final String ATTR_CORRELATION_KEY = "correlationKey";
     /**
      * Attribute: JUEL expression evaluated when the literal {@link #ATTR_CORRELATION_KEY}
-     * is blank. Aligned with the v1.1.0 FE template {@code businessKeyExpression} parameter.
+     * is blank. Aligned with the FE template {@code businessKeyExpression} parameter.
      */
     public static final String ATTR_BUSINESS_KEY_EXPRESSION = "businessKeyExpression";
     /** Attribute: catch-side timeout in milliseconds (consumed at deploy time by the catch strategy). */

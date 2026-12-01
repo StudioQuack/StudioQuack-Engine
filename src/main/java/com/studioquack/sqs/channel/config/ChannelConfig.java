@@ -36,10 +36,14 @@ public class ChannelConfig {
     @Bean
     @ConditionalOnProperty(prefix = "sqs.channel", name = "enabled", havingValue = "true")
     public MtlsIdentity channelMtlsIdentity(SqsChannelProperties props,
-                                            com.studioquack.sqs.secrets.DaemonFileCustody fileCustody)
+                                            com.studioquack.sqs.secrets.DaemonFileCustody fileCustody,
+                                            @org.springframework.beans.factory.annotation.Value(
+                                                    "${sqs.secrets.require-custody:true}")
+                                            boolean requireCustody)
             throws Exception {
         return MtlsIdentity.loadOrCreate(Path.of(props.getDataDir()),
-                fileCustody == null ? null : fileCustody.mtlsIdentityKey());
+                fileCustody == null ? null : fileCustody.mtlsIdentityKey(),
+                requireCustody);
     }
 
     /**
@@ -88,7 +92,8 @@ public class ChannelConfig {
      * Shared selection rule: CLI present → {@link CliNetAgentClient}, else {@code null}.
      */
     static NetAgentClient selectDataPlane(SqsChannelProperties props, ObjectMapper mapper) {
-        String cli = props.getNet() == null ? "sq-net" : props.getNet().getCliPath();
+        String configured = props.getNet() == null ? "sq-net" : props.getNet().getCliPath();
+        String cli = CliNetAgentClient.resolveCliPath(configured);
         String iface = props.getNet() == null ? "sqnet0" : props.getNet().getInterfaceName();
         String socket = props.getNet() == null ? "" : props.getNet().getSocketPath();
         if (!CliNetAgentClient.available(cli)) {

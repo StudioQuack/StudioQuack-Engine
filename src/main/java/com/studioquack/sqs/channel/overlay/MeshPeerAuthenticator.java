@@ -45,49 +45,95 @@ public class MeshPeerAuthenticator implements PeerCallAuthenticator {
 
     @Override
     public AuthResult authenticate(String authorizationHeader, String scope) {
+        MeshTokenVerifier.Verification verification = verified(authorizationHeader);
+        if (verification == null) {
+            return identityDenial(authorizationHeader);
+        }
+        if (!verification.ok()) {
+            return rejectVerification(verification);
+        }
+        return authorize(verification, scope);
+    }
 
+    /**
+     * Verifies the bearer once, then accepts the first granted scope. A bad token is 401 without
+     * a second control-plane round trip.
+     */
+    @Override
+    public AuthResult authenticateAny(String authorizationHeader, String... scopes) {
+        MeshTokenVerifier.Verification verification = verified(authorizationHeader);
+        if (verification == null || !verification.ok()) {
+            return verification == null
+                    ? identityDenial(authorizationHeader)
+                    : rejectVerification(verification);
+        }
+        if (scopes == null || scopes.length == 0) {
+            return AuthResult.deny(403, ERROR_NOT_GRANTED, "no scope requested");
+        }
+        AuthResult lastDeny = null;
+        for (String scope : scopes) {
+            AuthResult result = authorize(verification, scope);
+            if (result.allowed()) {
+                return result;
+            }
+            lastDeny = result;
+        }
+        return lastDeny;
+    }
+
+    /**
+     * Parsed token, or null when the header is not a Bearer credential. A non-null result may still
+     * be {@code !ok()}.
+     */
+    private MeshTokenVerifier.Verification verified(String authorizationHeader) {
+        if (authorizationHeader == null
+                || !authorizationHeader.regionMatches(true, 0, BEARER_PREFIX, 0, BEARER_PREFIX.length())) {
+            return null;
+        }
+        String token = authorizationHeader.substring(BEARER_PREFIX.length()).trim();
+        if (token.isEmpty()) {
+            return null;
+        }
+        return tokenVerifier.verifyDetailed(token);
+    }
+
+    private AuthResult identityDenial(String authorizationHeader) {
         if (authorizationHeader == null
                 || !authorizationHeader.regionMatches(true, 0, BEARER_PREFIX, 0, BEARER_PREFIX.length())) {
             return rejectIdentity("missing or malformed Authorization header — a cross-env peer call requires the "
                     + "backend-signed mesh token as a Bearer credential");
         }
-        String token = authorizationHeader.substring(BEARER_PREFIX.length()).trim();
-        if (token.isEmpty()) {
-            return rejectIdentity("empty Bearer credential — a cross-env peer call requires the backend-signed mesh token");
-        }
+        return rejectIdentity("empty Bearer credential — a cross-env peer call requires the backend-signed mesh token");
+    }
 
-        // The token proves WHO calls, never WHAT it may do.
-        MeshTokenVerifier.Verification verification = tokenVerifier.verifyDetailed(token);
-        if (!verification.ok()) {
-            return switch (verification.failure()) {
-                case EXPIRED -> rejectIdentity("peer mesh token expired (token exp="
-                        + verification.expiresAtEpochSeconds()
-                        + "s, daemon clock=" + (System.currentTimeMillis() / 1000L)
-                        + "s) — the caller's daemon must re-handshake to refresh its identity");
-                case NO_VERIFICATION_KEY -> rejectIdentity("this daemon holds no mesh verification key (the backend issued none at "
-                        + "handshake) — cross-env identity is unavailable here");
-                default -> rejectIdentity("peer mesh token rejected (" + verification.failure() + ")");
-            };
-        }
+    private AuthResult rejectVerification(MeshTokenVerifier.Verification verification) {
+        return switch (verification.failure()) {
+            case EXPIRED -> rejectIdentity("peer mesh token expired (token exp="
+                    + verification.expiresAtEpochSeconds()
+                    + "s, daemon clock=" + (System.currentTimeMillis() / 1000L)
+                    + "s) — the caller's daemon must re-handshake to refresh its identity");
+            case NO_VERIFICATION_KEY -> rejectIdentity("this daemon holds no mesh verification key (the backend issued none at "
+                    + "handshake) — cross-env identity is unavailable here");
+            default -> rejectIdentity("peer mesh token rejected (" + verification.failure() + ")");
+        };
+    }
+
+    private AuthResult authorize(MeshTokenVerifier.Verification verification, String scope) {
         String callerEnvId = verification.callerEnvId();
-
-
         if (grantStore.check(callerEnvId, scope)) {
-            return AuthResult.allow(callerEnvId);
+            return AuthResult.allow(callerEnvId, verification.ownerId(), verification.certThumbprint());
         }
-
-
         CrossEnvAuthorizationClient.Outcome outcome =
                 authorizationClient.authorize(selfEnvId, callerEnvId, scope);
         return switch (outcome) {
-            case ALLOWED -> AuthResult.allow(callerEnvId);
+            case ALLOWED -> AuthResult.allow(callerEnvId, verification.ownerId(), verification.certThumbprint());
             case DENIED -> AuthResult.deny(403, ERROR_NOT_GRANTED,
                     "cross-env call not granted: caller env '" + callerEnvId + "' has no '" + scope
                             + "' grant on target env '" + selfEnvId + "' — grant it on the target "
                             + "env's Settings → Cross-env access");
             case UNAVAILABLE -> AuthResult.deny(403, ERROR_UNAVAILABLE,
                     "cross-env authorization unavailable: no local grant for caller env '" + callerEnvId
-                            + "' scope '" + scope + "' on target env '" + selfEnvId + "', and sq-backend "
+                            + "' scope '" + scope + "' on target env '" + selfEnvId + "', and the control plane "
                             + "could not be reached to authorize — this is a DENY, not a pass");
         };
     }

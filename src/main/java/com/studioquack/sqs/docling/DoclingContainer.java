@@ -98,12 +98,22 @@ public class DoclingContainer {
     /** How often a long readiness wait reports progress, so it is never silent for minutes. */
     private static final Duration PROGRESS_LOG_INTERVAL = Duration.ofSeconds(30);
 
+    public int hostPort() {
+        return hostPort;
+    }
+
+    public String serveApiKey() {
+        return serveApiKey;
+    }
+
     /** How long to wait for the published port to stop accepting before starting a new instance. */
     private static final Duration PORT_RELEASE_TIMEOUT = Duration.ofSeconds(15);
 
     private final StatefulInstanceManager statefulInstanceManager;
     private final String image;
     private final int hostPort;
+    /** Per-process API key for the local docling listener. Never log this value. */
+    private final String serveApiKey;
     private final int containerPort;
     private final Duration readyTimeout;
     /** How long a second caller waits for an in-flight start before failing fast (never queues behind it). */
@@ -204,6 +214,9 @@ public class DoclingContainer {
             @org.springframework.lang.Nullable DoclingAsrImageBuilder asrImageBuilder) {
         this.statefulInstanceManager = statefulInstanceManager;
         this.hostPort = hostPort;
+        byte[] apiKeyBytes = new byte[32];
+        new java.security.SecureRandom().nextBytes(apiKeyBytes);
+        this.serveApiKey = java.util.HexFormat.of().formatHex(apiKeyBytes);
         this.containerPort = containerPort;
         // Generous: the first call may include an image pull over a slow link, and failing that at two
         // minutes would make the feature look broken on exactly the run that was meant to enable it.
@@ -385,7 +398,8 @@ public class DoclingContainer {
         env.put(NUM_THREADS_ENV, Integer.toString(numThreads));
         env.put(WORKERS_ENV, Integer.toString(workers));
         env.put(DEVICE_ENV, device);
-        env.put(DEBUG_ERROR_DETAILS_ENV, "true");
+        env.put(DEBUG_ERROR_DETAILS_ENV, "false");
+        env.put("DOCLING_SERVE_API_KEY", serveApiKey);
         // The manager's cold-start readiness gate probes 127.0.0.1:$SQ_APP_PORT (default 8080, the BYO-app
         // contract). docling-serve is a fixed third-party image that ignores SQ_APP_PORT and always binds
         // its own port.

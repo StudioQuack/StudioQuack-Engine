@@ -55,12 +55,12 @@ public class OciImageBuildProgressReporter {
                           String logChunk, String message) {
         ChannelHttpClients clients = httpClients.getIfAvailable();
         if (clients == null) {
-            log.info("[T-31] build-progress skipped ref={} buildId={} — secure channel not enabled",
+            log.info("build-progress skipped ref={} buildId={} — secure channel not enabled",
                     ref, buildId);
             return false;
         }
         if (backendBaseUrl == null || backendBaseUrl.isBlank()) {
-            log.warn("[T-31] build-progress skipped ref={} — sqs.backend.base-url not set", ref);
+            log.warn("build-progress skipped ref={} — sqs.backend.base-url not set", ref);
             return false;
         }
         String effectiveEnv = (envId == null || envId.isBlank()) ? channelProps.getEnvId() : envId;
@@ -84,14 +84,14 @@ public class OciImageBuildProgressReporter {
             HttpResponse<String> resp = ChannelHttp.postJson(
                     clients.get(), url, channelProps.getBearer(), mapper.writeValueAsString(body), TIMEOUT);
             if (!ChannelHttp.isOk(resp.statusCode())) {
-                log.warn("[T-31] build-progress ref={} buildId={} → BE {}: {}",
+                log.warn("build-progress ref={} buildId={} to control plane {}: {}",
                         ref, buildId, resp.statusCode(), ChannelHttp.trim(resp.body()));
                 return false;
             }
-            log.debug("[T-31] build-progress ref={} buildId={} state={} → BE ok", ref, buildId, state);
+            log.debug("build-progress ref={} buildId={} state={} to control plane ok", ref, buildId, state);
             return true;
         } catch (Exception e) {
-            log.warn("[T-31] build-progress ref={} buildId={} failed: {}", ref, buildId, e.toString());
+            log.warn("build-progress ref={} buildId={} failed: {}", ref, buildId, e.toString());
             return false;
         }
     }

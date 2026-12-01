@@ -72,7 +72,7 @@ public class OverlayReversePortRelay {
             t.setDaemon(true);
             return t;
         };
-        return Executors.newCachedThreadPool(tf);
+        return Executors.newFixedThreadPool(64, tf);
     }
 
     /** Legacy single-network form — the default network's address changed. */
@@ -325,6 +325,7 @@ public class OverlayReversePortRelay {
                 final Socket inbound;
                 try {
                     inbound = server.accept();
+                    inbound.setSoTimeout(30_000);
                 } catch (IOException closed) {
                     return;
                 }

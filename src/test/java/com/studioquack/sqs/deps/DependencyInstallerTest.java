@@ -386,14 +386,17 @@ class DependencyInstallerTest {
         assertTrue(pair(argv, "-e", "HOME") >= 0);
         assertTrue(pair(argv, "-e", "PIP_CACHE_DIR") >= 0);
         assertFalse(argv.stream().anyMatch(a -> a.contains("/tmp/.pipcache") || "HOME=/tmp".equals(a)));
-        assertTrue(argv.contains("/tmp/deps/python:/target:rw"));
+        assertTrue(argv.contains("/tmp/deps/python:/target:rw,nosuid,nodev"));
+        assertTrue(pair(argv, "--user", "65534:65534") >= 0);
+        assertTrue(argv.contains("--only-binary"));
+        assertTrue(argv.contains(":all:"));
         int dashIdx = argv.indexOf("--");
         assertEquals("requests==2.31.0", argv.get(argv.size() - 1));
         assertEquals(argv.size() - 1, dashIdx + 1);
         assertFalse(argv.contains("--upgrade"));
         assertTrue(argv.contains("--read-only"));
         assertTrue(pair(argv, "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m") >= 0);
-        assertFalse(argv.contains("--user"));
+        assertTrue(pair(argv, "--user", "65534:65534") >= 0);
     }
 
     @Test
@@ -441,6 +444,8 @@ class DependencyInstallerTest {
                 "/tmp/deps/node", "lodash", "4.17.21", "sq-dep", java.util.Map.of("HOME", "/tmp"));
         assertTrue(pair(argv, "--network", "sqs-build") >= 0);
         assertTrue(argv.contains("--prefix"));
+        assertTrue(argv.contains("--ignore-scripts"));
+        assertTrue(argv.contains("/tmp/deps/node:/target:rw,nosuid,nodev"));
         assertEquals("lodash@4.17.21", argv.get(argv.size() - 1));
         assertFalse(argv.contains("bridge"));
     }

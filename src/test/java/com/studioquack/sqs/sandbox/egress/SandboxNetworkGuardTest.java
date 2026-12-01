@@ -227,7 +227,7 @@ class SandboxNetworkGuardTest {
         assertThrows(IllegalArgumentException.class,
                 () -> SandboxNetworkGuard.validateBuildNetwork(List.of(
                         "podman", "build", "-t", "r", "."), false));
-        // SH-037: degraded=true still refuses --pod, --share, and non-loopback / publish-all flags.
+        // degraded=true still refuses --pod, --share, and non-loopback / publish-all flags.
         assertThrows(IllegalArgumentException.class,
                 () -> SandboxNetworkGuard.validateBuildNetwork(List.of(
                         "podman", "build", "--pod", "hostpod", "-t", "r", "."), true));
@@ -268,7 +268,7 @@ class SandboxNetworkGuardTest {
                     "expected refusal for tail " + badTail);
         }
 
-        // SH-036: SandboxDns rejects hostnames:port, zone IDs, and leading dashes while accepting IPv6.
+        // SandboxDns rejects hostnames:port, zone IDs, and leading dashes while accepting IPv6.
         assertDoesNotThrow(() -> SandboxDns.parse("9.9.9.9,2620:fe::fe"));
         assertThrows(IllegalArgumentException.class, () -> SandboxDns.parse("evil.example:53"));
         assertThrows(IllegalArgumentException.class, () -> SandboxDns.parse("fe80::1%eth0"));

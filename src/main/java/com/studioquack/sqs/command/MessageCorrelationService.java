@@ -147,7 +147,7 @@ public class MessageCorrelationService {
             throw new IllegalArgumentException("businessKey or correlationKey is required");
         }
 
-        // REF-ONLY (Mapping Invariant #15): reject a PHI-bearing payload BEFORE it can reach
+        // REF-ONLY: reject a PHI-bearing payload BEFORE it can reach
         // ACT_*_VARIABLE. Throws IllegalStateException naming the offending key(s).
         RefOnlyVariableGuard.assertRefOnly(variables);
 
@@ -257,7 +257,7 @@ public class MessageCorrelationService {
             case TIMER:
                 return triggerTimer(correlationKey, activityId, variables);
             case TASK:
-                throw new IllegalArgumentException("eventKind TASK is answered through sq-backend's "
+                throw new IllegalArgumentException("eventKind TASK is answered through the control plane's "
                         + "user-task decision endpoint, which needs the workflow, node, instance and decision");
             default:
                 throw new IllegalArgumentException("unsupported eventKind: " + eventKind);

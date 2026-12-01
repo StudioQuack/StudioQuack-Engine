@@ -33,7 +33,7 @@ import java.util.Map;
  * delivers a BPMN message / intermediate message event through the control plane over the reverse
  * channel to a running workflow instance on this environment's embedded Activiti engine.
  *
- * <p>When the payload carries an inline FR-200 {@code apiKeyVerification} envelope (AAD
+ * <p>When the payload carries an inline {@code apiKeyVerification} envelope (AAD
  * {@code "engine-api-key-verify"}), this handler verifies the presented secret in constant time
  * against {@link DaemonWebhookKeyStore} under {@link EngineApiKeyScope#ENGINE_WIDE} before
  * touching the workflow engine. When absent (pre-migration key validated by the control plane),
@@ -46,7 +46,7 @@ public class CorrelateMessageCommandHandler implements DaemonCommandHandler {
     /** Wire command type matching the control plane. */
     public static final String TYPE = "correlate-message";
 
-    /** FR-200 envelope AAD tag for inline zero-knowledge engine API key verification. */
+    /** Envelope AAD tag for inline zero-knowledge engine API key verification. */
     public static final String AAD_API_KEY_VERIFY = "engine-api-key-verify";
 
     /** Wire error returned when inline API key verification fails (invalid, revoked, or wrong scope). */
@@ -172,7 +172,7 @@ public class CorrelateMessageCommandHandler implements DaemonCommandHandler {
     }
 
     /**
-     * Opens the FR-200 {@code apiKeyVerification} envelope ({@code Direction.BE_TO_AGENT},
+     * Opens the {@code apiKeyVerification} envelope ({@code Direction.BE_TO_AGENT},
      * {@code AAD = "engine-api-key-verify"}) and verifies the presented secret in constant time
      * against {@link DaemonWebhookKeyStore} under {@link EngineApiKeyScope#ENGINE_WIDE}.
      * Fails closed on any missing dependency, decryption failure, invalid/revoked key, or wrong scope.

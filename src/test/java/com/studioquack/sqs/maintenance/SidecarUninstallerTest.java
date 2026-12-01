@@ -181,7 +181,7 @@ class SidecarUninstallerTest {
     // --- Mesh agent teardown ----------------------------------------------------------------------
     // `sq-net up` leaves a logged-in node AND a root KeepAlive/Restart= service. The side-car
     // SIGKILLs the daemon, so @PreDestroy cannot be relied on. Operator CLI: down + logout, no
-    // sudo. Privileged removal uses net_root (sudo -n or already-root) so keys/service go too.
+    // sudo of that CLI. The system agent is stopped with launchctl, not by executing its binary.
 
     @Test
     void netSessionIsAlwaysTornDown_evenWithNoOptInFlags() throws Exception {
@@ -194,14 +194,23 @@ class SidecarUninstallerTest {
         SidecarUninstaller.SidecarResult result = sidecar.spawn(ServiceManager.LAUNCHD, false, false, 0L);
 
         String script = readScript(result);
+        assertTrue(script.contains("PATH=\"/usr/bin:/bin:/usr/sbin:/sbin:"), script);
         assertTrue(script.contains("\"$NETCLI\" down"), "sq-net down missing: " + script);
         assertTrue(script.contains("\"$NETCLI\" logout"), "sq-net logout missing: " + script);
         assertTrue(script.contains("side-car: sq-net session torn down"), script);
         assertFalse(script.contains("sudo -n \"$NETCLI\""), "CLI down/logout must not use sudo: " + script);
+        int libraryCli = script.indexOf("NETCLI='/Library/StudioQuack/bin/sq-net'");
+        int legacyCli = script.indexOf("NETCLI='/usr/local/bin/sq-net'");
+        assertTrue(libraryCli >= 0 && legacyCli > libraryCli, script);
         assertTrue(script.contains("net_root launchctl bootout system/com.studioquack.sq-net-agent"), script);
-        assertTrue(script.contains("uninstall-system-daemon"), script);
+        assertTrue(script.contains("launchctl unload /Library/LaunchDaemons/com.studioquack.sq-net-agent.plist"), script);
+        assertTrue(script.contains("/usr/bin/id -u"), script);
+        assertFalse(script.contains("uninstall-system-daemon"), script);
+        assertFalse(script.contains("sudo -n /usr/local/bin/sq-net-agent"), script);
         assertTrue(script.contains("/Library/StudioQuack/net-agent"), script);
+        assertTrue(script.contains("[ -e /usr/local/bin/sq-net ]"), script);
         assertTrue(script.contains("net_root rm -f /usr/local/bin/sq-net"), script);
+        assertTrue(script.contains("net_root rm -f /Library/StudioQuack/bin/sq-net-agent"), script);
         assertTrue(script.contains("side-car: sq-net-agent service and key material removed"), script);
     }
 

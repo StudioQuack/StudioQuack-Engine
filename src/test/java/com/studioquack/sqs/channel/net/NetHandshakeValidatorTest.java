@@ -57,7 +57,7 @@ class NetHandshakeValidatorTest {
         refused(with("javascript:alert(1)", g.authKey(), g.hostname(), g.hubAddresses()));
         refused(with("https://user:pw@control.example.com/", g.authKey(), g.hostname(), g.hubAddresses()));
         refused(with("https://control.example.com/\nPostUp=evil", g.authKey(), g.hostname(), g.hubAddresses()));
-        refused(with("http://10.0.0.5:8080/headscale", g.authKey(), g.hostname(), g.hubAddresses()));
+        refused(with("http://10.0.0.5:8080/coordinator", g.authKey(), g.hostname(), g.hubAddresses()));
         refused(with("http://192.0.2.10:8443/", g.authKey(), g.hostname(), g.hubAddresses()));
         refused(with("http://203.0.113.9:8443/", g.authKey(), g.hostname(), g.hubAddresses()));
         assertDoesNotThrow(() -> NetHandshakeValidator.validate(

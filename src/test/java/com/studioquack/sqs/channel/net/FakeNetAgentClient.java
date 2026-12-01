@@ -107,8 +107,12 @@ public final class FakeNetAgentClient implements NetAgentClient {
     }
 
     public FakeNetAgentClient addPeer(String hostname, String ip, boolean online) {
+        return addPeer(hostname, ip, online, null);
+    }
+
+    public FakeNetAgentClient addPeer(String hostname, String ip, boolean online, String publicKey) {
         List<String> ips = ip == null ? List.of() : List.of(ip);
-        peers.add(new NetAgentStatus.Peer(hostname, ips, online));
+        peers.add(new NetAgentStatus.Peer(hostname, ips, online, publicKey));
         return this;
     }
 

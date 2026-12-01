@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -64,6 +65,9 @@ public final class SandboxNetworkEnsure {
      * before it is covered, so a concurrent spawn must never read that cache as "ready".
      */
     private static final Set<String> READY = ConcurrentHashMap.newKeySet();
+
+    /** One-shot rootless pasta drop-in. Rootful (uid 0) and non-Linux hosts are left alone. */
+    private static final AtomicBoolean PASTA_GUARD = new AtomicBoolean(false);
 
     /** One ensure per network at a time (one lock per sandbox network name). */
     private static final ConcurrentHashMap<String, Object> LOCKS = new ConcurrentHashMap<>();
@@ -164,6 +168,7 @@ public final class SandboxNetworkEnsure {
         if (exec == null) {
             throw new IllegalStateException("cannot ensure podman network: exec is null");
         }
+        installRootlessPastaGuard();
         if (READY.contains(networkName)) {
             return;
         }
@@ -273,7 +278,7 @@ public final class SandboxNetworkEnsure {
             ENSURED_DEGRADED.add(networkName);
             log.warn("sandbox-network: '{}' created WITHOUT isolate/--disable-dns — host podman "
                     + "predates netavark ({}); sibling L2 isolation is OFF for this network, "
-                    + "T-17 --dns pins still apply (CNI does not hijack resolv.conf)",
+                    + "--dns pins still apply (CNI does not hijack resolv.conf)",
                     networkName, firstLine(originalFailure.stderr()));
             return;
         }
@@ -355,6 +360,51 @@ public final class SandboxNetworkEnsure {
 
         return new SandboxNetworkInfo(networkName, subnetCidr, gatewayIp, ipv6SubnetCidr,
                 isolated, dnsDisabled);
+    }
+
+    /**
+     * Rootless pasta maps the container gateway onto the host loopback unless {@code --no-map-gw}
+     * is set. The drop-in is read by rootless podman from the user config directory. Rootful
+     * podman (uid 0) does not get this file.
+     */
+    private static void installRootlessPastaGuard() {
+        if (PASTA_GUARD.get() || !linuxNonRoot()) {
+            PASTA_GUARD.set(true);
+            return;
+        }
+        try {
+            String home = System.getProperty("user.home");
+            if (home == null || home.isBlank()) {
+                PASTA_GUARD.set(true);
+                return;
+            }
+            Path dir = Path.of(home, ".config", "containers", "containers.conf.d");
+            Files.createDirectories(dir);
+            Path file = dir.resolve("99-sq-pasta.conf");
+            Files.writeString(file, "[network]\npasta_options = [\"--no-map-gw\"]\n");
+            log.info("sandbox-network: rootless pasta will not map the gateway onto host loopback");
+            PASTA_GUARD.set(true);
+        } catch (IOException e) {
+            log.debug("sandbox-network: pasta guard not installed: {}", e.toString());
+        }
+    }
+
+    private static boolean linuxNonRoot() {
+        Path status = Path.of("/proc/self/status");
+        if (!Files.isRegularFile(status)) {
+            return false;
+        }
+        try {
+            for (String line : Files.readAllLines(status)) {
+                if (line.startsWith("Uid:")) {
+                    String[] parts = line.trim().split("\\s+");
+                    return parts.length > 1 && !"0".equals(parts[1]);
+                }
+            }
+        } catch (IOException e) {
+            return false;
+        }
+        return false;
     }
 
     private static List<String> createIsolatedArgv(String cliPath, String networkName) {

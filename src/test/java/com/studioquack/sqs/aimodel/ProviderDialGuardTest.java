@@ -73,12 +73,13 @@ class ProviderDialGuardTest {
             assertEquals(403, blocked.statusCode(), "DNS rebinding to link-local metadata IP must be blocked on connect");
             assertEquals(0, targetHits.get());
 
-            HttpResponse<String> ok = guarded.send(
+            HttpResponse<String> alias = guarded.send(
                     HttpRequest.newBuilder(URI.create("http://local-alias.example:" + target.getAddress().getPort() + "/v1/models"))
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofString());
-            assertEquals(200, ok.statusCode());
-            assertEquals(1, targetHits.get());
+            assertEquals(403, alias.statusCode(),
+                    "a public name that resolves to loopback is not a literal loopback target");
+            assertEquals(0, targetHits.get());
         } finally {
             ProviderDialGuard.dnsLookup = prev;
             target.stop(0);

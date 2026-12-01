@@ -1193,7 +1193,7 @@ public class BpmnGenerationService {
      * evaluated, and the intermediate conditional/multiple catches would degrade into a sandbox
      * service task. A business.rule.task is not executable either: the daemon ships no DMN/rules
      * engine, so the emitted BusinessRuleTask's ruleNames could never resolve and the token failed
-     * at runtime. Fail the deploy loudly instead (old-audit M2, deep-audit M2/M3).
+     * at runtime. Fail the deploy loudly instead.
      */
     private static final Set<String> UNSUPPORTED_STANDARD_TYPES = Set.of(
             "complex.gateway", "cancel.end.event",

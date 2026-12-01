@@ -155,6 +155,7 @@ public final class NetHandshakeValidator {
                 throw malformed("meshPeers envId malformed");
             }
             requireNoControlChars("meshPeers.name", p.name());
+            requireNoControlChars("meshPeers.nodePublic", p.nodePublic());
             for (String scope : p.scopes()) {
                 if (scope == null || (!"*".equals(scope) && !SCOPE.matcher(scope).matches())) {
                     throw malformed("meshPeers scope malformed");

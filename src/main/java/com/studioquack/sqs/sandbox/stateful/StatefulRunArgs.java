@@ -57,9 +57,12 @@ public final class StatefulRunArgs {
         Integer publishContainerPort;
         /** Pinned resolvers; same default as the ephemeral path (never the bridge DNS). */
         List<String> dnsServers = com.studioquack.sqs.sandbox.egress.SandboxDns.defaults();
-        /** Pid cgroup cap. Always emitted unless {@link #unlimited}. */
+        /** Pid cgroup cap. Always emitted, including when {@link #unlimited} is set. */
         int pidsLimit = 1024;
-        /** The built-in node library: no --memory / --cpus / --storage-opt / --pids-limit at all. */
+        /**
+         * Built-in node library: omit memory, cpu, and storage caps so the library does not starve.
+         * {@code --pids-limit} is still emitted.
+         */
         boolean unlimited;
         /** A temporary container ({@link StatefulInstance#isTemporary}): {@link #TEMPORARY_LABEL}. */
         boolean temporary;
@@ -296,21 +299,25 @@ public final class StatefulRunArgs {
                     "sandbox: seccomp profile path empty while isolation-enforce requires a profile");
         }
 
-        // Resource caps (kept — "caps always applied" invariant holds for stateful too), except a
-        // controller the host proved it cannot apply (CgroupCaps) and the built-in node library, which
-        // runs with none (unlimited).
+        // Resource caps stay on, except a controller the host proved it cannot apply (CgroupCaps).
+        // The built-in node library omits memory/cpu/storage (unlimited) but still gets a finite pid cap.
         StatefulCaps caps = spec.unlimited ? StatefulCaps.uncapped() : spec.caps;
         if (caps.ramMb() > 0 && CgroupCaps.applies(CgroupCaps.Controller.MEMORY)) {
+            int ramMb = caps.ramMb();
+            if (ramMb < 8192 && spec.instanceId != null
+                    && StatefulInstance.isBuiltinNodeLibrary(spec.instanceId)) {
+                ramMb = 8192;
+            }
             a.add("--memory");
-            a.add(caps.ramMb() + "m");
+            a.add(ramMb + "m");
             a.add("--memory-swap");
-            a.add(caps.ramMb() + "m");
+            a.add(ramMb + "m");
         }
-        if (caps.cpu() > 0 && CgroupCaps.applies(CgroupCaps.Controller.CPU)) {
+        if (!spec.unlimited && caps.cpu() > 0 && CgroupCaps.applies(CgroupCaps.Controller.CPU)) {
             a.add("--cpus");
             a.add(Integer.toString(caps.cpu()));
         }
-        if (caps.diskMb() > 0) {
+        if (!spec.unlimited && caps.diskMb() > 0) {
             // Writable-layer size cap (overlay). Best-effort: runtimes without the storage
             // driver opt ignore it; the named volume carries the persistent data regardless.
             a.add("--storage-opt");
@@ -318,16 +325,17 @@ public final class StatefulRunArgs {
         }
         // One shared flag shape with the ephemeral/warm path (HardeningArgs).
         HardeningArgs.appendGpuCap(a, caps.hasGpu() ? caps.gpu() : 0);
-        // Every stateful container gets a pid cap, including platform side-cars whose RAM/CPU are
-        // otherwise the host ceiling or unset.
-        if (!spec.unlimited) {
-            if (spec.pidsLimit <= 0) {
+        // Every stateful container gets a pid cap, including the built-in node library.
+        int pids = spec.pidsLimit;
+        if (pids <= 0) {
+            if (!spec.unlimited) {
                 throw new IllegalStateException("stateful: --pids-limit must be > 0");
             }
-            if (CgroupCaps.applies(CgroupCaps.Controller.PIDS)) {
-                a.add("--pids-limit");
-                a.add(Integer.toString(spec.pidsLimit));
-            }
+            pids = 1024;
+        }
+        if (CgroupCaps.applies(CgroupCaps.Controller.PIDS)) {
+            a.add("--pids-limit");
+            a.add(Integer.toString(pids));
         }
 
         // Name only. The caller puts the values on the podman child process.

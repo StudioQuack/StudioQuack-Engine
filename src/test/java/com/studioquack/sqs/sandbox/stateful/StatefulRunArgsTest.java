@@ -143,7 +143,7 @@ class StatefulRunArgsTest {
                 .build()
                 .toArgv();
         assertTrue(pair(argv, "--label", StatefulRunArgs.DISPATCH_LABEL + "=1") >= 0,
-                "dispatch-capable instances stamp studioquack.sqs.dispatch=1 for D109 reconcile");
+                "dispatch-capable instances stamp studioquack.sqs.dispatch=1 for reconcile");
         assertFalse(argv.contains(StatefulRunArgs.DISPATCH_LABEL + "=true"),
                 "capable value is always 1, never true");
     }
@@ -221,18 +221,19 @@ class StatefulRunArgsTest {
         assertFalse(argv.contains("--memory-swap"));
     }
 
-    /** The built-in node library runs with no limits, even when caps are passed in. */
+    /** The built-in node library omits memory, cpu, and storage caps but keeps a finite pid cap. */
     @Test
-    void unlimited_emits_no_resource_limit_at_all() {
+    void unlimited_omits_memory_cpu_and_storage_but_keeps_pids_limit() {
         List<String> argv = StatefulRunArgs.builder("podman", "img", "c")
                 .caps(StatefulCaps.defaults())
                 .pidsLimit(0)
                 .unlimited(true)
                 .build()
                 .toArgv();
-        for (String flag : List.of("--memory", "--memory-swap", "--cpus", "--storage-opt", "--pids-limit")) {
+        for (String flag : List.of("--memory", "--memory-swap", "--cpus", "--storage-opt")) {
             assertFalse(argv.contains(flag), flag + " must not be emitted");
         }
+        assertTrue(pair(argv, "--pids-limit", "1024") >= 0, "pid cap stays finite");
     }
 
     @Test

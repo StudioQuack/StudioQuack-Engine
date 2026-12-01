@@ -68,8 +68,49 @@ class CliNetAgentClientTest {
         assertEquals("env-x", online.hostname());
         assertEquals("100.64.0.20", online.primaryIp().orElseThrow());
         assertTrue(online.online());
+        assertEquals("nodekey:peer-x", online.publicKey());
+        assertEquals("nodekey:peer-off", st.peerByEnvId("offline").orElseThrow().publicKey());
         assertTrue(st.peerByEnvId("offline").isPresent());
         assertFalse(st.peerByEnvId("offline").orElseThrow().online());
+    }
+
+    @Test
+    void parseStatus_prefersPublicKeyFieldOverTheMapKey() throws Exception {
+        String json = """
+                {"BackendState":"Running","Peer":{
+                  "nodekey:from-map":{"HostName":"env-a","TailscaleIPs":["100.64.0.2"],"Online":true},
+                  "not-a-key":{"HostName":"env-b","PublicKey":"nodekey:from-field",
+                    "TailscaleIPs":["100.64.0.3"],"Online":true}
+                }}
+                """;
+        NetAgentStatus st = new CliNetAgentClient("sq-net", "sqnet0", new ObjectMapper()).parseStatus(json);
+        assertEquals("nodekey:from-map", st.peerByEnvId("a").orElseThrow().publicKey());
+        assertEquals("nodekey:from-field", st.peerByEnvId("b").orElseThrow().publicKey());
+    }
+
+    @Test
+    void resolveCliPath_onMacPrefersLibraryBinary_andNeverSelectsTheAgent() {
+        Path library = Path.of(CliNetAgentClient.MAC_LIBRARY_CLI);
+        Path usrLocal = Path.of(CliNetAgentClient.USR_LOCAL_CLI);
+        java.util.Set<Path> present = new java.util.HashSet<>();
+        present.add(library);
+        present.add(usrLocal);
+        present.add(Path.of("/usr/local/bin/sq-net-agent"));
+        java.util.function.Predicate<Path> executable = present::contains;
+
+        assertEquals(library.toString(),
+                CliNetAgentClient.resolveCliPath("sq-net", "Mac OS X", executable));
+        present.remove(library);
+        assertEquals(usrLocal.toString(),
+                CliNetAgentClient.resolveCliPath("sq-net", "Mac OS X", executable));
+        assertEquals("sq-net",
+                CliNetAgentClient.resolveCliPath("/usr/local/bin/sq-net-agent", "Mac OS X", path -> false));
+        assertEquals("/tmp/sq-net",
+                CliNetAgentClient.resolveCliPath("/tmp/sq-net", "Mac OS X", path -> false));
+        assertEquals("sq-net",
+                CliNetAgentClient.resolveCliPath("sq-net", "Linux", executable));
+        assertFalse(CliNetAgentClient.resolveCliPath("sq-net", "Mac OS X", executable)
+                .endsWith("sq-net-agent"));
     }
 
     @Test

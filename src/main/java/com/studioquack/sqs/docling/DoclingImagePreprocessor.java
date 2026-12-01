@@ -12,6 +12,8 @@ import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 import java.util.Iterator;
 import java.util.Locale;
 import java.util.Set;
@@ -57,6 +59,9 @@ public class DoclingImagePreprocessor {
      * proportionally and re-encoded as PNG; everything else is returned unchanged.
      */
     public PreparedDocument prepare(byte[] bytes, String filename, String mimeType) {
+        if (bytes != null && isOfficeZip(filename)) {
+            rejectOfficeZipBomb(bytes);
+        }
         if (bytes == null || !isImage(filename, mimeType)) {
             return new PreparedDocument(bytes, filename, mimeType);
         }
@@ -74,7 +79,7 @@ public class DoclingImagePreprocessor {
             if (maxImageLongEdgePx <= 0 || Math.max(headerW, headerH) <= maxImageLongEdgePx) {
                 return new PreparedDocument(bytes, filename, mimeType);
             }
-        } else if (maxImageLongEdgePx <= 0) {
+        } else {
             return new PreparedDocument(bytes, filename, mimeType);
         }
 
@@ -158,10 +163,36 @@ public class DoclingImagePreprocessor {
             }
             ImageReader reader = readers.next();
             try {
-                reader.setInput(iis, true, true);
-                int w = reader.getWidth(0);
-                int h = reader.getHeight(0);
-                return new int[] { w, h };
+                // seekForwardOnly would make getNumImages(true) fail on a normal PNG.
+                reader.setInput(iis, false, true);
+                int frames;
+                try {
+                    frames = reader.getNumImages(true);
+                } catch (Exception unreadable) {
+                    return null;
+                }
+                if (frames <= 0) {
+                    return null;
+                }
+                long pixels = 0;
+                int w0 = 0;
+                int h0 = 0;
+                for (int i = 0; i < frames; i++) {
+                    int w = reader.getWidth(i);
+                    int h = reader.getHeight(i);
+                    if (w <= 0 || h <= 0) {
+                        return null;
+                    }
+                    if (i == 0) {
+                        w0 = w;
+                        h0 = h;
+                    }
+                    pixels += (long) w * (long) h;
+                    if (pixels > MAX_IMAGE_PIXELS) {
+                        return new int[] { Integer.MAX_VALUE, 2 };
+                    }
+                }
+                return new int[] { w0, h0 };
             } finally {
                 reader.dispose();
             }
@@ -169,6 +200,41 @@ public class DoclingImagePreprocessor {
             log.warn("docling: image header probe failed (name={}, size={}, mime={}): {}",
                     filename, bytes.length, mimeType, e.toString());
             return null;
+        }
+    }
+
+    private static boolean isOfficeZip(String filename) {
+        String ext = extensionOf(filename);
+        return "docx".equals(ext) || "xlsx".equals(ext) || "pptx".equals(ext);
+    }
+
+    /** Rejects zip entries whose declared ratio or uncompressed size would expand without bound. */
+    private static void rejectOfficeZipBomb(byte[] bytes) {
+        try (ZipInputStream zin = new ZipInputStream(new ByteArrayInputStream(bytes))) {
+            ZipEntry entry;
+            int entries = 0;
+            long declared = 0;
+            while ((entry = zin.getNextEntry()) != null) {
+                entries++;
+                if (entries > 4096) {
+                    throw new DoclingConversionException("office archive has too many entries");
+                }
+                long size = entry.getSize();
+                long compressed = entry.getCompressedSize();
+                if (size > 0) {
+                    declared += size;
+                    if (compressed > 0 && size / compressed > 100) {
+                        throw new DoclingConversionException("office archive compression ratio is too high");
+                    }
+                }
+                if (declared > 64L * 1024 * 1024) {
+                    throw new DoclingConversionException("office archive uncompressed size is too large");
+                }
+            }
+        } catch (DoclingConversionException rejected) {
+            throw rejected;
+        } catch (Exception e) {
+            throw new DoclingConversionException("office archive could not be scanned");
         }
     }
 

@@ -1,6 +1,9 @@
 package com.studioquack.sqs.channel.net;
 
+import com.studioquack.sqs.channel.wg.GrantedPeerDirectory;
 import org.junit.jupiter.api.Test;
+
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -39,16 +42,38 @@ class PeerAddressResolverTest {
         assertTrue(resolver.resolve("x").isEmpty(), "offline must not yield an address");
     }
 
-    // 2026-11-05 — a re-registered node can sit next to its stale twin (same env-<id> hostname)
-    // until the coordinator drops it; the map is key-ordered, so the offline twin often came first.
     @Test
-    void staleOfflineTwinFirst_stillResolvesTheOnlineNode() {
+    void duplicateHostname_withoutANodeKey_isEmpty() {
         PeerAddressResolver resolver = new PeerAddressResolver(new FakeNetAgentClient()
                 .withBackendState("Running")
-                .addPeer("env-x", "100.64.0.20", false)
-                .addPeer("env-x", "100.64.0.33", true));
+                .addPeer("env-x", "100.64.0.20", false, "nodekey:stale")
+                .addPeer("env-x", "100.64.0.33", true, "nodekey:live"));
 
-        assertEquals(java.util.Optional.of("100.64.0.33"), resolver.resolve("x"));
+        assertTrue(resolver.resolve("x").isEmpty());
+    }
+
+    @Test
+    void expectedNodeKey_selectsThatPeerEvenWhenHostnamesCollide() {
+        GrantedPeerDirectory granted = new GrantedPeerDirectory();
+        granted.replace("default", List.of(new GrantedPeerDirectory.GrantedPeer(
+                "x", "box", List.of("execute"), "nodekey:live")));
+        PeerAddressResolver resolver = new PeerAddressResolver(new FakeNetAgentClient()
+                .withBackendState("Running")
+                .addPeer("env-x", "100.64.0.20", false, "nodekey:stale")
+                .addPeer("env-other", "100.64.0.33", true, "nodekey:live"), granted);
+
+        assertEquals("100.64.0.33", resolver.resolve("x").orElseThrow());
+    }
+
+    @Test
+    void expectedNodeKey_doesNotAcceptAHostnameOnlyMatch() {
+        GrantedPeerDirectory granted = new GrantedPeerDirectory();
+        granted.replace("default", List.of(new GrantedPeerDirectory.GrantedPeer(
+                "x", "box", List.of("execute"), "nodekey:expected")));
+        PeerAddressResolver resolver = new PeerAddressResolver(new FakeNetAgentClient()
+                .addPeer("env-x", "100.64.0.20", true, "nodekey:other"), granted);
+
+        assertTrue(resolver.resolve("x").isEmpty());
     }
 
     @Test

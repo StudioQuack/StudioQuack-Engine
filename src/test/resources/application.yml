@@ -1,0 +1,9 @@
+# Keeps test state out of the working tree. Channel state follows the same temp root.
+sqs:
+  data-dir: ${java.io.tmpdir}/sqs-test-${random.uuid}
+  channel:
+    data-dir: ${sqs.data-dir}/channel
+  overlay:
+    execute-port: ${SQS_OVERLAY_EXECUTE_PORT:8443}
+
+SQS_DATA_DIR: ${sqs.data-dir}

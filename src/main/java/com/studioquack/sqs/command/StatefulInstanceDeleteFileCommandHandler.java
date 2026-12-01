@@ -131,10 +131,18 @@ public class StatefulInstanceDeleteFileCommandHandler implements DaemonCommandHa
                             + templateId + "/");
         }
 
-        // Argv form — path is its own element; no shell injection surface.
+        String qDir = BespokeFilePaths.shSingleQuote(BespokeFilePaths.containerDir(templateId));
+        String qPath = BespokeFilePaths.shSingleQuote(exactPath);
+        String script = String.join("\n",
+                "set -eu",
+                "if [ -L /data ] || [ -L /data/sq-bespoke ] || [ -L " + qDir + " ]; then",
+                "  echo refusing symlink >&2",
+                "  exit 1",
+                "fi",
+                "rm -f " + qPath);
         List<String> argv = List.of(
                 cli.cliPath(), "exec", inst.containerName(),
-                "rm", "-f", exactPath);
+                "sh", "-c", script);
 
         OciCli.Result r = cli.run(argv, DELETE_TIMEOUT);
         if (r.timedOut() || r.exitCode() != 0) {
@@ -142,13 +150,13 @@ public class StatefulInstanceDeleteFileCommandHandler implements DaemonCommandHa
             if (err == null || err.isBlank()) {
                 err = r.timedOut() ? "timed out" : ("exit=" + r.exitCode());
             }
-            log.warn("[T-29] stateful-instance-delete-file failed templateId={} name={}: {}",
+            log.warn("stateful-instance-delete-file failed templateId={} name={}: {}",
                     templateId, name, err);
             return DaemonCommandOutcome.failed(
                     "stateful-instance-delete-file failed: " + err);
         }
 
-        log.info("[T-29] bespoke delete templateId={} name={}", templateId, name);
+        log.info("bespoke delete templateId={} name={}", templateId, name);
         return DaemonCommandOutcome.ok("{}");
     }
 

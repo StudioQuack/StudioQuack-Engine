@@ -141,7 +141,7 @@ public class StatefulInstanceListFilesCommandHandler implements DaemonCommandHan
             if (err == null || err.isBlank()) {
                 err = r.timedOut() ? "timed out" : ("exit=" + r.exitCode());
             }
-            log.warn("[T-29] stateful-instance-list-files failed templateId={}: {}",
+            log.warn("stateful-instance-list-files failed templateId={}: {}",
                     templateId, err);
             return DaemonCommandOutcome.failed(
                     "stateful-instance-list-files failed: " + err);

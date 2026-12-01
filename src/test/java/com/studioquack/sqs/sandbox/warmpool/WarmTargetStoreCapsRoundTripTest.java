@@ -63,7 +63,7 @@ class WarmTargetStoreCapsRoundTripTest {
         WarmTargetEntry e = loaded.get(0);
         assertEquals(imageRef, e.imageRef());
         assertNotNull(e.caps());
-        assertEquals(1, e.caps().gpu(), "D110 — the gpu cap must survive a daemon restart");
+        assertEquals(1, e.caps().gpu(), "the gpu cap must survive a daemon restart");
         assertEquals(2.0, e.caps().cpu());
     }
 }

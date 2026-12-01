@@ -62,7 +62,7 @@ public class ReleaseSignatureVerifier {
             if (required) {
                 throw new ReleaseSignatureException(what + " is unsigned and sqs.release.signing.required=true");
             }
-            log.warn("release-signing: {} is unsigned — accepted during the signing transition (T-13)", what);
+            log.warn("release-signing: {} is unsigned — accepted while signing is not required", what);
             return;
         }
         if (keys.isEmpty()) {

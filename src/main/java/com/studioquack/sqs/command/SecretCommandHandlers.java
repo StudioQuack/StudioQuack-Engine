@@ -176,6 +176,13 @@ final class SecretCommandHandlers {
                 .kemIkmStore(osSecrets, namespace, channel.getEnvId(), dataDir));
         EnvelopeClient envelopeClient = EnvelopeClient.preferKemIkm(
                 channel.getEnvId(), kemIkm, channel.getInstallerBearer(), mapper);
+        if (command.commandId() != null && !command.commandId().isBlank()) {
+            try {
+                return envelopeClient.openJson(envelope, aadTag + ":" + command.commandId(), type);
+            } catch (Exception bound) {
+                return envelopeClient.openJson(envelope, aadTag, type);
+            }
+        }
         return envelopeClient.openJson(envelope, aadTag, type);
     }
 

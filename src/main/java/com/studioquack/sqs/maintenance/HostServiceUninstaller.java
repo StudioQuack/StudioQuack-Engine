@@ -9,6 +9,7 @@ import org.springframework.stereotype.Component;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -40,6 +41,8 @@ public class HostServiceUninstaller {
     private static final long CMD_TIMEOUT_MS = 8_000L;
     /** Default delay before detached bootout/stop when caller omits grace. */
     private static final long DEFAULT_DEFERRED_DELAY_MS = 5_000L;
+    /** Uninstall tools resolve here before any user-writable directory. */
+    private static final String SYSTEM_PATH_PREFIX = "/usr/bin:/bin:/usr/sbin:/sbin";
 
     /** Outcome echoed into the uninstall ACK message / notes. */
     public record UnloadResult(boolean serviceDisabled, boolean unitFileRemoved,
@@ -131,10 +134,12 @@ public class HostServiceUninstaller {
 
     private UnloadResult unloadLaunchd(long deferredDelayMs) {
         List<String> notes = new ArrayList<>();
+        removeMacOsNetAgent(notes);
         List<String> labels = resolveLaunchdLabels();
         if (labels.isEmpty()) {
-            return UnloadResult.empty("launchd: could not resolve service label ("
+            notes.add("launchd: could not resolve service label ("
                     + SERVICE_LABEL_ENV + " / XPC_SERVICE_NAME / LaunchAgents scan)");
+            return new UnloadResult(false, false, false, "", List.copyOf(notes));
         }
 
         boolean anyDisabled = false;
@@ -211,7 +216,8 @@ public class HostServiceUninstaller {
         long delaySec = Math.max(1L, (deferredDelayMs + 999L) / 1000L);
         String plistPath = plist.toAbsolutePath().normalize().toString().replace("'", "'\\''");
         // nohup + background so the helper outlives JVM exit (SIGHUP-safe).
-        String inner = "sleep " + delaySec
+        String inner = "PATH=\"" + SYSTEM_PATH_PREFIX + ":${PATH:-}\"; export PATH"
+                + "; sleep " + delaySec
                 + "; launchctl bootout 'gui/" + uid + "/" + label + "' 2>/dev/null"
                 + "; launchctl bootout 'user/" + uid + "/" + label + "' 2>/dev/null"
                 + "; rm -f '" + plistPath + "'";
@@ -274,7 +280,8 @@ public class HostServiceUninstaller {
                                                 List<String> notes) {
         long delaySec = Math.max(1L, (deferredDelayMs + 999L) / 1000L);
         String scope = unit.userScope() ? "systemctl --user" : "systemctl";
-        String inner = "sleep " + delaySec
+        String inner = "PATH=\"" + SYSTEM_PATH_PREFIX + ":${PATH:-}\"; export PATH"
+                + "; sleep " + delaySec
                 + "; " + scope + " stop " + unit.name() + " 2>/dev/null"
                 + "; " + scope + " reset-failed " + unit.name() + " 2>/dev/null"
                 + "; " + scope + " disable " + unit.name() + " 2>/dev/null";
@@ -420,7 +427,133 @@ public class HostServiceUninstaller {
         }
         runOk(List.of("sc.exe", "stop", "sq-net-agent"), notes, "sc stop sq-net-agent");
         runOk(List.of("sc.exe", "delete", "sq-net-agent"), notes, "sc delete sq-net-agent");
-        notes.add("windows mesh agent teardown attempted (service + ProgramFiles/ProgramData state)");
+        removeWindowsNetAgentState(notes);
+        notes.add("windows mesh agent teardown attempted (service + net-agent state directory)");
+    }
+
+    /**
+     * Deletes only {@code %ProgramData%\StudioQuack\net-agent} (including server-state.conf).
+     * Sibling products under {@code StudioQuack} are left in place.
+     */
+    private void removeWindowsNetAgentState(List<String> notes) {
+        String programData = trim(hostEnv.get("ProgramData"));
+        if (programData.isEmpty()) {
+            programData = trim(hostEnv.get("PROGRAMDATA"));
+        }
+        if (programData.isEmpty()) {
+            programData = "C:\\ProgramData";
+        }
+        String stateDir = windowsNetAgentStateDir(programData);
+        if (stateDir == null) {
+            notes.add("windows: skipped net-agent state removal");
+            return;
+        }
+        String command = "Remove-Item -LiteralPath " + powershellSingleQuote(stateDir)
+                + " -Recurse -Force -ErrorAction SilentlyContinue";
+        runOk(List.of("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command),
+                notes, "remove net-agent state directory");
+    }
+
+    /** ProgramData child only. Rejects newlines so the path cannot break out of the quoted literal. */
+    static String windowsNetAgentStateDir(String programData) {
+        if (programData == null) {
+            return null;
+        }
+        String root = programData.trim();
+        if (root.isEmpty() || root.indexOf('\r') >= 0 || root.indexOf('\n') >= 0 || root.indexOf('"') >= 0) {
+            return null;
+        }
+        while (root.endsWith("\\") || root.endsWith("/")) {
+            root = root.substring(0, root.length() - 1);
+        }
+        if (root.isEmpty()) {
+            return null;
+        }
+        return root + "\\StudioQuack\\net-agent";
+    }
+
+    static String powershellSingleQuote(String value) {
+        return "'" + value.replace("'", "''") + "'";
+    }
+
+    /**
+     * macOS mesh-agent teardown. {@code /Library/StudioQuack/bin/sq-net} wins over the legacy
+     * {@code /usr/local/bin/sq-net} symlink. The agent binary is removed, never executed.
+     */
+    private void removeMacOsNetAgent(List<String> notes) {
+        Path cli = resolveMacNetCli(
+                Path.of("/Library/StudioQuack/bin/sq-net"),
+                Path.of("/usr/local/bin/sq-net"));
+        if (cli != null) {
+            runOk(List.of(cli.toString(), "down"), notes, "sq-net down");
+            runOk(List.of(cli.toString(), "logout"), notes, "sq-net logout");
+        }
+        List<String> bootout = asRoot("/bin/launchctl", "bootout", "system/com.studioquack.sq-net-agent");
+        ProcessResult boot = safeRun(bootout);
+        if (bootoutVerbMissing(boot)) {
+            runOk(asRoot("/bin/launchctl", "unload",
+                            "/Library/LaunchDaemons/com.studioquack.sq-net-agent.plist"),
+                    notes, "launchctl unload sq-net-agent");
+        } else if (boot.exitCode() != 0) {
+            notes.add("launchctl bootout system sq-net-agent exited " + boot.exitCode());
+        }
+        removeFileIfPresent(Path.of("/Library/LaunchDaemons/com.studioquack.sq-net-agent.plist"),
+                notes, "remove sq-net-agent plist");
+        removeFileIfPresent(Path.of("/Library/StudioQuack/bin/sq-net-agent"), notes, "remove library sq-net-agent");
+        removeFileIfPresent(Path.of("/Library/StudioQuack/bin/sq-net"), notes, "remove library sq-net");
+        removeFileIfPresent(Path.of("/usr/local/bin/sq-net-agent"), notes, "remove legacy sq-net-agent");
+        removeFileIfPresent(Path.of("/usr/local/bin/sq-net"), notes, "remove legacy sq-net");
+    }
+
+    /** Library CLI first; legacy symlink only when the library binary is absent. */
+    static Path resolveMacNetCli(Path libraryCli, Path legacyCli) {
+        if (isExecutableFile(libraryCli)) {
+            return libraryCli;
+        }
+        if (isExecutableFile(legacyCli)) {
+            return legacyCli;
+        }
+        return null;
+    }
+
+    private static boolean isExecutableFile(Path path) {
+        if (path == null || !Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+            return false;
+        }
+        if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+            return false;
+        }
+        return Files.isExecutable(path);
+    }
+
+    private void removeFileIfPresent(Path path, List<String> notes, String label) {
+        if (path == null || !Files.exists(path, LinkOption.NOFOLLOW_LINKS)
+                || Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        runOk(asRoot("/bin/rm", "-f", "--", path.toString()), notes, label);
+    }
+
+    /** Root helper for launchctl/rm. Refuses to execute the mesh agent binary. */
+    private List<String> asRoot(String... argv) {
+        if (argv.length == 0 || argv[0].endsWith("sq-net-agent") || argv[0].endsWith("sq-net")) {
+            throw new IllegalArgumentException("refusing to execute mesh binary");
+        }
+        List<String> cmd = new ArrayList<>();
+        if (hostEnv.userId() != 0L) {
+            cmd.add("/usr/bin/sudo");
+            cmd.add("-n");
+        }
+        cmd.addAll(List.of(argv));
+        return List.copyOf(cmd);
+    }
+
+    private static boolean bootoutVerbMissing(ProcessResult result) {
+        if (result == null) {
+            return true;
+        }
+        String out = result.output() == null ? "" : result.output().toLowerCase(Locale.ROOT);
+        return out.contains("unrecognized") || out.contains("unknown subcommand");
     }
 
     /** {@link ProcessRunner#run} that swallows failures — used for existence probes. */
@@ -535,10 +668,14 @@ public class HostServiceUninstaller {
                     return n.longValue();
                 }
             } catch (Exception ignored) {
-                // Fall through to `id -u`.
+                // Fall through to /usr/bin/id.
             }
             try {
-                Process p = new ProcessBuilder("id", "-u").start();
+                ProcessBuilder pb = new ProcessBuilder("/usr/bin/id", "-u");
+                String inherited = pb.environment().get("PATH");
+                pb.environment().put("PATH", SYSTEM_PATH_PREFIX
+                        + (inherited == null || inherited.isBlank() ? "" : ":" + inherited));
+                Process p = pb.start();
                 String out = new String(p.getInputStream().readAllBytes()).trim();
                 p.waitFor();
                 return Long.parseLong(out);

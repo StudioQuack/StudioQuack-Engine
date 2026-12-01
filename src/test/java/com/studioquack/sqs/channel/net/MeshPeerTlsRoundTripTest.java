@@ -161,6 +161,18 @@ class MeshPeerTlsRoundTripTest {
     }
 
     @Test
+    void sha256Thumbprint_isUnpaddedBase64UrlOfTheEncodedCert() throws Exception {
+        Pki pki = pki();
+        String thumb = MeshTls.sha256Thumbprint(pki.leaf());
+        assertFalse(thumb.contains("="));
+        assertFalse(thumb.contains("+"));
+        assertFalse(thumb.contains("/"));
+        byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(pki.leaf().getEncoded());
+        assertEquals(Base64.getUrlEncoder().withoutPadding().encodeToString(digest), thumb);
+        assertEquals("env-peer1", MeshTls.commonName(pki.leaf()));
+    }
+
+    @Test
     void meshPeerHttpReachesOverlayPeerListenerOverTls() throws Exception {
         Pki pki = pki();
         SSLContext serverCtx = MeshTls.serverContext(pki.leafKp().getPrivate(), pki.leaf(), null);

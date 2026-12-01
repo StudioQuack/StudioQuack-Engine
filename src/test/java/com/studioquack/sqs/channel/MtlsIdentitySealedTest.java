@@ -7,6 +7,7 @@ import com.studioquack.sqs.secrets.SecretStoreNamespace;
 import com.studioquack.sqs.secrets.os.InMemorySecretManager;
 import com.studioquack.sqs.secrets.os.OsSecretManager;
 import com.studioquack.sqs.secrets.os.OsSecretManagerProperties;
+import com.studioquack.sqs.secrets.os.SecretStoreUnavailableException;
 import com.studioquack.sqs.secrets.os.UnavailableSecretManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -99,7 +100,7 @@ class MtlsIdentitySealedTest {
     void custodyUnavailable_persistsPlaintextFallback_andStillWorks() throws Exception {
         DaemonFileCustody noCustody = custody(new UnavailableSecretManager(), ENV_A);
 
-        String first = MtlsIdentity.loadOrCreate(dataDir, noCustody.mtlsIdentityKey(dataDir))
+        String first = MtlsIdentity.loadOrCreate(dataDir, noCustody.mtlsIdentityKey(dataDir), false)
                 .csrPublicKeyPem();
 
         assertTrue(Files.readString(keyPath()).contains("BEGIN PRIVATE KEY"),
@@ -107,6 +108,17 @@ class MtlsIdentitySealedTest {
         // A legacy (custody-less) reader — e.g. an older binary — loads the same file.
         String legacyReload = MtlsIdentity.loadOrCreate(dataDir).csrPublicKeyPem();
         assertEquals(first, legacyReload);
+    }
+
+    @Test
+    void custodyRequired_doesNotWritePlaintext() throws Exception {
+        DaemonFileCustody noCustody = custody(new UnavailableSecretManager(), ENV_A);
+        MtlsIdentity id = MtlsIdentity.loadOrCreate(dataDir, noCustody.mtlsIdentityKey(dataDir));
+        IllegalStateException ex = assertThrows(IllegalStateException.class, id::csrPublicKeyPem);
+        assertTrue(ex.getCause() instanceof SecretStoreUnavailableException);
+        if (Files.exists(keyPath())) {
+            assertFalse(Files.readString(keyPath()).contains("BEGIN PRIVATE KEY"));
+        }
     }
 
     // --- helpers ------------------------------------------------------------------------------

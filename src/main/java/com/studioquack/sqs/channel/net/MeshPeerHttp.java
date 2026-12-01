@@ -1,8 +1,12 @@
 package com.studioquack.sqs.channel.net;
 
+import com.studioquack.common.security.tls.RotatingKeyManager;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
+import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
 import java.net.http.HttpClient;
@@ -20,13 +24,34 @@ public final class MeshPeerHttp {
     private volatile String meshCaPem;
     private final ConcurrentHashMap<String, HttpClient> byEnv = new ConcurrentHashMap<>();
     private final NetTelemetry telemetry;
+    private final ObjectProvider<ListenerKeyStore> listenerKeyProvider;
+    private volatile ListenerKeyStore directKeys;
 
     public MeshPeerHttp() {
-        this(null);
+        this(null, null);
     }
 
     public MeshPeerHttp(NetTelemetry telemetry) {
+        this(telemetry, null);
+    }
+
+    @Autowired
+    public MeshPeerHttp(NetTelemetry telemetry, ObjectProvider<ListenerKeyStore> listenerKeys) {
         this.telemetry = telemetry;
+        this.listenerKeyProvider = listenerKeys;
+    }
+
+    /**
+     * Installs the listener identity used as the outbound client certificate. Safe before the
+     * leaf exists: the key manager re-reads it on each handshake.
+     */
+    public void installListenerKeys(ListenerKeyStore keys) {
+        this.directKeys = keys;
+        var previous = new java.util.ArrayList<>(byEnv.values());
+        byEnv.clear();
+        for (HttpClient old : previous) {
+            shutdownQuietly(old);
+        }
     }
 
     public void installMeshCa(String pem) {
@@ -77,9 +102,20 @@ public final class MeshPeerHttp {
         return byEnv.computeIfAbsent(envId, id -> build(ca, PeerAddressResolver.hostnameFor(id)));
     }
 
+    private ListenerKeyStore listenerKeys() {
+        ListenerKeyStore direct = this.directKeys;
+        if (direct != null) {
+            return direct;
+        }
+        return listenerKeyProvider == null ? null : listenerKeyProvider.getIfAvailable();
+    }
+
     private HttpClient build(String caPem, String expectedHostname) {
         try {
-            SSLContext ctx = MeshTls.peerClientContext(caPem, expectedHostname);
+            ListenerKeyStore keys = listenerKeys();
+            KeyManager[] managers = keys == null ? null : new KeyManager[]{
+                    new RotatingKeyManager(keys::leaf, keys::privateKey)};
+            SSLContext ctx = MeshTls.peerClientContext(caPem, expectedHostname, managers);
             SSLParameters params = com.studioquack.common.security.tls.HybridTls.hybridParameters(ctx, true);
             params.setEndpointIdentificationAlgorithm(null);
             return HttpClient.newBuilder()

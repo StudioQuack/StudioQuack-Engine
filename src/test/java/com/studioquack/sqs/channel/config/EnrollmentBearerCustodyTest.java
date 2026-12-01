@@ -105,7 +105,7 @@ class EnrollmentBearerCustodyTest {
         SqsChannelProperties props = props(ENV_A, BEARER);
         DaemonFileCustody noCustody = custody(new UnavailableSecretManager(), props);
 
-        new EnrollmentBearerCustody(props, noCustody, new MockEnvironment(), List.of(enrollment))
+        new EnrollmentBearerCustody(props, noCustody, new MockEnvironment(), List.of(enrollment), false)
                 .migrateOrLoad();
 
         assertEquals(original, Files.readString(enrollment),
@@ -113,6 +113,21 @@ class EnrollmentBearerCustodyTest {
         assertFalse(Files.exists(dataDir.resolve("enrollment").resolve("bearer.bin")),
                 "no sealed blob may be written without custody");
         assertEquals(BEARER, props.getBearer(), "the daemon still enrols on the plaintext bearer");
+    }
+
+    @Test
+    void custodyRequired_doesNotUseThePlaintextBearer() throws Exception {
+        Path enrollment = enrollmentProps(
+                "sqs.channel.env-id=" + ENV_A,
+                "sqs.channel.bearer=" + BEARER);
+        String original = Files.readString(enrollment);
+        SqsChannelProperties props = props(ENV_A, BEARER);
+        new EnrollmentBearerCustody(props, custody(new UnavailableSecretManager(), props),
+                new MockEnvironment(), List.of(enrollment)).migrateOrLoad();
+
+        assertEquals(original, Files.readString(enrollment));
+        assertEquals("", props.getBearer());
+        assertFalse(Files.exists(dataDir.resolve("enrollment").resolve("bearer.bin")));
     }
 
     @Test
@@ -181,19 +196,19 @@ class EnrollmentBearerCustodyTest {
     void custodyUnavailable_newInstallerBearer_discardsThePreviousKemIkm() throws Exception {
         SqsChannelProperties first = props(ENV_A, BEARER);
         new EnrollmentBearerCustody(first, custody(new UnavailableSecretManager(), first), new MockEnvironment(),
-                List.of(enrollmentProps("sqs.channel.env-id=" + ENV_A, "sqs.channel.bearer=" + BEARER)))
+                List.of(enrollmentProps("sqs.channel.env-id=" + ENV_A, "sqs.channel.bearer=" + BEARER)), false)
                 .migrateOrLoad();
         com.studioquack.sqs.channel.KemIkmStore ikm = com.studioquack.sqs.channel.KemIkmStore.under(dataDir);
         ikm.save(new byte[]{1, 2, 3, 4});
 
         SqsChannelProperties sameAgain = props(ENV_A, BEARER);
         new EnrollmentBearerCustody(sameAgain, custody(new UnavailableSecretManager(), sameAgain),
-                new MockEnvironment(), List.of()).migrateOrLoad();
+                new MockEnvironment(), List.of(), false).migrateOrLoad();
         assertTrue(ikm.load().isPresent(), "a restart on the same plaintext bearer keeps the identity");
 
         SqsChannelProperties reinstalled = props(ENV_A, NEW_BEARER);
         new EnrollmentBearerCustody(reinstalled, custody(new UnavailableSecretManager(), reinstalled),
-                new MockEnvironment(), List.of()).migrateOrLoad();
+                new MockEnvironment(), List.of(), false).migrateOrLoad();
         assertTrue(ikm.load().isEmpty(), "a new plaintext bearer discards the deactivated kemIkm");
     }
 
@@ -211,7 +226,7 @@ class EnrollmentBearerCustodyTest {
         // First upgrade boot without OS custody: legacy marker accepted once, rewritten to salted v2.
         SqsChannelProperties degraded = props(ENV_A, BEARER);
         new EnrollmentBearerCustody(degraded, custody(new UnavailableSecretManager(), degraded),
-                new MockEnvironment(), List.of()).migrateOrLoad();
+                new MockEnvironment(), List.of(), false).migrateOrLoad();
         assertTrue(ikm.load().isPresent(), "legacy matching marker must not reset identity on upgrade");
         String upgradedMarker = Files.readString(marker).trim();
         assertTrue(upgradedMarker.startsWith(EnrollmentBearerCustody.MARKER_V2_PREFIX), upgradedMarker);

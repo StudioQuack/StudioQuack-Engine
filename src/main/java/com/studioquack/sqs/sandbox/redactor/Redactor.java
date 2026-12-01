@@ -37,6 +37,16 @@ public class Redactor {
             RedactionPattern.of("webhook-key", "sqwh_[A-Za-z0-9_\\-]+", "[redacted-webhook-key]"),
             RedactionPattern.of("bearer-token",
                     "(?i)bearer\\s+[A-Za-z0-9._\\-]{12,}", "Bearer [redacted-token]"),
+            RedactionPattern.of("openai-proj", "sk-proj-[A-Za-z0-9_\\-]{8,}", "[redacted-secret]"),
+            RedactionPattern.of("anthropic", "sk-ant-[A-Za-z0-9_\\-]{8,}", "[redacted-secret]"),
+            RedactionPattern.of("github-pat", "github_pat_[A-Za-z0-9_]{8,}", "[redacted-secret]"),
+            RedactionPattern.of("github-token", "ghp_[A-Za-z0-9]{8,}", "[redacted-secret]"),
+            RedactionPattern.of("slack", "xox[baprs]-[A-Za-z0-9\\-]{8,}", "[redacted-secret]"),
+            RedactionPattern.of("stripe", "sk_live_[A-Za-z0-9]{8,}", "[redacted-secret]"),
+            RedactionPattern.of("basic-auth", "(?i)basic\\s+[A-Za-z0-9+/=]{8,}", "Basic [redacted-secret]"),
+            RedactionPattern.of("uri-userinfo",
+                    "(?i)\\b(?:https?|wss?|ftp)://[^\\s/@:]{1,128}+:[^\\s/@]{1,128}+@",
+                    "[redacted-uri]"),
             RedactionPattern.of("llm-job-token",
                     "SQVM_LLM_JOB_TOKEN=[A-Za-z0-9._\\-]{12,}", "SQVM_LLM_JOB_TOKEN=[redacted-token]"),
             RedactionPattern.of("helper-bearer-env",
@@ -111,10 +121,34 @@ public class Redactor {
                     .sorted(java.util.Comparator.comparingInt(String::length).reversed())
                     .toList();
             for (String literal : ordered) {
-                out = out.replace(literal, SECRET_REPLACEMENT);
+                out = replaceLiteralForms(out, literal);
             }
         }
         return redact(out);
+    }
+
+    private static String replaceLiteralForms(String text, String literal) {
+        String out = text.replace(literal, SECRET_REPLACEMENT);
+        if (literal.length() < 8) {
+            return out;
+        }
+        String b64 = java.util.Base64.getEncoder().encodeToString(literal.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        String b64Url = java.util.Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(literal.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        String encoded;
+        try {
+            encoded = java.net.URLEncoder.encode(literal, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            encoded = literal;
+        }
+        out = out.replace(b64, SECRET_REPLACEMENT);
+        if (!b64Url.equals(b64)) {
+            out = out.replace(b64Url, SECRET_REPLACEMENT);
+        }
+        if (!encoded.equals(literal)) {
+            out = out.replace(encoded, SECRET_REPLACEMENT);
+        }
+        return out;
     }
 
     /**
@@ -130,6 +164,10 @@ public class Redactor {
      * Same as {@link #redactTree(Object)} plus verbatim replacement of resolved secret literals.
      */
     @SuppressWarnings("unchecked")
+    public Object redactTree(Object value, java.util.Set<String> literals) {
+        return redactTree(value, (java.util.Collection<String>) literals);
+    }
+
     public Object redactTree(Object v, java.util.Collection<String> secretLiterals) {
         if (v == null) {
             return null;

@@ -11,6 +11,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
 import java.security.SecureRandom;
 import java.util.List;
 import java.util.Optional;
@@ -26,7 +27,7 @@ import java.util.Optional;
 @Slf4j
 final class MachineBoundKeySource {
 
-    /** Legacy v1 HKDF salt — kept forever so pre-upgrade entries decrypt without secret loss. */
+    /** Legacy v1 HKDF salt. Used only to open an existing entry once so it can be re-sealed. */
     private static final byte[] SALT_V1 =
             "com.studioquack.sqs.machine-bound.v1".getBytes(StandardCharsets.UTF_8);
 
@@ -104,6 +105,24 @@ final class MachineBoundKeySource {
         return Optional.of(new SecretKeySpec(raw, "AES"));
     }
 
+    private static void refuseGroupOrWorldReadable(Path keyFile) throws IOException {
+        try {
+            java.util.Set<PosixFilePermission> perms =
+                    Files.getPosixFilePermissions(keyFile, LinkOption.NOFOLLOW_LINKS);
+            if (perms.contains(PosixFilePermission.GROUP_READ)
+                    || perms.contains(PosixFilePermission.GROUP_WRITE)
+                    || perms.contains(PosixFilePermission.GROUP_EXECUTE)
+                    || perms.contains(PosixFilePermission.OTHERS_READ)
+                    || perms.contains(PosixFilePermission.OTHERS_WRITE)
+                    || perms.contains(PosixFilePermission.OTHERS_EXECUTE)) {
+                throw new SecretStoreUnavailableException(
+                        "machine-bound local key is group or world accessible");
+            }
+        } catch (UnsupportedOperationException ignored) {
+            // Non-POSIX filesystems have no group/world mode bits to test.
+        }
+    }
+
     static byte[] loadOrCreateLocalKey(Path keyFile) {
         try {
             if (Files.exists(keyFile, LinkOption.NOFOLLOW_LINKS)) {
@@ -111,6 +130,7 @@ final class MachineBoundKeySource {
                     throw new SecretStoreUnavailableException(
                             "machine-bound local key path is not a regular file: " + keyFile);
                 }
+                refuseGroupOrWorldReadable(keyFile);
                 byte[] existing = Files.readAllBytes(keyFile);
                 if (existing.length != KEY_BYTES) {
                     throw new SecretStoreUnavailableException(

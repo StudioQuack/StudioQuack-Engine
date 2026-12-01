@@ -102,7 +102,8 @@ public class NetHandshakeClient {
             log.debug("channel/net: agent status before up ({})", e.toString());
         }
         String csr = listenerKeys == null ? null : listenerKeys.csrPem(hostname);
-        HandshakeRequest req = new HandshakeRequest(agentVersion, hostname, nodeKey, csr, agentSessionUp);
+        HandshakeRequest req = new HandshakeRequest(
+                agentVersion, hostname, nodeKey, csr, agentSessionUp, Boolean.TRUE);
         HttpResponse<String> resp = ChannelHttp.postJson(
                 httpClients.get(), environmentBase + PATH, bearer,
                 mapper.writeValueAsString(req), timeout);
@@ -352,7 +353,13 @@ public class NetHandshakeClient {
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record HandshakeRequest(String agentVersion, String hostname, String nodeKey,
-                                   String listenerCsrPem, Boolean agentSessionUp) {
+                                   String listenerCsrPem, Boolean agentSessionUp,
+                                   Boolean peerMtlsCapable) {
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        public HandshakeRequest(String agentVersion, String hostname, String nodeKey,
+                                String listenerCsrPem, Boolean agentSessionUp) {
+            this(agentVersion, hostname, nodeKey, listenerCsrPem, agentSessionUp, Boolean.TRUE);
+        }
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)

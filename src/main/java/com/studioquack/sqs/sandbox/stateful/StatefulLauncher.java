@@ -72,7 +72,8 @@ public class StatefulLauncher {
     public LauncherOutcome invoke(StatefulInstance instance, String requestId, String requestJson,
                                   String helperSocketPath, String helperToken, String envId,
                                   boolean streaming, java.util.function.LongSupplier activityClock) {
-        Map<String, String> env = execEnv(helperSocketPath, helperToken, envId);
+        Map<String, String> env = execEnv(helperSocketPath, helperToken, envId,
+                instance == null ? null : instance.invokeToken());
         List<String> argv = execArgv(instance, env);
         byte[] stdin = (requestJson == null ? "{}" : requestJson).getBytes(StandardCharsets.UTF_8);
         // The captured stdout IS the app's response transport (inline-base64 file envelopes run
@@ -94,7 +95,7 @@ public class StatefulLauncher {
                 r = cli.run(argv, stdin, Duration.ofMillis(props.getRequestTimeoutMs()), responseCap, env);
             }
             if (r.exitCode() == NO_HTTP_CLIENT_EXIT) {
-                log.warn("[SQ-6] stateful launcher: image {} ships no curl/python3/wget — cannot reach the "
+                log.warn("stateful launcher: image {} ships no curl/python3/wget — cannot reach the "
                         + "in-instance app; configure an image with an HTTP client.", instance.imageRef());
             }
             return new LauncherOutcome(r.exitCode(), r.stdout(), r.stderr(), r.timedOut());
@@ -142,12 +143,12 @@ public class StatefulLauncher {
             return;
         }
         try {
-            Map<String, String> env = cancelEnv();
+            Map<String, String> env = cancelEnv(instance.invokeToken());
             List<String> argv = cancelArgv(instance, env);
             byte[] body = cancelJson(requestId).getBytes(StandardCharsets.UTF_8);
             cli.run(argv, body, CANCEL_POST_TIMEOUT, env);
         } catch (RuntimeException e) {
-            log.debug("[SQ-6] stateful cancel POST skipped instance={}: {}",
+            log.debug("stateful cancel POST skipped instance={}: {}",
                     instance.instanceId(), e.toString());
         }
     }
@@ -163,6 +164,11 @@ public class StatefulLauncher {
      * child process.
      */
     Map<String, String> execEnv(String helperSocketPath, String helperToken, String envId) {
+        return execEnv(helperSocketPath, helperToken, envId, null);
+    }
+
+    Map<String, String> execEnv(String helperSocketPath, String helperToken, String envId,
+                                String invokeToken) {
         Map<String, String> env = new LinkedHashMap<>();
         if (helperSocketPath != null && !helperSocketPath.isBlank()) {
             env.put("SQ_HELPER_SOCKET", helperSocketPath);
@@ -170,6 +176,9 @@ public class StatefulLauncher {
         if (helperToken != null && !helperToken.isBlank()) {
             env.put("SQVM_HELPER_TOKEN", helperToken);
             env.put("SQ_HELPER_BEARER", helperToken);
+        }
+        if (invokeToken != null && !invokeToken.isBlank()) {
+            env.put("SQ_INVOKE_TOKEN", invokeToken);
         }
         if (envId != null && !envId.isBlank()) {
             env.put("SQ_HELPER_CALLER_ENV_ID", envId);
@@ -188,7 +197,8 @@ public class StatefulLauncher {
      */
     List<String> execArgv(StatefulInstance instance, String helperSocketPath, String helperToken,
                           String envId) {
-        return execArgv(instance, execEnv(helperSocketPath, helperToken, envId));
+        return execArgv(instance, execEnv(helperSocketPath, helperToken, envId,
+                instance == null ? null : instance.invokeToken()));
     }
 
     private List<String> execArgv(StatefulInstance instance, Map<String, String> env) {
@@ -213,14 +223,21 @@ public class StatefulLauncher {
      * {@link #execArgv} so {@code SQ_APP_PORT}/{@code SQ_APP_PATH} resolve the cancel URL.
      */
     Map<String, String> cancelEnv() {
+        return cancelEnv(null);
+    }
+
+    Map<String, String> cancelEnv(String invokeToken) {
         Map<String, String> env = new LinkedHashMap<>();
         env.put("SQ_APP_PORT", Integer.toString(props.getAppPort()));
         env.put("SQ_APP_PATH", props.getAppPath());
+        if (invokeToken != null && !invokeToken.isBlank()) {
+            env.put("SQ_INVOKE_TOKEN", invokeToken);
+        }
         return env;
     }
 
     List<String> cancelArgv(StatefulInstance instance) {
-        return cancelArgv(instance, cancelEnv());
+        return cancelArgv(instance, cancelEnv(instance == null ? null : instance.invokeToken()));
     }
 
     private List<String> cancelArgv(StatefulInstance instance, Map<String, String> env) {
@@ -247,17 +264,29 @@ public class StatefulLauncher {
                 "SQ_REQ=$(cat)",
                 "SQ_URL=\"http://127.0.0.1:${SQ_APP_PORT:-8080}${SQ_APP_PATH:-/invoke}\"",
                 "if command -v curl >/dev/null 2>&1; then",
-                "  printf '%s' \"$SQ_REQ\" | curl -sS -X POST -H 'Content-Type: application/json' "
+                "  if [ -n \"${SQ_INVOKE_TOKEN:-}\" ]; then",
+                "    printf '%s' \"$SQ_REQ\" | curl -sS -X POST -H 'Content-Type: application/json' "
+                        + "-H \"X-SQ-Invoke-Token: $SQ_INVOKE_TOKEN\" --data-binary @- \"$SQ_URL\"",
+                "  else",
+                "    printf '%s' \"$SQ_REQ\" | curl -sS -X POST -H 'Content-Type: application/json' "
                         + "--data-binary @- \"$SQ_URL\"",
+                "  fi",
                 "elif command -v python3 >/dev/null 2>&1; then",
-                "  printf '%s' \"$SQ_REQ\" | python3 -c 'import sys,urllib.request; "
+                "  printf '%s' \"$SQ_REQ\" | python3 -c 'import os,sys,urllib.request; "
                         + "d=sys.stdin.buffer.read(); "
-                        + "req=urllib.request.Request(sys.argv[1], data=d, "
-                        + "headers={\"Content-Type\":\"application/json\"}); "
+                        + "h={\"Content-Type\":\"application/json\"}; "
+                        + "t=os.environ.get(\"SQ_INVOKE_TOKEN\",\"\"); "
+                        + "h.update({\"X-SQ-Invoke-Token\":t}) if t else None; "
+                        + "req=urllib.request.Request(sys.argv[1], data=d, headers=h); "
                         + "sys.stdout.buffer.write(urllib.request.urlopen(req).read())' \"$SQ_URL\"",
                 "elif command -v wget >/dev/null 2>&1; then",
-                "  printf '%s' \"$SQ_REQ\" | wget -q -O - --header='Content-Type: application/json' "
+                "  if [ -n \"${SQ_INVOKE_TOKEN:-}\" ]; then",
+                "    printf '%s' \"$SQ_REQ\" | wget -q -O - --header='Content-Type: application/json' "
+                        + "--header=\"X-SQ-Invoke-Token: $SQ_INVOKE_TOKEN\" --post-file=/dev/stdin \"$SQ_URL\"",
+                "  else",
+                "    printf '%s' \"$SQ_REQ\" | wget -q -O - --header='Content-Type: application/json' "
                         + "--post-file=/dev/stdin \"$SQ_URL\"",
+                "  fi",
                 "else",
                 "  echo 'SQ_LAUNCHER_ERROR: no http client (curl/python3/wget) in image' >&2",
                 "  exit " + NO_HTTP_CLIENT_EXIT,
@@ -275,17 +304,29 @@ public class StatefulLauncher {
                 "SQ_BODY=$(cat)",
                 "SQ_URL=\"http://127.0.0.1:${SQ_APP_PORT:-8080}${SQ_APP_PATH:-/invoke}/cancel\"",
                 "if command -v curl >/dev/null 2>&1; then",
-                "  printf '%s' \"$SQ_BODY\" | curl -sS -m 2 -X POST -H 'Content-Type: application/json' "
+                "  if [ -n \"${SQ_INVOKE_TOKEN:-}\" ]; then",
+                "    printf '%s' \"$SQ_BODY\" | curl -sS -m 2 -X POST -H 'Content-Type: application/json' "
+                        + "-H \"X-SQ-Invoke-Token: $SQ_INVOKE_TOKEN\" --data-binary @- \"$SQ_URL\"",
+                "  else",
+                "    printf '%s' \"$SQ_BODY\" | curl -sS -m 2 -X POST -H 'Content-Type: application/json' "
                         + "--data-binary @- \"$SQ_URL\"",
+                "  fi",
                 "elif command -v python3 >/dev/null 2>&1; then",
-                "  printf '%s' \"$SQ_BODY\" | python3 -c 'import sys,urllib.request; "
+                "  printf '%s' \"$SQ_BODY\" | python3 -c 'import os,sys,urllib.request; "
                         + "d=sys.stdin.buffer.read(); "
-                        + "req=urllib.request.Request(sys.argv[1], data=d, method=\"POST\", "
-                        + "headers={\"Content-Type\":\"application/json\"}); "
+                        + "h={\"Content-Type\":\"application/json\"}; "
+                        + "t=os.environ.get(\"SQ_INVOKE_TOKEN\",\"\"); "
+                        + "h.update({\"X-SQ-Invoke-Token\":t}) if t else None; "
+                        + "req=urllib.request.Request(sys.argv[1], data=d, method=\"POST\", headers=h); "
                         + "sys.stdout.buffer.write(urllib.request.urlopen(req, timeout=2).read())' \"$SQ_URL\"",
                 "elif command -v wget >/dev/null 2>&1; then",
-                "  printf '%s' \"$SQ_BODY\" | wget -q -O - --timeout=2 --header='Content-Type: application/json' "
+                "  if [ -n \"${SQ_INVOKE_TOKEN:-}\" ]; then",
+                "    printf '%s' \"$SQ_BODY\" | wget -q -O - --timeout=2 --header='Content-Type: application/json' "
+                        + "--header=\"X-SQ-Invoke-Token: $SQ_INVOKE_TOKEN\" --post-file=/dev/stdin \"$SQ_URL\"",
+                "  else",
+                "    printf '%s' \"$SQ_BODY\" | wget -q -O - --timeout=2 --header='Content-Type: application/json' "
                         + "--post-file=/dev/stdin \"$SQ_URL\"",
+                "  fi",
                 "fi");
     }
 }

@@ -63,10 +63,19 @@ public class ExecutionContextCrypto {
 
     private final ObjectMapper objectMapper;
     private final ContextKeyProvider keyProvider;
+    private final boolean requireCustody;
 
     private SecretKey key;
 
+    /** Test seam. Custody is not required so a missing key stays a plaintext pass-through. */
     public ExecutionContextCrypto(ObjectMapper objectMapper, ContextKeyProvider keyProvider) {
+        this(objectMapper, keyProvider, false);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public ExecutionContextCrypto(ObjectMapper objectMapper, ContextKeyProvider keyProvider,
+                                  @org.springframework.beans.factory.annotation.Value("${sqs.secrets.require-custody:true}")
+                                  boolean requireCustody) {
         // copy() gets its own JsonFactory, so the raised cap stays local to the crypto instead
         // of loosening the app-wide mapper.
         this.objectMapper = objectMapper.copy();
@@ -74,6 +83,7 @@ public class ExecutionContextCrypto {
                 .maxStringLength(MAX_ENVELOPE_STRING_LENGTH)
                 .build());
         this.keyProvider = keyProvider;
+        this.requireCustody = requireCustody;
     }
 
     /**
@@ -86,6 +96,9 @@ public class ExecutionContextCrypto {
         String source = keyProvider == null ? "none" : keyProvider.source();
         String trimmed = keyBase64 == null ? "" : keyBase64.trim();
         if (trimmed.isEmpty()) {
+            if (requireCustody) {
+                throw new IllegalStateException("execution context custody is required and no key is available");
+            }
             log.warn("execution_context at-rest encryption DISABLED (key source={}) — node "
                     + "payloads persist as PLAINTEXT. Wire up the OS secret-manager "
                     + "ContextKeyProvider. Plaintext rows remain "
@@ -128,7 +141,13 @@ public class ExecutionContextCrypto {
 
     /** Seals a map payload; null/empty and disabled-mode pass through. */
     public Map<String, Object> sealMap(Map<String, Object> plain, String aad) {
-        if (plain == null || plain.isEmpty() || !enabled()) {
+        if (plain == null || plain.isEmpty()) {
+            return plain;
+        }
+        if (!enabled()) {
+            if (requireCustody) {
+                throw new IllegalStateException("execution context custody is required and no key is available");
+            }
             return plain;
         }
         return sealEnvelope(plain, aad);
@@ -149,7 +168,13 @@ public class ExecutionContextCrypto {
 
     /** Seals a list payload; null/empty and disabled-mode pass through. */
     public List<Map<String, Object>> sealList(List<Map<String, Object>> plain, String aad) {
-        if (plain == null || plain.isEmpty() || !enabled()) {
+        if (plain == null || plain.isEmpty()) {
+            return plain;
+        }
+        if (!enabled()) {
+            if (requireCustody) {
+                throw new IllegalStateException("execution context custody is required and no key is available");
+            }
             return plain;
         }
         return List.of(sealEnvelope(plain, aad));

@@ -53,8 +53,9 @@ class HardeningArgsTest {
                 // read-only rootfs + tmpfs scratch
                 "--read-only",
                 "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,mode=1777",
-                "--tmpfs", "/run:rw,nosuid,nodev,size=8m,mode=1777",
+                "--tmpfs", "/run:rw,noexec,nosuid,nodev,size=8m,mode=1777",
                 "--tmpfs", "/sandbox:rw,nosuid,nodev,size=64m,mode=1777",
+                "--shm-size=16m",
                 // privilege drop + seccomp
                 "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges",

@@ -197,8 +197,9 @@ public class StatefulInstancePutFileCommandHandler implements DaemonCommandHandl
 
         String dir = BespokeFilePaths.containerDir(templateId);
         String path = BespokeFilePaths.containerPath(templateId, name);
-        String script = "mkdir -p " + BespokeFilePaths.shSingleQuote(dir)
-                + " && base64 -d > " + BespokeFilePaths.shSingleQuote(path);
+        String qDir = BespokeFilePaths.shSingleQuote(dir);
+        String qPath = BespokeFilePaths.shSingleQuote(path);
+        String script = bespokePutScript(qDir, qPath, rawBytes.length);
         List<String> argv = List.of(
                 cli.cliPath(), "exec", "-i", inst.containerName(),
                 "sh", "-c", script);
@@ -210,13 +211,13 @@ public class StatefulInstancePutFileCommandHandler implements DaemonCommandHandl
             if (err == null || err.isBlank()) {
                 err = r.timedOut() ? "timed out" : ("exit=" + r.exitCode());
             }
-            log.warn("[T-29] stateful-instance-put-file failed templateId={} name={} sizeBytes={} sha256={}: {}",
+            log.warn("stateful-instance-put-file failed templateId={} name={} sizeBytes={} sha256={}: {}",
                     templateId, name, sizeBytes, sha256, err);
             return DaemonCommandOutcome.failed("stateful-instance-put-file failed: " + err);
         }
 
         // Metadata only — never log content / raw bytes.
-        log.info("[T-29] bespoke put templateId={} name={} sizeBytes={} sha256={}",
+        log.info("bespoke put templateId={} name={} sizeBytes={} sha256={}",
                 templateId, name, sizeBytes, sha256);
         try {
             var out = objectMapper.createObjectNode();
@@ -241,6 +242,43 @@ public class StatefulInstancePutFileCommandHandler implements DaemonCommandHandl
         EnvelopeClient envelopeClient = EnvelopeClient.preferKemIkm(
                 envId, kemIkm, channel.getInstallerBearer(), objectMapper);
         return envelopeClient.open(envelope, AAD_BESPOKE_PUT);
+    }
+
+    /** Rejects symlink parents, removes any existing path, then enforces the instance caps. */
+    private static String bespokePutScript(String qDir, String qPath, int incomingBytes) {
+        return String.join("\n",
+                "set -eu",
+                "if [ -L /data ] || [ -L /data/sq-bespoke ] || [ -e " + qDir + " -a -L " + qDir + " ]; then",
+                "  echo refusing symlink >&2",
+                "  exit 1",
+                "fi",
+                "mkdir -p " + qDir,
+                "if [ -L /data ] || [ -L /data/sq-bespoke ] || [ -L " + qDir + " ]; then",
+                "  echo refusing symlink >&2",
+                "  exit 1",
+                "fi",
+                "files=$(find /data/sq-bespoke -type f 2>/dev/null | wc -l | tr -d ' ')",
+                "files=${files:-0}",
+                "replacing=0",
+                "if [ -f " + qPath + " ] && [ ! -L " + qPath + " ]; then replacing=1; fi",
+                "if [ \"$replacing\" -eq 0 ] && [ \"$files\" -ge 128 ]; then",
+                "  echo bespoke file cap exceeded >&2",
+                "  exit 1",
+                "fi",
+                "bytes=$(find /data/sq-bespoke -type f -exec wc -c {} + 2>/dev/null | tail -n 1 | awk '{print $1}')",
+                "bytes=${bytes:-0}",
+                "case $bytes in ''|*[!0-9]*) bytes=0 ;; esac",
+                "incoming=" + incomingBytes,
+                "if [ \"$replacing\" -eq 1 ]; then",
+                "  old=$(wc -c < " + qPath + " | tr -d ' ')",
+                "  bytes=$((bytes - old))",
+                "fi",
+                "if [ $((bytes + incoming)) -gt 52428800 ]; then",
+                "  echo bespoke byte cap exceeded >&2",
+                "  exit 1",
+                "fi",
+                "rm -f " + qPath,
+                "base64 -d > " + qPath);
     }
 
     private static String text(JsonNode node, String field) {

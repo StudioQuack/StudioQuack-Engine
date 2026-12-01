@@ -137,7 +137,7 @@ class OciWarmerCapsArgvTest {
         assertNotNull(slot);
         List<String> runArgv = firstRunArgv(log);
         assertTrue(pair(runArgv, "--gpus", "2") >= 0,
-                "D110 — gpu cap → --gpus 2 (same flag shape as the stateful path): " + runArgv);
+                "gpu cap → --gpus 2 (same flag shape as the stateful path): " + runArgv);
         // And the caps still ride alongside.
         assertTrue(pair(runArgv, "--memory", "256m") >= 0, "ramMb → --memory: " + runArgv);
         assertTrue(pair(runArgv, "--cpus", "1.5") >= 0, "cpus → --cpus: " + runArgv);

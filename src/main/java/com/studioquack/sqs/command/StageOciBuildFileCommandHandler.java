@@ -200,7 +200,7 @@ public class StageOciBuildFileCommandHandler implements DaemonCommandHandler {
         }
 
         // Metadata only — never log content / raw bytes.
-        log.info("[T-31] stage-oci-build-file ok buildId={} path={} sizeBytes={} sha256={}",
+        log.info("stage-oci-build-file ok buildId={} path={} sizeBytes={} sha256={}",
                 buildId, normalisedPath, sizeBytes, sha256);
         try {
             var out = objectMapper.createObjectNode();

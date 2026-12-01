@@ -278,22 +278,62 @@ public class HelperRequestRouter {
     /* ------------------------------------------------------------------ */
 
     static final int MAX_JOBS = 512;
+    /** Stored transform context stays well under 16 MiB. */
+    private static final int MAX_TRANSFORM_CONTEXT_BYTES = 1024 * 1024;
+    /** One run cannot occupy the whole registry. */
+    static final int MAX_JOBS_PER_RUN = 64;
+    private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger> jobsByRun =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private static final SecureRandom BEARER_RNG = new SecureRandom();
     /** 18 bytes → 24-char URL-safe payload; {@code h_} prefix keeps existing redactor patterns. */
     private static final int BEARER_BYTES = 18;
 
     /** Registers a job under a random {@code h_…} bearer distinct from the job id. */
     public String register(HelperJob job) {
-        if (jobsByToken.size() >= MAX_JOBS) {
-            throw new IllegalStateException("helper job registry cap (" + MAX_JOBS + ") reached");
-        }
-        for (int i = 0; i < 8; i++) {
-            String token = mintBearer();
-            if (jobsByToken.putIfAbsent(token, job) == null) {
-                return token;
+        String runKey = runKey(job);
+        if (!runKey.isEmpty()) {
+            java.util.concurrent.atomic.AtomicInteger held = jobsByRun.computeIfAbsent(
+                    runKey, k -> new java.util.concurrent.atomic.AtomicInteger());
+            int next = held.incrementAndGet();
+            if (next > MAX_JOBS_PER_RUN) {
+                held.decrementAndGet();
+                throw new IllegalStateException(
+                        "helper job per-run cap (" + MAX_JOBS_PER_RUN + ") reached");
             }
         }
-        throw new IllegalStateException("helper bearer mint collision");
+        try {
+            if (jobsByToken.size() >= MAX_JOBS) {
+                throw new IllegalStateException("helper job registry cap (" + MAX_JOBS + ") reached");
+            }
+            for (int i = 0; i < 8; i++) {
+                String token = mintBearer();
+                if (jobsByToken.putIfAbsent(token, job) == null) {
+                    return token;
+                }
+            }
+            throw new IllegalStateException("helper bearer mint collision");
+        } catch (RuntimeException ex) {
+            releaseRunSlot(runKey);
+            throw ex;
+        }
+    }
+
+    private static String runKey(HelperJob job) {
+        if (job == null || job.executionContext() == null) {
+            return "";
+        }
+        Object id = job.executionContext().get("workflowExecutionId");
+        return id == null ? "" : String.valueOf(id).trim();
+    }
+
+    private void releaseRunSlot(String runKey) {
+        if (runKey == null || runKey.isEmpty()) {
+            return;
+        }
+        jobsByRun.computeIfPresent(runKey, (k, n) -> {
+            int left = n.decrementAndGet();
+            return left <= 0 ? null : n;
+        });
     }
 
     private static String mintBearer() {
@@ -315,6 +355,7 @@ public class HelperRequestRouter {
         HelperJob job = jobsByToken.remove(token);
         if (job != null) {
             job.markRevoked();
+            releaseRunSlot(runKey(job));
         }
         // A connect grant must not outlive the script that asked for it: the bearer is gone, so the
         // sockets it authorised go with it — otherwise a job that died mid-tunnel would leave the
@@ -504,8 +545,8 @@ public class HelperRequestRouter {
                     Map.of("current_node_id", str(job.executionContext().get("currentNodeId")))));
             case "workflow-execution-id" -> RoutedResponse.json(200, jsonBytes(
                     Map.of("workflow_execution_id", str(job.executionContext().get("workflowExecutionId")))));
-            case "parameters" -> contextValue(job, "parameters", List.of());
-            case "connections" -> contextValue(job, "connections", List.of());
+            case "parameters" -> contextValueProjected(job, "parameters", List.of());
+            case "connections" -> contextValueProjected(job, "connections", List.of());
             case "result" -> handleResult(job, body);
             case "fail" -> handleFail(job, body);
             case "escalate" -> handleEscalate(job, body);
@@ -620,6 +661,10 @@ public class HelperRequestRouter {
      * Delegates to {@link HelperBpmnEventService#escalate} (shared with the stdout fold).
      */
     private RoutedResponse handleEscalate(HelperJob job, byte[] body) {
+        RoutedResponse cancelled = refuseIfCancelled(job);
+        if (cancelled != null) {
+            return cancelled;
+        }
         HelperEventRequest req = readBody(body, HelperEventRequest.class);
         if (req == null || str(req.escalationCode()).isBlank()) {
             return RoutedResponse.json(400, jsonBytes(Map.of("error", "escalationCode is required")));
@@ -635,6 +680,10 @@ public class HelperRequestRouter {
      * {@code {ok:true}}. Delegates to {@link HelperBpmnEventService#signal}.
      */
     private RoutedResponse handleSignal(HelperJob job, byte[] body) {
+        RoutedResponse cancelled = refuseIfCancelled(job);
+        if (cancelled != null) {
+            return cancelled;
+        }
         if (bpmnEventService == null) {
             return RoutedResponse.json(503, jsonBytes(Map.of("error", "unavailable")));
         }
@@ -647,6 +696,10 @@ public class HelperRequestRouter {
      * {@link HelperBpmnEventService#message}.
      */
     private RoutedResponse handleMessage(HelperJob job, byte[] body) {
+        RoutedResponse cancelled = refuseIfCancelled(job);
+        if (cancelled != null) {
+            return cancelled;
+        }
         if (bpmnEventService == null) {
             return RoutedResponse.json(503, jsonBytes(Map.of("error", "unavailable")));
         }
@@ -890,6 +943,9 @@ public class HelperRequestRouter {
 
     @SuppressWarnings("unchecked")
     private RoutedResponse handleTransformContext(HelperJob job, byte[] body) {
+        if (body != null && body.length > MAX_TRANSFORM_CONTEXT_BYTES) {
+            return RoutedResponse.json(413, jsonBytes(Map.of("error", "payload_too_large")));
+        }
         Map<String, Object> b = readBody(body, Map.class);
         if (b == null) {
             return RoutedResponse.json(400, jsonBytes(Map.of("error", "bad json")));
@@ -1583,7 +1639,8 @@ public class HelperRequestRouter {
         if (testSandboxRunService == null) {
             return RoutedResponse.json(503, jsonBytes(Map.of("error", "test_build_unavailable")));
         }
-        if (!job.persistent() || !testSandboxRunService.allowsCaller(job.callerImageRef())) {
+        if (!job.allowTestBuildRun() || !job.persistent()
+                || !testSandboxRunService.allowsCaller(job.callerImageRef())) {
             return RoutedResponse.json(403, jsonBytes(Map.of("error", "test_build_forbidden")));
         }
         if ("build-run".equals(rest)) {

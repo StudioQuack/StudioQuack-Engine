@@ -135,7 +135,7 @@ class SandboxEgressProxyEnvTest {
     }
 
     @Test
-    @DisplayName("SH-033: job env cannot clobber SQ_HELPER_*, SQVM_*, or daemon import paths")
+    @DisplayName("job env cannot clobber SQ_HELPER_*, SQVM_*, or daemon import paths")
     void jobSuppliedEnv_cannotOverwriteHelperTokensOrSocket() {
         Map<String, String> hostile = Map.of(
                 "SQ_HELPER_BEARER", "forged-bearer",

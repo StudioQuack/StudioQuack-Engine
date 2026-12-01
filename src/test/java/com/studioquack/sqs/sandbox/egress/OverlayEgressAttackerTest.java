@@ -57,7 +57,7 @@ class OverlayEgressAttackerTest {
                 new Case("(c) NEW tcp bridge gateway:9876",
                         Packet.input(JOB_SRC, JOB_GW, "tcp", 9876, "NEW"),
                         "DROP", null),
-                new Case("(d) NEW udp gateway:53 DNS (T-17: no gateway-DNS ACCEPT remains)",
+                new Case("(d) NEW udp gateway:53 DNS (no gateway-DNS ACCEPT remains)",
                         Packet.input(JOB_SRC, JOB_GW, "udp", 53, "NEW"),
                         "DROP", null),
                 new Case("(d2) NEW tcp gateway:53 DNS-over-TCP (same refusal)",

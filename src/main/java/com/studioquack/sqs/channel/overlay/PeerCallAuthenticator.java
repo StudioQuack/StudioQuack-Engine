@@ -15,6 +15,10 @@ public interface PeerCallAuthenticator {
      * Grant scope required by {@code POST /sqs/v1/overlay/llm/*} (route lands in a later slice).
      */
     String SCOPE_LLM = "llm";
+    /**
+     * Grant scope for the overlay document-conversion routes. {@link #SCOPE_EXECUTE} is also accepted there.
+     */
+    String SCOPE_DOCLING = "docling";
 
     /**
      * Authenticates the peer and authorizes it for the route's scope.
@@ -24,6 +28,25 @@ public interface PeerCallAuthenticator {
      * @return the decision; never {@code null}
      */
     AuthResult authenticate(String authorizationHeader, String scope);
+
+    /**
+     * Accepts the caller when any of {@code scopes} is granted. A bad token is 401. 403 only when
+     * every scope is denied. The default calls {@link #authenticate} once per scope.
+     */
+    default AuthResult authenticateAny(String authorizationHeader, String... scopes) {
+        if (scopes == null || scopes.length == 0) {
+            return AuthResult.deny(403, "Error_CrossEnvNotGranted", "no scope requested");
+        }
+        AuthResult lastDeny = null;
+        for (String scope : scopes) {
+            AuthResult result = authenticate(authorizationHeader, scope);
+            if (result.allowed() || result.httpStatus() == 401) {
+                return result;
+            }
+            lastDeny = result;
+        }
+        return lastDeny;
+    }
 
     /**
      * Slice-1 no-op: every caller that reached the listener over the overlay is allowed. The gateway is the
@@ -42,14 +65,18 @@ public interface PeerCallAuthenticator {
      * under the slice-1 allow-all posture
      */
     record AuthResult(boolean allowed, int httpStatus, String errorCode, String callerEnvId,
-                      String message) {
+                      String message, String ownerId, String certThumbprint) {
 
         public static AuthResult allow(String callerEnvId) {
-            return new AuthResult(true, 200, null, callerEnvId, null);
+            return allow(callerEnvId, null, null);
+        }
+
+        public static AuthResult allow(String callerEnvId, String ownerId, String certThumbprint) {
+            return new AuthResult(true, 200, null, callerEnvId, null, ownerId, certThumbprint);
         }
 
         public static AuthResult deny(int httpStatus, String errorCode, String message) {
-            return new AuthResult(false, httpStatus, errorCode, null, message);
+            return new AuthResult(false, httpStatus, errorCode, null, message, null, null);
         }
     }
 }

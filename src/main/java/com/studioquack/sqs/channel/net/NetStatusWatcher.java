@@ -77,7 +77,7 @@ public class NetStatusWatcher {
                 // the agent is still coming up when bootstrap runs, so the listeners' initial start
                 // is skipped ("wg-not-up" / no bind address) and nothing seeded lastIp; the IP then
                 // appears here a few seconds later. Swallowing that transition left the reverse
-                // listener unstarted for good — the BE saw the node Online in headscale yet
+                // listener unstarted for good — the control plane saw the node Online in the mesh coordinator yet
                 // unreachable on:9876, and every command fell back to the heartbeat queue.
                 log.info("channel/net: overlay IP {} → {} — publishing rebind",
                         prev == null ? "(none)" : prev, ip);

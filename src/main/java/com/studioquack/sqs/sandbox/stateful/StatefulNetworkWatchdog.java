@@ -38,7 +38,7 @@ public class StatefulNetworkWatchdog {
     @PostConstruct
     void start() {
         if (interval == null || interval.isZero() || interval.isNegative()) {
-            log.info("[SQ-6] stateful network watchdog disabled");
+            log.info("stateful network watchdog disabled");
             return;
         }
         executor = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -54,10 +54,10 @@ public class StatefulNetworkWatchdog {
         try {
             int healed = instances.healLostSandboxNetworks();
             if (healed > 0) {
-                log.info("[SQ-6] network watchdog healed {} stateful instance(s)", healed);
+                log.info("network watchdog healed {} stateful instance(s)", healed);
             }
         } catch (Exception e) {
-            log.warn("[SQ-6] network watchdog pass failed: {}", e.toString());
+            log.warn("network watchdog pass failed: {}", e.toString());
         }
     }
 

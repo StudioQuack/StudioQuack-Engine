@@ -32,30 +32,42 @@ public class LocalUninstallController {
     private final UninstallService uninstallService;
     private final String dataDir;
     private final boolean requireToken;
+    private final String bindAddress;
 
     public LocalUninstallController(UninstallService uninstallService) {
-        this(uninstallService, "./data", false);
+        this(uninstallService, "./data", true, "127.0.0.1");
     }
 
     @Autowired
     public LocalUninstallController(
             UninstallService uninstallService,
             @Value("${SQS_DATA_DIR:./data}") String dataDir,
-            @Value("${sqs.ops.require-token:false}") boolean requireToken) {
+            @Value("${sqs.ops.require-token:true}") boolean requireToken,
+            @Value("${server.address:127.0.0.1}") String bindAddress) {
         this.uninstallService = uninstallService;
         this.dataDir = (dataDir == null || dataDir.isBlank()) ? "./data" : dataDir.trim();
         this.requireToken = requireToken;
+        this.bindAddress = (bindAddress == null || bindAddress.isBlank()) ? "127.0.0.1" : bindAddress.trim();
     }
 
     @PostConstruct
     void initOpsToken() {
+        boolean loopbackBind = LoopbackOpsGuard.isLoopbackBind(bindAddress);
+        boolean enforceToken = requireToken || !loopbackBind;
+        if (!loopbackBind) {
+            String shown = bindAddress.replace('\r', ' ').replace('\n', ' ');
+            if (shown.length() > 80) {
+                shown = shown.substring(0, 80);
+            }
+            log.warn("ops: local listener is not bound to loopback ({}); host-op token stays required", shown);
+        }
         try {
-            LoopbackOpsGuard.initHostOpToken(Path.of(dataDir), requireToken);
+            LoopbackOpsGuard.initHostOpToken(Path.of(dataDir), enforceToken);
         } catch (IOException e) {
-            if (requireToken) {
+            if (enforceToken) {
                 throw new IllegalStateException("Failed to initialize required host-op.token under " + dataDir, e);
             }
-            log.warn("ops: could not initialize host-op.token under {} ({}) — legacy marker mode remains active",
+            log.warn("ops: could not initialize host-op.token under {} ({}) — host ops stay refused",
                     dataDir, e.getMessage());
         }
     }

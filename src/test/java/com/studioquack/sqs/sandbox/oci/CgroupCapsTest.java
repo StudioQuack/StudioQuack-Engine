@@ -73,6 +73,22 @@ class CgroupCapsTest {
     }
 
     @Test
+    void isolationEnforceKeepsMemoryAndPidsCaps() {
+        CgroupCaps.setIsolationEnforce(true);
+        assertFalse(CgroupCaps.noteDetachedStartFailure(CRUN_MEMORY));
+        assertTrue(CgroupCaps.applies(CgroupCaps.Controller.MEMORY));
+        List<String> argv = HardeningArgs.builder("/usr/bin/podman", null, "docker.io/library/alpine:3")
+                .detached(true)
+                .seccompRequired(true)
+                .seccompProfilePath("/tmp/sqs/seccomp-baseline.json")
+                .build()
+                .toArgv();
+        assertTrue(argv.contains("--memory"));
+        assertTrue(argv.contains("--pids-limit"));
+        assertTrue(argv.contains("--shm-size=16m"));
+    }
+
+    @Test
     void probesTrustedLinuxCgroupV2Controllers(@TempDir Path dir) throws Exception {
         Path sysFs = dir.resolve("cgroup");
         Path slice = sysFs.resolve("user.slice/user-1000.slice");

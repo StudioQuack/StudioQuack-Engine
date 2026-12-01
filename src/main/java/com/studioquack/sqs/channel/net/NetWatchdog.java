@@ -65,7 +65,7 @@ public class NetWatchdog {
      * binds the inbound overlay listeners if they are missing. Inbound reachability (BE → daemon:9876, peers
      * →:8443) must never depend on the daemon's own OUTBOUND hub probe — it used to, via {@code onRecovered} only,
      * so a daemon on a cell without reachable hubs (or one whose boot raced the agent coming up) stayed
-     * Unreachable forever while headscale showed it Online.
+     * Unreachable forever while the mesh coordinator showed it Online.
      */
     public record Context(BackendBaseResolver resolver,
                           NetAgentClient agent,

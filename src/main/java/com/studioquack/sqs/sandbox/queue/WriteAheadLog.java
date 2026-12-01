@@ -1,6 +1,7 @@
 package com.studioquack.sqs.sandbox.queue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.studioquack.sqs.execution.crypto.FilePayloadSeal;
 import com.studioquack.sqs.secrets.OwnerOnlyFiles;
 
 import java.io.IOException;
@@ -110,11 +111,16 @@ public final class WriteAheadLog implements AutoCloseable {
     }
 
     private byte[] serializeValidatedRecord(WalRecord record) throws IOException {
-        byte[] body = mapper.writeValueAsBytes(record);
+        byte[] plain = mapper.writeValueAsBytes(record);
+        byte[] body = FilePayloadSeal.seal(sealKeyPath(), plain);
         if (body.length > MAX_RECORD) {
             throw new IOException("wal: record too large (" + body.length + " > " + MAX_RECORD + ")");
         }
         return body;
+    }
+
+    private Path sealKeyPath() {
+        return path.resolveSibling(path.getFileName().toString() + ".sealkey");
     }
 
     private static byte[] buildRecordHeader(byte[] body) {
@@ -214,10 +220,13 @@ public final class WriteAheadLog implements AutoCloseable {
                     break;
                 }
                 try {
-                    WalRecord rec = mapper.readValue(body, WalRecord.class);
+                    byte[] plain = FilePayloadSeal.open(sealKeyPath(), body);
+                    WalRecord rec = mapper.readValue(plain, WalRecord.class);
                     if (rec.jobId() != null) {
                         records.add(rec);
                     }
+                } catch (IOException e) {
+                    throw e;
                 } catch (Exception e) {
                     warnTo(warn, "wal: bad json at offset " + pos + ": " + e.getMessage());
                     // A single unparsable-but-CRC-valid record is skipped (Go parity: `continue`).

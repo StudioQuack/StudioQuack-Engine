@@ -2,6 +2,7 @@ package com.studioquack.sqs.channel.net;
 
 import com.studioquack.sqs.secrets.DaemonBoundSealedStore;
 import com.studioquack.sqs.secrets.OwnerOnlyFiles;
+import com.studioquack.sqs.secrets.os.SecretStoreUnavailableException;
 import lombok.extern.slf4j.Slf4j;
 import org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers;
 import org.bouncycastle.asn1.x500.X500Name;
@@ -56,17 +57,28 @@ public final class ListenerKeyStore {
 
     /**
      * Loads the sealed (or legacy plaintext PKCS#8) key, or generates a new P-256 pair. {@code sealed} may be
-     * {@code null} — then the file is 0600 PKCS#8 PEM (tests / no OS store).
+     * {@code null} — then the file is 0600 PKCS#8 PEM (tests / no OS store). Custody is required.
      */
     public static ListenerKeyStore loadOrCreate(Path dataDir, String envId,
                                                 DaemonBoundSealedStore sealed) throws Exception {
+        return loadOrCreate(dataDir, envId, sealed, true);
+    }
+
+    /**
+     * As {@link #loadOrCreate(Path, String, DaemonBoundSealedStore)}. {@code requireCustody} false keeps a
+     * plaintext key when a sealed store is configured but the OS secret manager cannot seal. A sealed
+     * file on disk is never replaced with plaintext, and an unreadable sealed key is never regenerated.
+     */
+    public static ListenerKeyStore loadOrCreate(Path dataDir, String envId,
+                                                DaemonBoundSealedStore sealed,
+                                                boolean requireCustody) throws Exception {
         Path dir = dataDir.resolve("net");
         OwnerOnlyFiles.ensureOwnerOnlyDir(dir);
         Path keyPath = dir.resolve(KEY_FILE);
-        KeyPair pair = load(keyPath, dir.resolve(PUB_FILE), sealed);
+        KeyPair pair = load(keyPath, dir.resolve(PUB_FILE), sealed, requireCustody);
         if (pair == null) {
             pair = generate();
-            persist(keyPath, dir.resolve(PUB_FILE), sealed, pair);
+            persist(keyPath, dir.resolve(PUB_FILE), sealed, pair, requireCustody);
             log.info("channel/net: generated listener EC P-256 identity at {}", keyPath);
         }
         return new ListenerKeyStore(pair);
@@ -108,13 +120,24 @@ public final class ListenerKeyStore {
         return kpg.generateKeyPair();
     }
 
-    private static KeyPair load(Path keyPath, Path pubPath, DaemonBoundSealedStore sealed) {
+    private static KeyPair load(Path keyPath, Path pubPath, DaemonBoundSealedStore sealed,
+                                boolean requireCustody) {
+        boolean sealedOnDisk = sealedMaterial(sealed, keyPath);
         try {
+            if (sealed != null && requireCustody && !sealed.custodyAvailable()) {
+                throw new SecretStoreUnavailableException(
+                        "channel/net: OS custody is required but unavailable");
+            }
             byte[] pkcs8 = null;
             if (sealed != null) {
                 pkcs8 = sealed.load().orElse(null);
             }
-            if (pkcs8 == null && Files.isRegularFile(keyPath)) {
+            if ((pkcs8 == null || pkcs8.length == 0) && sealedOnDisk) {
+                throw new SecretStoreUnavailableException(
+                        "channel/net: sealed listener key could not be opened");
+            }
+            if ((pkcs8 == null || pkcs8.length == 0) && !sealedOnDisk && Files.isRegularFile(keyPath)
+                    && (sealed == null || !requireCustody)) {
                 pkcs8 = decodePemOrDer(Files.readAllBytes(keyPath));
             }
             if (pkcs8 == null || pkcs8.length == 0 || !Files.isRegularFile(pubPath)) {
@@ -125,16 +148,20 @@ public final class ListenerKeyStore {
             byte[] spki = decodePemOrDer(Files.readAllBytes(pubPath));
             java.security.PublicKey pub = kf.generatePublic(new java.security.spec.X509EncodedKeySpec(spki));
             return new KeyPair(pub, priv);
-        } catch (SecurityException se) {
-            throw se;
+        } catch (SecretStoreUnavailableException | SecurityException ex) {
+            throw ex;
         } catch (Exception ex) {
+            if (sealedOnDisk || (sealed != null && requireCustody)) {
+                throw new SecretStoreUnavailableException(
+                        "channel/net: listener key could not be opened", ex);
+            }
             log.warn("channel/net: listener key load failed ({}) — generating a new pair", ex.toString());
             return null;
         }
     }
 
-    private static void persist(Path keyPath, Path pubPath, DaemonBoundSealedStore sealed, KeyPair pair)
-            throws Exception {
+    private static void persist(Path keyPath, Path pubPath, DaemonBoundSealedStore sealed, KeyPair pair,
+                                boolean requireCustody) throws Exception {
         byte[] pkcs8 = pair.getPrivate().getEncoded();
         OwnerOnlyFiles.writeAtomic(pubPath,
                 pemWrap("PUBLIC KEY", pair.getPublic().getEncoded()).getBytes(StandardCharsets.US_ASCII));
@@ -142,13 +169,33 @@ public final class ListenerKeyStore {
             try {
                 sealed.save(pkcs8);
                 return;
+            } catch (SecretStoreUnavailableException ex) {
+                throw ex;
             } catch (Exception ex) {
+                if (requireCustody || sealedMaterial(sealed, keyPath)) {
+                    throw new SecretStoreUnavailableException(
+                            "channel/net: listener key could not be sealed", ex);
+                }
                 log.warn("channel/net: listener key seal failed ({}); writing 0600 PEM fallback",
                         ex.toString());
             }
         }
         byte[] pem = pemWrap("PRIVATE KEY", pkcs8).getBytes(StandardCharsets.US_ASCII);
         OwnerOnlyFiles.writeAtomic(keyPath, pem);
+    }
+
+    /**
+     * True when a sealed blob or the {@code listener.key.sealed} marker is already on disk.
+     */
+    private static boolean sealedMaterial(DaemonBoundSealedStore sealed, Path keyPath) {
+        if (sealed != null && sealed.sealedFilePresent()) {
+            return true;
+        }
+        if (keyPath == null) {
+            return false;
+        }
+        Path marker = keyPath.resolveSibling(keyPath.getFileName().toString() + ".sealed");
+        return Files.exists(marker);
     }
 
     static String pemWrap(String type, byte[] der) {

@@ -15,8 +15,11 @@ import org.springframework.stereotype.Component;
 @Component
 public class DoclingImageResolver {
 
-    /** CPU variant — multi-arch (amd64 + arm64), tagged {@code latest}. ~4.4 GB. */
-    public static final String CPU_IMAGE = "quay.io/docling-project/docling-serve-cpu:latest";
+    /**
+     * CPU variant — multi-arch (amd64 + arm64). The tag must be a version, not {@code latest}.
+     * Pinned to the same release as {@link #DEFAULT_GPU_IMAGE}.
+     */
+    public static final String CPU_IMAGE = "quay.io/docling-project/docling-serve-cpu:v1.18.0";
 
 
     public static final String DEFAULT_GPU_IMAGE = "quay.io/docling-project/docling-serve-cu130:v1.18.0";

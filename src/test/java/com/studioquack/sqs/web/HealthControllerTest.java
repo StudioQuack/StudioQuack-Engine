@@ -2,12 +2,15 @@ package com.studioquack.sqs.web;
 
 import com.studioquack.sqs.channel.EnrollmentStatus;
 import com.studioquack.sqs.retention.DiskSpaceProbe;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.core.env.Environment;
 import org.springframework.http.HttpStatus;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.nio.file.Path;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -41,12 +44,18 @@ class HealthControllerTest {
         assertTrue(resp.getBody() instanceof Map<?, ?> body && !body.containsKey("tier"));
     }
 
+    @AfterEach
+    void resetGuard() {
+        LoopbackOpsGuard.resetForTests();
+    }
+
     @Test
-    void detail_withHostOp_includesTierProfilesDisk() {
+    void detail_withHostOp_includesTierProfilesDisk(@TempDir Path dir) throws Exception {
+        String token = LoopbackOpsGuard.initHostOpToken(dir, true);
         HealthController controller = controller();
         MockHttpServletRequest req = new MockHttpServletRequest("GET", "/sqs/v1/ops/health");
         req.setRemoteAddr("127.0.0.1");
-        req.addHeader(LoopbackOpsGuard.HOST_OP_HEADER, "1");
+        req.addHeader(LoopbackOpsGuard.HOST_OP_HEADER, token);
 
         var resp = controller.detail(req);
         assertEquals(HttpStatus.OK, resp.getStatusCode());

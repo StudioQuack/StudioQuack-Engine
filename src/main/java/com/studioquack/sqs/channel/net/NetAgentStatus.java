@@ -43,34 +43,64 @@ public record NetAgentStatus(
     }
 
     /**
-     * Peer whose agent hostname is {@code env-<envId>}.
+     * Peer for {@code env-<envId>} when no node key is known yet.
      */
     public Optional<Peer> peerByEnvId(String envId) {
-        if (envId == null || envId.isBlank()) {
+        return peerByEnvId(envId, null);
+    }
+
+    /**
+     * Peer for {@code envId}. A non-blank {@code expectedNodePublic} matches that key only.
+     * When the key is unknown, hostname {@code env-<envId>} matches only if it is unique among
+     * peers; the online peer is preferred when that hostname occurs once.
+     */
+    public Optional<Peer> peerByEnvId(String envId, String expectedNodePublic) {
+        if (envId == null || envId.isBlank() || peers == null) {
             return Optional.empty();
         }
-        String want = PeerAddressResolver.hostnameFor(envId);
-        // A re-registered node (reboot after its key expired, or a re-issued key) can sit next to
-        // its stale twin in the netmap until the coordinator drops it — both report env-<id>.
-        // Map is ordered by node key, so the first match was often the OFFLINE one and every
-        // cross-env call to the returned engine failed as "absent or offline" (2026-11-05).
-        Peer offlineMatch = null;
-        for (Peer p : peers) {
-            if (p != null && want.equals(p.hostname())) {
+        if (expectedNodePublic != null && !expectedNodePublic.isBlank()) {
+            String wantKey = expectedNodePublic.trim();
+            Peer offline = null;
+            for (Peer p : peers) {
+                if (p == null || p.publicKey() == null || !wantKey.equals(p.publicKey())) {
+                    continue;
+                }
                 if (p.online()) {
                     return Optional.of(p);
                 }
-                if (offlineMatch == null) {
-                    offlineMatch = p;
+                if (offline == null) {
+                    offline = p;
+                }
+            }
+            return Optional.ofNullable(offline);
+        }
+        String want = PeerAddressResolver.hostnameFor(envId);
+        Peer match = null;
+        int count = 0;
+        for (Peer p : peers) {
+            if (p != null && want.equals(p.hostname())) {
+                count++;
+                if (match == null || (p.online() && !match.online())) {
+                    match = p;
                 }
             }
         }
-        return Optional.ofNullable(offlineMatch);
+        if (count != 1) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(match);
     }
 
-    public record Peer(String hostname, List<String> ips, boolean online) {
+    public record Peer(String hostname, List<String> ips, boolean online, String publicKey) {
         public Peer {
             ips = ips == null ? List.of() : List.copyOf(ips);
+            if (publicKey != null && publicKey.isBlank()) {
+                publicKey = null;
+            }
+        }
+
+        public Peer(String hostname, List<String> ips, boolean online) {
+            this(hostname, ips, online, null);
         }
 
         public Optional<String> primaryIp() {

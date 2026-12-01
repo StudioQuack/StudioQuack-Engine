@@ -240,7 +240,7 @@ public final class EngineVariableNames {
 
     /**
  * The <b>exact</b> set of non-PHI variable names permitted to persist to {@code ACT_*_VARIABLE}
- * / {@code ACT_HI_VARINST} (Mapping Invariant #15, REF-ONLY). Any variable NOT in this set and
+ * / {@code ACT_HI_VARINST} (REF-ONLY). Any variable NOT in this set and
  * not carrying the {@link #ROUTE_PREFIX} is a PHI-bearing payload leak and is rejected on the
  * trigger/complete path (see {@code RefOnlyVariableGuard}). Because the daemon runs at
  * {@code historyLevel=FULL}, this whitelist protects the history tables too.

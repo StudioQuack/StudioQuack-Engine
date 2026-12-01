@@ -76,9 +76,24 @@ public class DoclingClient {
     private final String baseUrl;
     private final String submitUrl;
     private final RestTemplate restTemplate;
+    private volatile String apiKey;
+
+    /** Local listener credential. Never log the value. */
+    public void setApiKey(String apiKey) {
+        this.apiKey = apiKey;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void bindLocalApiKey(DoclingContainer container) {
+        if (container != null) {
+            setApiKey(container.serveApiKey());
+        }
+    }
     private final int convertTimeoutSeconds;
     private final int connectTimeoutSeconds;
     private final DoclingConvertSettings convertSettings;
+    /** Peer overlay routes omit the local {@code /v1} prefix. */
+    private final boolean overlayRoutes;
 
     /** Loopback default, identical to {@link DoclingContainer}'s — the side-car publishes there only. */
     static final String DEFAULT_BASE_URL = "http://127.0.0.1:5001";
@@ -98,13 +113,26 @@ public class DoclingClient {
             @Value("${sqs.docling.convert-timeout-seconds:900}") int convertTimeoutSeconds,
             @Value("${sqs.docling.connect-timeout-seconds:5}") int connectTimeoutSeconds,
             DoclingConvertSettings convertSettings) {
+        this(baseUrl, convertTimeoutSeconds, connectTimeoutSeconds, convertSettings, false);
+    }
+
+    DoclingClient(String baseUrl, int convertTimeoutSeconds, int connectTimeoutSeconds,
+                  DoclingConvertSettings convertSettings, boolean overlayRoutes) {
+        this.overlayRoutes = overlayRoutes;
         this.baseUrl = normalizeBaseUrl(baseUrl);
-        this.submitUrl = this.baseUrl + CONVERT_ASYNC_PATH;
+        this.submitUrl = this.baseUrl + (overlayRoutes
+                ? "/convert/file/async" : CONVERT_ASYNC_PATH);
         this.convertTimeoutSeconds = Math.max(1, convertTimeoutSeconds);
         this.connectTimeoutSeconds = Math.max(1, connectTimeoutSeconds);
         this.convertSettings = convertSettings == null
                 ? DoclingConvertSettings.interactiveDefaults() : convertSettings;
         this.restTemplate = buildRestTemplate(this.connectTimeoutSeconds);
+        this.restTemplate.getInterceptors().add((request, body, execution) -> {
+            if (apiKey != null && !apiKey.isBlank()) {
+                request.getHeaders().set("X-Api-Key", apiKey);
+            }
+            return execution.execute(request, body);
+        });
         // Names/values only — never document bytes or converted text.
         log.info("docling: HTTP client enabled — submitUrl={}, convertBudgetSeconds={}, "
                         + "readTimeoutSeconds={} (per request), connectTimeoutSeconds={}, options=[{}]",
@@ -155,10 +183,12 @@ public class DoclingClient {
         headers.setContentType(MediaType.MULTIPART_FORM_DATA);
         HttpEntity<MultiValueMap<String, Object>> request = new HttpEntity<>(body, headers);
 
-        URI submitUri = UriComponentsBuilder.fromUriString(baseUrl)
-                .pathSegment("v1", "convert", "file", "async")
-                .build()
-                .toUri();
+        URI submitUri = overlayRoutes
+                ? URI.create(baseUrl + "/convert/file/async")
+                : UriComponentsBuilder.fromUriString(baseUrl)
+                        .pathSegment("v1", "convert", "file", "async")
+                        .build()
+                        .toUri();
         ResponseEntity<String> response = restTemplate.postForEntity(submitUri, request, String.class);
         String taskId = parseTextField(response.getBody(), "task_id");
         if (StringUtils.isBlank(taskId)) {
@@ -177,10 +207,12 @@ public class DoclingClient {
      */
     private void awaitCompletion(String taskId) {
         String safeTaskId = requireSafeTaskId(taskId);
-        URI pollUri = UriComponentsBuilder.fromUriString(baseUrl)
-                .pathSegment("v1", "status", "poll", safeTaskId)
-                .build()
-                .toUri();
+        URI pollUri = overlayRoutes
+                ? URI.create(baseUrl + "/status_poll/" + safeTaskId)
+                : UriComponentsBuilder.fromUriString(baseUrl)
+                        .pathSegment("v1", "status", "poll", safeTaskId)
+                        .build()
+                        .toUri();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(convertTimeoutSeconds);
         while (true) {
             JsonNode status = getJson(pollUri, "status poll");
@@ -215,14 +247,20 @@ public class DoclingClient {
      */
     private String fetchResult(String taskId) {
         String safeTaskId = requireSafeTaskId(taskId);
-        URI resultUri = UriComponentsBuilder.fromUriString(baseUrl)
-                .pathSegment("v1", "result", safeTaskId)
-                .build()
-                .toUri();
+        URI resultUri = overlayRoutes
+                ? URI.create(baseUrl + "/result/" + safeTaskId)
+                : UriComponentsBuilder.fromUriString(baseUrl)
+                        .pathSegment("v1", "result", safeTaskId)
+                        .build()
+                        .toUri();
         for (int attempt = 1; attempt <= RESULT_FETCH_ATTEMPTS; attempt++) {
             try {
                 ResponseEntity<String> response = restTemplate.getForEntity(resultUri, String.class);
-                return requireDocumentSucceeded(response.getBody());
+                String body = response.getBody();
+                if (body != null && body.length() > 32 * 1024 * 1024) {
+                    throw new IllegalStateException("docling result exceeds 32 MiB");
+                }
+                return requireDocumentSucceeded(body);
             } catch (HttpClientErrorException.NotFound notFound) {
                 if (attempt == RESULT_FETCH_ATTEMPTS) {
                     throw new IllegalStateException("docling-serve reported task " + safeTaskId

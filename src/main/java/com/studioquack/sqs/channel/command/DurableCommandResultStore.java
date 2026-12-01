@@ -1,6 +1,7 @@
 package com.studioquack.sqs.channel.command;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.studioquack.sqs.execution.crypto.FilePayloadSeal;
 import com.studioquack.sqs.secrets.OwnerOnlyFiles;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -102,8 +103,9 @@ public class DurableCommandResultStore implements AutoCloseable {
         try {
             open();
         } catch (IOException e) {
-            log.warn("command-result-store: could not open {} ({}); result durability disabled this boot.",
-                    path, e.getMessage());
+            this.raf = null;
+            throw new IllegalStateException(
+                    "command result store failed closed: " + e.getMessage(), e);
         }
     }
 
@@ -205,7 +207,9 @@ public class DurableCommandResultStore implements AutoCloseable {
                 }
                 scannedRecords++;
                 try {
-                    StoredCommandResult rec = mapper.readValue(body, StoredCommandResult.class);
+                    byte[] plain = FilePayloadSeal.open(
+                            path.resolveSibling(path.getFileName().toString() + ".sealkey"), body);
+                    StoredCommandResult rec = mapper.readValue(plain, StoredCommandResult.class);
                     if (rec.commandId() != null && !rec.commandId().isBlank()) {
                         if (rec.completedAtMs() >= cutoff) {
                             results.put(rec.commandId(), new DaemonCommandResult(
@@ -217,6 +221,8 @@ public class DurableCommandResultStore implements AutoCloseable {
                             expiredSkipped++;
                         }
                     }
+                } catch (IOException e) {
+                    throw e;
                 } catch (Exception e) {
                     log.warn("command-result-store: bad json at offset {}: {}", pos, e.getMessage());
                 }
@@ -275,6 +281,11 @@ public class DurableCommandResultStore implements AutoCloseable {
             log.warn("command-result-store: serialise failed id={}: {}", result.commandId(), e.getMessage());
             return;
         }
+        try {
+            body = FilePayloadSeal.seal(path.resolveSibling(path.getFileName().toString() + ".sealkey"), body);
+        } catch (IOException e) {
+            throw new IllegalStateException("command result store failed closed: " + e.getMessage(), e);
+        }
         if (body.length > MAX_RECORD) {
             log.warn("command-result-store: result id={} too large ({} B) — not persisted",
                     result.commandId(), body.length);
@@ -289,8 +300,9 @@ public class DurableCommandResultStore implements AutoCloseable {
                 writeEntry(file, body);
                 file.getFD().sync();
             } catch (IOException e) {
-                log.warn("command-result-store: append failed id={}: {}", result.commandId(), e.getMessage());
-                return;
+                this.raf = null;
+                throw new IllegalStateException(
+                        "command result store failed closed: " + e.getMessage(), e);
             }
             results.put(result.commandId(), result);
             completedAt.put(result.commandId(), now);

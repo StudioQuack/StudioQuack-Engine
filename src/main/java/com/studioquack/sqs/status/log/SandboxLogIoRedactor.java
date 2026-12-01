@@ -49,6 +49,21 @@ public final class SandboxLogIoRedactor {
         return redact(objectMapper, payload, IoLane.OUTPUT);
     }
 
+    public static Object redactInput(ObjectMapper objectMapper, Object payload, java.util.Set<String> literals) {
+        return redactLiterals(redactInput(objectMapper, payload), literals);
+    }
+
+    public static Object redactOutput(ObjectMapper objectMapper, Object payload, java.util.Set<String> literals) {
+        return redactLiterals(redactOutput(objectMapper, payload), literals);
+    }
+
+    private static Object redactLiterals(Object value, java.util.Set<String> literals) {
+        if (value == null || literals == null || literals.isEmpty()) {
+            return value;
+        }
+        return new com.studioquack.sqs.sandbox.redactor.Redactor().redactTree(value, literals);
+    }
+
     /**
      * {@code null} stays {@code null}; a missing mapper returns the original reference. Never turns a
      * non-null payload into {@code null}.

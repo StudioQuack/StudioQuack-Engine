@@ -3,6 +3,7 @@ package com.studioquack.sqs.channel;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studioquack.sqs.channel.overlay.OverlayPeerListener;
 import com.studioquack.sqs.channel.overlay.PeerCallAuthenticator;
+import com.studioquack.sqs.channel.wg.OverlayPeerDirectory;
 import com.studioquack.sqs.sandbox.helperchan.HelperExecuteService;
 import org.junit.jupiter.api.Test;
 
@@ -205,6 +206,75 @@ class OverlayPeerListenerTest {
             assertEquals(PeerCallAuthenticator.SCOPE_EXECUTE, seenScope.get(),
                     "the execute route asks for the execute grant scope");
             verify(svc, never()).executeForPeer(any(), any(), any(), any(), any());
+        } finally {
+            listener.stop();
+        }
+    }
+
+    @Test
+    void doclingRoutes_withoutAConverter_are503_andSourceIsNotProxied() throws Exception {
+        OverlayPeerListener listener = new OverlayPeerListener(
+                "127.0.0.1", 0, mock(HelperExecuteService.class), PeerCallAuthenticator.allowAll(), MAPPER);
+        listener.start();
+        try {
+            HttpResponse<String> convert = post(listener.boundPort(),
+                    OverlayPeerListener.DOCLING_CONVERT_PATH, "{}");
+            assertEquals(503, convert.statusCode());
+            HttpResponse<String> source = CLIENT.send(HttpRequest.newBuilder(URI.create(
+                            "http://127.0.0.1:" + listener.boundPort()
+                                    + "/sqs/v1/overlay/docling/convert/source"))
+                    .GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(404, source.statusCode());
+            assertEquals("/v1/status/poll/task-1",
+                    OverlayPeerListener.doclingUpstream(
+                            "/sqs/v1/overlay/docling/status_poll/task-1"));
+            assertEquals("/v1/result/task-1",
+                    OverlayPeerListener.doclingUpstream(
+                            "/sqs/v1/overlay/docling/result/task-1"));
+            assertEquals(null, OverlayPeerListener.doclingUpstream(
+                    "/sqs/v1/overlay/docling/convert/source"));
+        } finally {
+            listener.stop();
+        }
+    }
+
+    @Test
+    void callerAddress_mustMatchTheDirectory_whenAnEntryExists() throws Exception {
+        HelperExecuteService svc = mock(HelperExecuteService.class);
+        when(svc.executeForPeer(any(), any(), any(), any(), any())).thenReturn(Map.of("ok", true));
+        PeerCallAuthenticator auth = (header, scope) -> PeerCallAuthenticator.AuthResult.allow("env-caller");
+        OverlayPeerDirectory directory = new OverlayPeerDirectory();
+        directory.replace(Map.of("env-caller", "100.64.0.9"));
+        OverlayPeerListener listener = new OverlayPeerListener(
+                "127.0.0.1", 0, svc, auth, MAPPER);
+        listener.setOverlayPeerDirectory(directory);
+        listener.start();
+        try {
+            HttpResponse<String> mismatch = post(listener.boundPort(), "/sqs/v1/overlay/execute",
+                    "{\"executionContext\":{\"envId\":\"env-b\"},\"targetNodeId\":\"n\"}");
+            assertEquals(403, mismatch.statusCode());
+            verify(svc, never()).executeForPeer(any(), any(), any(), any(), any());
+
+            directory.replace(Map.of("env-caller", "127.0.0.1"));
+            HttpResponse<String> match = post(listener.boundPort(), "/sqs/v1/overlay/execute",
+                    "{\"executionContext\":{\"envId\":\"env-b\"},\"targetNodeId\":\"n\"}");
+            assertEquals(200, match.statusCode());
+        } finally {
+            listener.stop();
+        }
+    }
+
+    @Test
+    void thumbprintWithoutTls_isRejected() throws Exception {
+        PeerCallAuthenticator auth = (header, scope) ->
+                PeerCallAuthenticator.AuthResult.allow("env-caller", null, "abc");
+        OverlayPeerListener listener = new OverlayPeerListener(
+                "127.0.0.1", 0, mock(HelperExecuteService.class), auth, MAPPER);
+        listener.start();
+        try {
+            HttpResponse<String> resp = post(listener.boundPort(), "/sqs/v1/overlay/execute",
+                    "{\"executionContext\":{\"envId\":\"env-b\"},\"targetNodeId\":\"n\"}");
+            assertEquals(403, resp.statusCode());
         } finally {
             listener.stop();
         }

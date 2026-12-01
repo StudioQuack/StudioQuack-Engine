@@ -45,7 +45,7 @@ public class DoclingAsrImageBuilder {
             FROM %s
             USER 0
             COPY --from=ghcr.io/astral-sh/uv:0.8.19 /uv /usr/local/bin/uv
-            RUN uv pip install --python /opt/app-root/bin/python --no-cache \\
+            RUN uv pip install --python /opt/app-root/bin/python --no-cache --only-binary :all: \\
                     "openai-whisper==20250625" "imageio-ffmpeg==0.6.0" \\
                 && ln -sf "$(/opt/app-root/bin/python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" \\
                     /usr/local/bin/ffmpeg

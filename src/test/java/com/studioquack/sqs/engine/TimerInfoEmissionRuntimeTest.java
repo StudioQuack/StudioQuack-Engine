@@ -23,7 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Runtime proof for the timer-catch {@code timer_info} emission (deep-audit C2): a
+ * Runtime proof for the timer-catch {@code timer_info} emission: a
  * {@code timer.intermediate.catch.event} carries an {@code end} execution listener that, when the
  * timer job fires and the token leaves the catch, fans the template-promised
  * {@code {firedAt, kind, due}} envelope out to the node's downstream as one sealed

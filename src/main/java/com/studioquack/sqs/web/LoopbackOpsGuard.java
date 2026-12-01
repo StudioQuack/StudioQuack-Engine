@@ -2,7 +2,6 @@ package com.studioquack.sqs.web;
 
 import com.studioquack.sqs.secrets.OwnerOnlyFiles;
 import jakarta.servlet.http.HttpServletRequest;
-import lombok.extern.slf4j.Slf4j;
 
 import java.io.IOException;
 import java.net.InetAddress;
@@ -23,10 +22,9 @@ import java.util.Optional;
  * and authenticates destructive host operations against the owner-restricted
  * {@code <dataDir>/config/host-op.token} secret generated on daemon boot.
  */
-@Slf4j
 public final class LoopbackOpsGuard {
 
-    /** Header carrying the host-op token (or installer/legacy marker where permitted). */
+    /** Header carrying the host-op token. */
     public static final String HOST_OP_HEADER = "X-SQS-Host-Op";
 
     static final String TOKEN_RELATIVE_PATH = "config/host-op.token";
@@ -34,7 +32,8 @@ public final class LoopbackOpsGuard {
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private static volatile String activeToken;
-    private static volatile boolean requireToken;
+    /** Startup policy: a missing token file aborts boot when this is true. Admission always needs the file token. */
+    private static volatile boolean requireToken = true;
 
     private LoopbackOpsGuard() {
     }
@@ -73,7 +72,7 @@ public final class LoopbackOpsGuard {
     /** Package-private test reset seam. */
     static synchronized void resetForTests() {
         activeToken = null;
-        requireToken = false;
+        requireToken = true;
     }
 
     /**
@@ -90,26 +89,37 @@ public final class LoopbackOpsGuard {
         if (marker == null || marker.isBlank()) {
             return Optional.of("missing " + HOST_OP_HEADER + " header");
         }
-        String provided = marker.trim();
-        String uri = request.getRequestURI();
-        boolean isHealthRead = "GET".equalsIgnoreCase(request.getMethod())
-                && uri != null
-                && uri.endsWith("/ops/health");
-        if (isHealthRead) {
-            if ("installer".equals(provided) || "1".equals(provided) || matchesActiveToken(provided)) {
-                return Optional.empty();
-            }
-            return Optional.of("invalid " + HOST_OP_HEADER + " token");
-        }
-        if (matchesActiveToken(provided)) {
-            return Optional.empty();
-        }
-        if (!requireToken && "1".equals(provided)) {
-            log.warn("ops: static {}: 1 accepted in legacy compatibility mode for {}; "
-                    + "update host scripts to send <dataDir>/{}", HOST_OP_HEADER, uri, TOKEN_RELATIVE_PATH);
+        if (matchesActiveToken(marker.trim())) {
             return Optional.empty();
         }
         return Optional.of("invalid " + HOST_OP_HEADER + " token");
+    }
+
+    /** Startup flag. Admission does not loosen when this is false. */
+    static boolean hostOpTokenRequired() {
+        return requireToken;
+    }
+
+    /**
+     * True for an unset or loopback bind. A non-loopback value does not stop startup;
+     * callers keep the host-op token required and log once.
+     */
+    static boolean isLoopbackBind(String address) {
+        if (address == null || address.isBlank()) {
+            return true;
+        }
+        String host = address.trim();
+        if (host.startsWith("[") && host.endsWith("]") && host.length() > 2) {
+            host = host.substring(1, host.length() - 1);
+        }
+        if ("localhost".equalsIgnoreCase(host)) {
+            return true;
+        }
+        try {
+            return InetAddress.getByName(host).isLoopbackAddress();
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private static boolean matchesActiveToken(String provided) {

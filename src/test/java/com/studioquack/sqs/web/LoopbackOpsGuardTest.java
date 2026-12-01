@@ -23,10 +23,16 @@ class LoopbackOpsGuardTest {
     }
 
     @Test
-    void operatorCurlWithMarkerIsAdmitted() {
+    void operatorCurlWithHostOpTokenIsAdmitted(@TempDir Path tmp) throws Exception {
+        String token = LoopbackOpsGuard.initHostOpToken(tmp, true);
+        assertThat(LoopbackOpsGuard.hostOpTokenRequired()).isTrue();
         MockHttpServletRequest req = loopbackPost();
-        req.addHeader(LoopbackOpsGuard.HOST_OP_HEADER, "1");
+        req.addHeader(LoopbackOpsGuard.HOST_OP_HEADER, token);
         assertThat(LoopbackOpsGuard.rejectReason(req)).isEmpty();
+
+        MockHttpServletRequest marker = loopbackPost();
+        marker.addHeader(LoopbackOpsGuard.HOST_OP_HEADER, "1");
+        assertThat(LoopbackOpsGuard.rejectReason(marker)).contains("invalid X-SQS-Host-Op token");
     }
 
     @Test
@@ -61,15 +67,16 @@ class LoopbackOpsGuardTest {
     }
 
     @Test
-    void ipv6LoopbackIsLoopback() {
+    void ipv6LoopbackIsLoopback(@TempDir Path tmp) throws Exception {
+        String token = LoopbackOpsGuard.initHostOpToken(tmp, true);
         MockHttpServletRequest req = loopbackPost();
         req.setRemoteAddr("::1");
-        req.addHeader(LoopbackOpsGuard.HOST_OP_HEADER, "1");
+        req.addHeader(LoopbackOpsGuard.HOST_OP_HEADER, token);
         assertThat(LoopbackOpsGuard.rejectReason(req)).isEmpty();
     }
 
     @Test
-    void requireTokenModeEnforcesGeneratedHostOpTokenOnDestructiveOpsWhileHealthAcceptsInstaller(@TempDir Path tmp)
+    void requireTokenModeEnforcesGeneratedHostOpToken(@TempDir Path tmp)
             throws Exception {
         String token = LoopbackOpsGuard.initHostOpToken(tmp, true);
         assertThat(token).matches("[0-9a-f]{64}");
@@ -91,6 +98,28 @@ class LoopbackOpsGuardTest {
         MockHttpServletRequest opsHealth = new MockHttpServletRequest("GET", "/sqs/v1/ops/health");
         opsHealth.setRemoteAddr("127.0.0.1");
         opsHealth.addHeader(LoopbackOpsGuard.HOST_OP_HEADER, "installer");
-        assertThat(LoopbackOpsGuard.rejectReason(opsHealth)).isEmpty();
+        assertThat(LoopbackOpsGuard.rejectReason(opsHealth)).contains("invalid X-SQS-Host-Op token");
+
+        MockHttpServletRequest healthWithToken = new MockHttpServletRequest("GET", "/sqs/v1/ops/health");
+        healthWithToken.setRemoteAddr("127.0.0.1");
+        healthWithToken.addHeader(LoopbackOpsGuard.HOST_OP_HEADER, token);
+        assertThat(LoopbackOpsGuard.rejectReason(healthWithToken)).isEmpty();
+
+        LoopbackOpsGuard.initHostOpToken(tmp, false);
+        assertThat(LoopbackOpsGuard.hostOpTokenRequired()).isFalse();
+        MockHttpServletRequest markerWhenOptional = loopbackPost();
+        markerWhenOptional.addHeader(LoopbackOpsGuard.HOST_OP_HEADER, "1");
+        assertThat(LoopbackOpsGuard.rejectReason(markerWhenOptional)).contains("invalid X-SQS-Host-Op token");
+    }
+
+    @Test
+    void nonLoopbackBindKeepsTokenRequired() {
+        assertThat(LoopbackOpsGuard.isLoopbackBind("127.0.0.1")).isTrue();
+        assertThat(LoopbackOpsGuard.isLoopbackBind("localhost")).isTrue();
+        assertThat(LoopbackOpsGuard.isLoopbackBind("::1")).isTrue();
+        assertThat(LoopbackOpsGuard.isLoopbackBind("[::1]")).isTrue();
+        assertThat(LoopbackOpsGuard.isLoopbackBind("")).isTrue();
+        assertThat(LoopbackOpsGuard.isLoopbackBind("0.0.0.0")).isFalse();
+        assertThat(LoopbackOpsGuard.isLoopbackBind("192.0.2.10")).isFalse();
     }
 }
