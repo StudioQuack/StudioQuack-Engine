@@ -146,6 +146,7 @@ public class DaemonUpdateService {
         try {
             Path jar = runningJar();
             Files.deleteIfExists(jar.resolveSibling(jar.getFileName() + ".new.part"));
+            Files.deleteIfExists(UpdateDiskCheck.dataDir(jar).resolve(jar.getFileName() + ".new.part"));
         } catch (Exception ex) {
             log.warn("daemon-update: could not clear the partial download: {}", ex.toString());
         }
@@ -164,12 +165,15 @@ public class DaemonUpdateService {
         Thread t = new Thread(() -> {
             try {
                 Path jar = runningJar();
-                Path marker = jar.resolveSibling(jar.getFileName() + ".update-attempt");
+                Path sibling = jar.resolveSibling(jar.getFileName() + ".update-attempt");
+                Path data = UpdateDiskCheck.dataDir(jar).resolve(jar.getFileName() + ".update-attempt");
+                Path marker = Files.isRegularFile(sibling) ? sibling : data;
                 if (!Files.isRegularFile(marker)) {
                     return;
                 }
                 String target = Files.readString(marker).trim();
-                Files.deleteIfExists(marker);
+                Files.deleteIfExists(sibling);
+                Files.deleteIfExists(data);
                 if (target.isEmpty()) {
                     return;
                 }
@@ -230,7 +234,9 @@ public class DaemonUpdateService {
             if (disk != null) {
                 throw new IllegalStateException(disk);
             }
-            staged = jar.resolveSibling(jar.getFileName().toString() + ".new");
+            staged = isJarDirectoryWritable(jar)
+                    ? jar.resolveSibling(jar.getFileName().toString() + ".new")
+                    : UpdateDiskCheck.dataDir(jar).resolve(jar.getFileName() + ".new");
             String sha = downloadVerified(jar, staged);
             String current = sha256(jar);
             if (sha.equalsIgnoreCase(current)) {
@@ -263,9 +269,20 @@ public class DaemonUpdateService {
      * The next boot compares it with the jar that actually came up: a mismatch means a launcher
      * restored the previous build — the only place that rollback can still be seen.
      */
+    static boolean isJarDirectoryWritable(Path jar) {
+        Path dir = jar.toAbsolutePath().getParent();
+        return dir != null && Files.isWritable(dir) && (!Files.exists(jar) || Files.isWritable(jar));
+    }
+
     private static void writeUpdateAttempt(Path jar, String targetSha) {
         try {
-            Files.writeString(jar.resolveSibling(jar.getFileName() + ".update-attempt"), targetSha);
+            Path marker = isJarDirectoryWritable(jar)
+                    ? jar.resolveSibling(jar.getFileName() + ".update-attempt")
+                    : UpdateDiskCheck.dataDir(jar).resolve(jar.getFileName() + ".update-attempt");
+            if (marker.getParent() != null) {
+                Files.createDirectories(marker.getParent());
+            }
+            Files.writeString(marker, targetSha);
         } catch (IOException ex) {
             // Best-effort: losing the marker loses the rollback report, never the update itself.
             log.warn("daemon-update: could not write the attempt marker: {}", ex.getMessage());
@@ -282,6 +299,7 @@ public class DaemonUpdateService {
         try {
             Path jar = runningJar();
             Files.deleteIfExists(jar.resolveSibling(jar.getFileName() + ".update-attempt"));
+            Files.deleteIfExists(UpdateDiskCheck.dataDir(jar).resolve(jar.getFileName() + ".update-attempt"));
         } catch (Exception ex) {
             log.debug("daemon-update: could not remove the attempt marker: {}", ex.toString());
         }

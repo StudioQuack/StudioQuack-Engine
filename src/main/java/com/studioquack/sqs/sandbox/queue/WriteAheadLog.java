@@ -37,6 +37,7 @@ public final class WriteAheadLog implements AutoCloseable {
     private final ObjectMapper mapper;
     private RandomAccessFile raf;
     private final Object lock = new Object();
+    private boolean legacyUnsealedSeen;
 
     public WriteAheadLog(Path path, ObjectMapper mapper) throws IOException {
         this.path = path.toAbsolutePath().normalize();
@@ -190,9 +191,14 @@ public final class WriteAheadLog implements AutoCloseable {
      * last). A torn / bad-CRC tail record is reported via {@code warn} and stops the scan — everything
      * before it is intact.
      */
+    public boolean hadLegacyUnsealed() {
+        return legacyUnsealedSeen;
+    }
+
     public List<WalRecord> replay(Consumer<String> warn) throws IOException {
         List<WalRecord> records = new ArrayList<>();
         synchronized (lock) {
+            legacyUnsealedSeen = false;
             long len = raf.length();
             raf.seek(HEADER_LEN);
             long pos = HEADER_LEN;
@@ -220,7 +226,15 @@ public final class WriteAheadLog implements AutoCloseable {
                     break;
                 }
                 try {
-                    byte[] plain = FilePayloadSeal.open(sealKeyPath(), body);
+                    byte[] plain;
+                    if (FilePayloadSeal.isSealed(body)) {
+                        plain = FilePayloadSeal.open(sealKeyPath(), body);
+                    } else if (FilePayloadSeal.isLegacyJsonObject(body)) {
+                        plain = body;
+                        legacyUnsealedSeen = true;
+                    } else {
+                        throw new IOException("payload is not sealed");
+                    }
                     WalRecord rec = mapper.readValue(plain, WalRecord.class);
                     if (rec.jobId() != null) {
                         records.add(rec);

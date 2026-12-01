@@ -19,7 +19,6 @@ import org.springframework.stereotype.Component;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 
 /**
  * Handles the BE-pushed {@code stateful-instance-logs} command: reads the tracked instance's container logs (
@@ -80,13 +79,8 @@ public class StatefulInstanceLogsCommandHandler implements DaemonCommandHandler 
             return DaemonCommandOutcome.failed("stateful-instance-logs: " + mismatch.getMessage());
         }
         String instanceId = text(payload, "instanceId");
-        String imageRef = text(payload, "imageRef");
         if (instanceId == null || instanceId.isBlank()) {
             return DaemonCommandOutcome.failed("stateful-instance-logs: payload missing 'instanceId'");
-        }
-        // Block built-in node library logs while allowing redacted Docling logs for operator diagnostics.
-        if (isBuiltinLibrary(instanceId, imageRef)) {
-            return DaemonCommandOutcome.failed("stateful-instance-logs: platform-managed library instance refused");
         }
         int tail = clampTail(payload.path("tail").isInt() ? payload.path("tail").asInt() : DEFAULT_TAIL);
         String since = text(payload, "since");
@@ -98,9 +92,6 @@ public class StatefulInstanceLogsCommandHandler implements DaemonCommandHandler 
     }
 
     private DaemonCommandOutcome readLogs(String envId, StatefulInstance inst, int tail, String since) {
-        if (isBuiltinLibrary(inst.instanceId(), inst.imageRef())) {
-            return DaemonCommandOutcome.failed("stateful-instance-logs: platform-managed library instance refused");
-        }
         String containerName = inst.containerName();
         String containerId = inst.containerId();
         if (containerName == null || containerName.isBlank() || !cli.available()) {
@@ -136,20 +127,6 @@ public class StatefulInstanceLogsCommandHandler implements DaemonCommandHandler 
         } catch (Exception e) {
             return DaemonCommandOutcome.failed("stateful-instance-logs: could not encode result: " + message(e));
         }
-    }
-
-    private static boolean isBuiltinLibrary(String instanceId, String imageRef) {
-        if (StatefulInstance.isBuiltinNodeLibrary(instanceId)) {
-            return true;
-        }
-        if (instanceId != null && StatefulInstance.BUILTIN_NODE_LIBRARY_INSTANCE_ID.equalsIgnoreCase(instanceId.trim())) {
-            return true;
-        }
-        if (imageRef == null || imageRef.isBlank()) {
-            return false;
-        }
-        String normalised = imageRef.trim().toLowerCase(Locale.ROOT).replace('/', '-');
-        return normalised.contains(StatefulInstance.BUILTIN_NODE_LIBRARY_INSTANCE_ID);
     }
 
     private static int clampTail(int tail) {

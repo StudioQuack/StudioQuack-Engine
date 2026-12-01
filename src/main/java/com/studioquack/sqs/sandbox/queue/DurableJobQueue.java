@@ -144,7 +144,8 @@ public class DurableJobQueue {
                 all.remove(id);
                 expiredRemoved++;
             }
-            if (legacySecretsScrubbed || expiredRemoved > 0 || records.size() > (all.size() * 3 + 64)) {
+            if (wal.hadLegacyUnsealed() || legacySecretsScrubbed || expiredRemoved > 0
+                    || records.size() > (all.size() * 3 + 64)) {
                 compactLocked();
             }
         }

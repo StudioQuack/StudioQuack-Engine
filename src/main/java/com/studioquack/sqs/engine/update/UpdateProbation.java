@@ -91,13 +91,17 @@ public class UpdateProbation {
     void start(Path jar) {
         Path jarPending = sibling(jar, PENDING);
         Path dataPending = dataDirPending(jar);
-        if (Files.exists(sibling(jar, ROLLBACK))) {
+        Path jarRollback = sibling(jar, ROLLBACK);
+        Path dataRollback = dataDirMarker(jar, ROLLBACK);
+        if (Files.exists(jarRollback) || (dataRollback != null && Files.exists(dataRollback))) {
             // This process IS the restored build: report, never probation (no ping-pong).
-            String reason = readQuietly(sibling(jar, ROLLBACK),
-                    "the updated build was rolled back; the previous build was restored");
+            String reason = Files.exists(jarRollback)
+                    ? readQuietly(jarRollback, "the updated build was rolled back; the previous build was restored")
+                    : readQuietly(dataRollback, "the updated build was rolled back; the previous build was restored");
             DaemonBuild.updateFailed(reason);
             log.warn("update-probation: running the restored build after a failed update: {}", reason);
-            deleteQuietly(sibling(jar, ROLLBACK));
+            deleteQuietly(jarRollback);
+            deleteQuietly(dataRollback);
             clearPending(jarPending, dataPending);
             return;
         }
@@ -144,11 +148,12 @@ public class UpdateProbation {
         if (!Files.isRegularFile(previous)) {
             throw new IOException("no previous build at " + previous);
         }
-        Files.writeString(sibling(jar, ROLLBACK), reason);
+        boolean prefixWritable = DaemonUpdateService.isJarDirectoryWritable(jar);
+        Path rollbackMarker = prefixWritable ? sibling(jar, ROLLBACK) : dataDirMarker(jar, ROLLBACK);
+        Path attemptMarker = prefixWritable ? sibling(jar, ATTEMPT) : dataDirMarker(jar, ATTEMPT);
+        writeMarker(rollbackMarker, reason);
         try {
-            // The failed build's sha lets an older restored build (which predates ROLLBACK) still
-            // report the update as failed through its .update-attempt reconcile.
-            Files.writeString(sibling(jar, ATTEMPT), DaemonUpdateService.sha256(jar));
+            writeMarker(attemptMarker, DaemonUpdateService.sha256(jar));
         } catch (Exception ex) {
             log.debug("update-probation: could not record the failed build's sha: {}", ex.toString());
         }
@@ -156,6 +161,12 @@ public class UpdateProbation {
         Path staged = null;
         if (isWindows()) {
             staged = sibling(jar, ".new");
+            stageCopyAtomically(previous, staged);
+        } else if (!prefixWritable) {
+            staged = UpdateDiskCheck.dataDir(jar).resolve(jar.getFileName() + ".new");
+            if (staged.getParent() != null) {
+                Files.createDirectories(staged.getParent());
+            }
             stageCopyAtomically(previous, staged);
         } else {
             if (Files.isRegularFile(jar)) {
@@ -214,10 +225,24 @@ public class UpdateProbation {
      * the third restart restores {@code <jar>.previous} after a successful update.
      */
     private static Path dataDirPending(Path jar) {
+        return dataDirMarker(jar, PENDING);
+    }
+
+    private static Path dataDirMarker(Path jar, String suffix) {
         if (jar == null || jar.getFileName() == null) {
             return null;
         }
-        return UpdateDiskCheck.dataDir(jar).resolve(jar.getFileName() + PENDING);
+        return UpdateDiskCheck.dataDir(jar).resolve(jar.getFileName() + suffix);
+    }
+
+    private static void writeMarker(Path marker, String text) throws IOException {
+        if (marker == null) {
+            throw new IOException("update marker path is missing");
+        }
+        if (marker.getParent() != null) {
+            Files.createDirectories(marker.getParent());
+        }
+        Files.writeString(marker, text);
     }
 
     private static void clearPending(Path jarPending, Path dataPending) {

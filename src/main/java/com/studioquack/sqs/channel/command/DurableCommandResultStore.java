@@ -181,6 +181,7 @@ public class DurableCommandResultStore implements AutoCloseable {
             long pos = HEADER_LEN;
             int scannedRecords = 0;
             int expiredSkipped = 0;
+            boolean legacyUnsealedSeen = false;
             file.seek(HEADER_LEN);
             while (pos + 8 <= len) {
                 byte[] hdr = new byte[8];
@@ -207,8 +208,16 @@ public class DurableCommandResultStore implements AutoCloseable {
                 }
                 scannedRecords++;
                 try {
-                    byte[] plain = FilePayloadSeal.open(
-                            path.resolveSibling(path.getFileName().toString() + ".sealkey"), body);
+                    byte[] plain;
+                    Path sealKey = path.resolveSibling(path.getFileName().toString() + ".sealkey");
+                    if (FilePayloadSeal.isSealed(body)) {
+                        plain = FilePayloadSeal.open(sealKey, body);
+                    } else if (FilePayloadSeal.isLegacyJsonObject(body)) {
+                        plain = body;
+                        legacyUnsealedSeen = true;
+                    } else {
+                        throw new IOException("payload is not sealed");
+                    }
                     StoredCommandResult rec = mapper.readValue(plain, StoredCommandResult.class);
                     if (rec.commandId() != null && !rec.commandId().isBlank()) {
                         if (rec.completedAtMs() >= cutoff) {
@@ -234,7 +243,7 @@ public class DurableCommandResultStore implements AutoCloseable {
                 file.getFD().sync();
             }
             file.seek(pos);
-            if (expiredSkipped > 0 || scannedRecords > (results.size() * 2 + 64)) {
+            if (legacyUnsealedSeen || expiredSkipped > 0 || scannedRecords > (results.size() * 2 + 64)) {
                 compactLocked();
             }
             return results.size();
@@ -357,8 +366,10 @@ public class DurableCommandResultStore implements AutoCloseable {
                         continue;
                     }
                     DaemonCommandResult r = entry.getValue();
-                    byte[] body = mapper.writeValueAsBytes(new StoredCommandResult(
+                    byte[] plain = mapper.writeValueAsBytes(new StoredCommandResult(
                             r.commandId(), r.type(), r.status(), r.output(), r.error(), at));
+                    byte[] body = FilePayloadSeal.seal(
+                            path.resolveSibling(path.getFileName().toString() + ".sealkey"), plain);
                     if (body.length <= MAX_RECORD) {
                         writeEntry(tmpRaf, body);
                     }

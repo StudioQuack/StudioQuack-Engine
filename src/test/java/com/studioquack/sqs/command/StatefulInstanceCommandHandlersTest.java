@@ -324,8 +324,6 @@ class StatefulInstanceCommandHandlersTest {
                 "{\"envId\":\"env-1\",\"instanceId\":\"docling\",\"cmd\":\"id\"}")).succeeded());
         assertFalse(execHandler.handle(cmd("stateful-instance-exec",
                 "{\"envId\":\"env-1\",\"instanceId\":\"sq-builtin-node-library\",\"cmd\":\"id\"}")).succeeded());
-        assertFalse(logsHandler.handle(cmd("stateful-instance-logs",
-                "{\"envId\":\"env-1\",\"instanceId\":\"sq-builtin-node-library\"}")).succeeded());
 
         String secretJwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
         cli.responder = argv -> {
@@ -348,5 +346,12 @@ class StatefulInstanceCommandHandlersTest {
                 "{\"envId\":\"env-1\",\"instanceId\":\"docling\"}"));
         assertTrue(doclingLogs.succeeded(), "docling logs stay readable for operator diagnostics");
         assertFalse(doclingLogs.output().contains(secretJwt), "docling logs must be redacted: " + doclingLogs.output());
+
+        DaemonCommandOutcome libraryLogs = logsHandler.handle(cmd("stateful-instance-logs",
+                "{\"envId\":\"env-1\",\"instanceId\":\"sq-builtin-node-library\"}"));
+        assertTrue(libraryLogs.succeeded(), "built-in library logs stay readable: " + libraryLogs.error());
+        assertFalse(libraryLogs.output().contains(secretJwt),
+                "built-in library logs must be redacted: " + libraryLogs.output());
+        assertTrue(libraryLogs.output().contains("logs"), libraryLogs.output());
     }
 }

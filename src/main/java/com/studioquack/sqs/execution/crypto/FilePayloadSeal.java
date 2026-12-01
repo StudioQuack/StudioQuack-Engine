@@ -41,8 +41,27 @@ public final class FilePayloadSeal {
         }
     }
 
+    public static boolean isSealed(byte[] bytes) {
+        return bytes != null && bytes.length >= MAGIC.length + IV_BYTES + 16 && hasMagic(bytes);
+    }
+
+    public static boolean isLegacyJsonObject(byte[] bytes) {
+        if (bytes == null || bytes.length < 2) {
+            return false;
+        }
+        int start = 0;
+        int end = bytes.length - 1;
+        while (start <= end && (bytes[start] & 0xFF) <= 0x20) {
+            start++;
+        }
+        while (end >= start && (bytes[end] & 0xFF) <= 0x20) {
+            end--;
+        }
+        return start < end && bytes[start] == '{' && bytes[end] == '}';
+    }
+
     public static byte[] open(Path keyFile, byte[] sealed) throws IOException {
-        if (sealed == null || sealed.length < MAGIC.length + IV_BYTES + 16 || !hasMagic(sealed)) {
+        if (!isSealed(sealed)) {
             throw new IOException("payload is not sealed");
         }
         byte[] key = loadOrCreateKey(keyFile);

@@ -1,15 +1,24 @@
 package com.studioquack.sqs.channel.command;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.studioquack.sqs.execution.crypto.FilePayloadSeal;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Optional;
+import java.util.zip.CRC32C;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The store is the crash-safe backing of the registry's dedup cache: a result must survive the
@@ -113,5 +122,81 @@ class DurableCommandResultStoreTest {
         try (DurableCommandResultStore replayed = DurableCommandResultStore.openAt(wal(), mapper, 60_000L)) {
             assertThat(replayed.load("cmd-x").orElseThrow().status()).isEqualTo("ok");
         }
+    }
+
+    @Test
+    @DisplayName("an unsealed JSON object is kept and rewritten sealed")
+    void legacyJsonObjectIsRewrittenSealed() throws Exception {
+        try (DurableCommandResultStore ignored = DurableCommandResultStore.openAt(wal(), mapper, 60_000L)) {
+            // Header only.
+        }
+        long now = System.currentTimeMillis();
+        String json = "{\"commandId\":\"cmd-legacy\",\"type\":\"update-daemon\",\"status\":\"ok\","
+                + "\"output\":\"{\\\"accepted\\\":true}\",\"error\":null,\"completedAtMs\":" + now + "}";
+        appendRecord(wal(), ("\n" + json + "\n").getBytes(StandardCharsets.UTF_8));
+
+        try (DurableCommandResultStore store = DurableCommandResultStore.openAt(wal(), mapper, 60_000L)) {
+            Optional<DaemonCommandResult> loaded = store.load("cmd-legacy");
+            assertThat(loaded).isPresent();
+            assertThat(loaded.orElseThrow().status()).isEqualTo("ok");
+            assertThat(loaded.orElseThrow().output()).contains("accepted");
+        }
+        assertThat(everyRecordSealed(wal())).isTrue();
+    }
+
+    @Test
+    @DisplayName("a tampered seal or non-object bytes fail closed")
+    void tamperedOrGarbageFailsClosed() throws Exception {
+        try (DurableCommandResultStore ignored = DurableCommandResultStore.openAt(wal(), mapper, 60_000L)) {
+            // Header only.
+        }
+        byte[] sealed = FilePayloadSeal.seal(
+                wal().resolveSibling(wal().getFileName() + ".sealkey"),
+                "{\"commandId\":\"cmd-tampered\"}".getBytes(StandardCharsets.UTF_8));
+        sealed[sealed.length - 1] ^= 0x5a;
+        appendRecord(wal(), sealed);
+        assertThatThrownBy(() -> DurableCommandResultStore.openAt(wal(), mapper, 60_000L))
+                .isInstanceOf(IOException.class);
+
+        Path garbage = dir.resolve("garbage.wal");
+        try (DurableCommandResultStore ignored = DurableCommandResultStore.openAt(garbage, mapper, 60_000L)) {
+            // Header only.
+        }
+        appendRecord(garbage, "not-json".getBytes(StandardCharsets.UTF_8));
+        assertThatThrownBy(() -> DurableCommandResultStore.openAt(garbage, mapper, 60_000L))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("payload is not sealed");
+    }
+
+    private static void appendRecord(Path file, byte[] body) throws IOException {
+        CRC32C crc = new CRC32C();
+        crc.update(body);
+        ByteBuffer hdr = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+        hdr.putInt(body.length);
+        hdr.putInt((int) crc.getValue());
+        try (RandomAccessFile raf = new RandomAccessFile(file.toFile(), "rw")) {
+            raf.seek(raf.length());
+            raf.write(hdr.array());
+            raf.write(body);
+            raf.write('\n');
+        }
+    }
+
+    private static boolean everyRecordSealed(Path file) throws IOException {
+        byte[] all = Files.readAllBytes(file);
+        int pos = 8;
+        boolean any = false;
+        while (pos + 8 <= all.length) {
+            int size = ByteBuffer.wrap(all, pos, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+            if (size < 0 || pos + 8 + size + 1 > all.length || all[pos + 8 + size] != '\n') {
+                return false;
+            }
+            if (!FilePayloadSeal.isSealed(Arrays.copyOfRange(all, pos + 8, pos + 8 + size))) {
+                return false;
+            }
+            any = true;
+            pos += 8 + size + 1;
+        }
+        return any && pos == all.length;
     }
 }
