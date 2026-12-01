@@ -23,7 +23,18 @@ public class MacKeychainSecretManager extends CliBackedSecretManager {
     private final String securityPath;
 
     public MacKeychainSecretManager() {
-        this.securityPath = CliRunner.lookPath(SECURITY);
+        this(CliRunner.lookPath(SECURITY));
+    }
+
+    MacKeychainSecretManager(String securityPath) {
+        this.securityPath = securityPath;
+    }
+
+    private String requireSecurityPath() {
+        if (securityPath == null || securityPath.isBlank()) {
+            throw new SecretStoreUnavailableException("macOS security CLI is not available on this host");
+        }
+        return securityPath;
     }
 
     @Override
@@ -45,7 +56,7 @@ public class MacKeychainSecretManager extends CliBackedSecretManager {
 
     @Override
     public Optional<String> get(String service, String account) {
-        CliRunner.Result r = run(List.of(securityPath, "find-generic-password",
+        CliRunner.Result r = run(List.of(requireSecurityPath(), "find-generic-password",
                 "-a", account, "-s", service, "-w"));
         if (r.ok()) {
             String out = r.stdout();
@@ -72,8 +83,9 @@ public class MacKeychainSecretManager extends CliBackedSecretManager {
     public void put(String service, String account, String secret) {
         String encoded = enc(secret);
         String interactiveCmd = buildInteractiveAddCommand(service, account, encoded);
+        String cli = requireSecurityPath();
         if (interactiveCmd != null && interactiveCmd.length() <= MAX_INTERACTIVE_LINE_CHARS) {
-            CliRunner.Result r = run(List.of(securityPath, "-i"), interactiveCmd);
+            CliRunner.Result r = run(List.of(cli, "-i"), interactiveCmd);
             if (r.ok()) {
                 return;
             }
@@ -84,7 +96,7 @@ public class MacKeychainSecretManager extends CliBackedSecretManager {
             log.warn("keychain: interactive security -i rejected command syntax (exit=2) for service={} account={}; "
                     + "falling back to direct invocation", service, account);
         }
-        CliRunner.Result fallback = run(List.of(securityPath, "add-generic-password",
+        CliRunner.Result fallback = run(List.of(cli, "add-generic-password",
                 "-a", account, "-s", service, "-U", "-w", encoded));
         if (!fallback.ok()) {
             throw new OsSecretException("keychain add-generic-password failed service=" + service
@@ -119,7 +131,7 @@ public class MacKeychainSecretManager extends CliBackedSecretManager {
 
     @Override
     public boolean delete(String service, String account) {
-        CliRunner.Result r = run(List.of(securityPath, "delete-generic-password",
+        CliRunner.Result r = run(List.of(requireSecurityPath(), "delete-generic-password",
                 "-a", account, "-s", service));
         return r.ok();
     }

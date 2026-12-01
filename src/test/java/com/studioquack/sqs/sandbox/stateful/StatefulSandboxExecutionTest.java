@@ -833,7 +833,7 @@ class StatefulSandboxExecutionTest {
         CountDownLatch releaseBranch2 = new CountDownLatch(1);
 
         cli.responder = argv -> {
-            String body = new String(cli.lastStdin, StandardCharsets.UTF_8);
+            String body = new String(cli.currentStdin(), StandardCharsets.UTF_8);
             if (body.contains("job-b1")) {
                 branch1Inside.countDown();
                 try {

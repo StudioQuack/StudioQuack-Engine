@@ -158,7 +158,7 @@ class OsSecretManagerTest {
 
     @Test
     void macos_get_distinguishes_not_found_44_from_unavailable_keychain() {
-        MacKeychainSecretManager notFoundMgr = new MacKeychainSecretManager() {
+        MacKeychainSecretManager notFoundMgr = new MacKeychainSecretManager("/usr/bin/security") {
             @Override
             protected CliRunner.Result run(java.util.List<String> argv) {
                 return new CliRunner.Result(44, "", "SecKeychainSearchCopyNext: The specified item could not be found.", false, 5L);
@@ -166,7 +166,7 @@ class OsSecretManagerTest {
         };
         assertEquals(Optional.empty(), notFoundMgr.get("svc", "acct"));
 
-        MacKeychainSecretManager lockedMgr = new MacKeychainSecretManager() {
+        MacKeychainSecretManager lockedMgr = new MacKeychainSecretManager("/usr/bin/security") {
             @Override
             protected CliRunner.Result run(java.util.List<String> argv) {
                 return new CliRunner.Result(36, "", "User interaction is not allowed.", false, 5L);

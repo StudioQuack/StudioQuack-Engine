@@ -124,7 +124,7 @@ class StatefulLauncherTest {
         java.util.concurrent.atomic.AtomicBoolean bInterrupted = new java.util.concurrent.atomic.AtomicBoolean();
 
         blockingCli.responder = argv -> {
-            String stdin = new String(blockingCli.lastStdin, StandardCharsets.UTF_8);
+            String stdin = new String(blockingCli.currentStdin(), StandardCharsets.UTF_8);
             boolean isReqA = stdin.contains("req-A");
             bothEntered.countDown();
             try {

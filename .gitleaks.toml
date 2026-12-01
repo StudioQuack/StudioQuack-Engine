@@ -14,8 +14,10 @@ regexes = [
   '''sec_(0123456789abcdef01234567|abcdef0123456789abcdef01|abcdefabcdefabcdefabcdef|f{24})''',
   # Synthetic ingress keys used by EntitlementSnapshotStoreTest.
   '''sqk_(test_[a-z0-9_]+|boot_restore_ordering)''',
-  # Hand-built JWT-shaped strings in redaction tests; payloads decode to {"sub":"secret"} / {"sub":"1234"}.
+  # Hand-built JWT-shaped strings in redaction tests; payloads decode to {"sub":"secret"} / {"sub":"1234"} / {"sub":"1234567890"}.
   '''eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOi(JzZWNyZXQ|IxMjM0)[A-Za-z0-9_\-\.]*''',
+  '''eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U''',
+  '''apiKey_12345678901_end''',
   # Synthetic KEM credential fixture in DependencyStatusReporterTest.
   '''sqikm1\.test-proof''',
   # AWS documentation example access key asserted by RedactorTest and SecretsOffDiskTest.

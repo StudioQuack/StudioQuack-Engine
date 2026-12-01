@@ -1,6 +1,7 @@
 package com.studioquack.sqs.sandbox.oci;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -16,10 +17,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CgroupCapsTest {
 
-    /** crun's refusal on a rootless WSL podman machine (2026-11-03, Windows engine). */
     static final String CRUN_MEMORY = "Error: crun: open `memory.max` for writing: No such file or directory: "
             + "OCI runtime attempted to invoke a command that was not found";
 
+    @BeforeEach
     @AfterEach
     void reset() {
         CgroupCaps.resetForTests();
@@ -34,7 +35,6 @@ class CgroupCapsTest {
                 "crun: open `cpu.max` for writing: No such file or directory"));
         assertEquals(CgroupCaps.Controller.PIDS, CgroupCaps.missingController(
                 "runc create failed: open /sys/fs/cgroup/x/pids.max: no such file or directory"));
-        // Same Windows engine, after the memory limit was dropped (2026-11-04).
         assertEquals(CgroupCaps.Controller.PIDS, CgroupCaps.missingController(
                 "Error: crun: controller `pids` is not available under /sys/fs/cgroup/non-systemd/user.slice/"
                         + "user-1000.slice/user@1000.service/app.slice/ad33/cgroup.controllers: OCI runtime error"));

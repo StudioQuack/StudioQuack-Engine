@@ -19,7 +19,13 @@ public final class FakeOciCli implements OciCli {
     /** Stdin bytes per recorded call, index-aligned with {@link #calls} (empty when none). */
     public final List<byte[]> stdins = new java.util.concurrent.CopyOnWriteArrayList<>();
     /** Stdin bytes from the most recent {@link #run} (empty when none). */
-    public byte[] lastStdin = new byte[0];
+    public volatile byte[] lastStdin = new byte[0];
+    private static final ThreadLocal<byte[]> THREAD_STDIN = ThreadLocal.withInitial(() -> new byte[0]);
+
+    /** Thread-safe per-invocation stdin bytes for concurrent responder lambdas. */
+    public byte[] currentStdin() {
+        return THREAD_STDIN.get();
+    }
     /**
      * Container environment passed with each call, index-aligned with {@link #calls}. Empty when
      * the caller did not supply one.
@@ -73,14 +79,20 @@ public final class FakeOciCli implements OciCli {
         envs.add(processEnv == null || processEnv.isEmpty()
                 ? java.util.Map.of() : java.util.Map.copyOf(processEnv));
         effectiveEnvs.add(mergedEnv.isEmpty() ? java.util.Map.of() : java.util.Map.copyOf(mergedEnv));
-        lastStdin = stdin == null ? new byte[0] : stdin;
-        stdins.add(lastStdin);
-        // SandboxNetworkEnsure exists/inspect/rm/create must not collide with image-inspect
-        // responders that key only on argv containing "inspect".
-        if (argv.contains("network")) {
-            return networkResult(argv);
+        byte[] callStdin = stdin == null ? new byte[0] : stdin;
+        lastStdin = callStdin;
+        stdins.add(callStdin);
+        THREAD_STDIN.set(callStdin);
+        try {
+            // SandboxNetworkEnsure exists/inspect/rm/create must not collide with image-inspect
+            // responders that key only on argv containing "inspect".
+            if (argv.contains("network")) {
+                return networkResult(argv);
+            }
+            return responder.apply(argv);
+        } finally {
+            THREAD_STDIN.remove();
         }
-        return responder.apply(argv);
     }
 
     @Override
