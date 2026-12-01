@@ -84,16 +84,38 @@ public class StatefulInstanceLogsCommandHandler implements DaemonCommandHandler 
         }
         int tail = clampTail(payload.path("tail").isInt() ? payload.path("tail").asInt() : DEFAULT_TAIL);
         String since = text(payload, "since");
+        String normalizedId = normalizeSlotSuffix(instanceId.trim());
 
-        return manager.byInstanceId(instanceId)
-                .map(inst -> readLogs(envId, inst, tail, since))
-                .orElseGet(() -> DaemonCommandOutcome.failed(
-                        "stateful-instance-logs: unknown instanceId " + instanceId));
+        java.util.Optional<StatefulInstance> tracked = manager.byInstanceId(instanceId.trim())
+                .or(() -> manager.byInstanceId(normalizedId));
+        if (tracked.isEmpty() && cli.available()) {
+            try {
+                manager.reconcileWithHost();
+            } catch (RuntimeException ignored) {
+                // Best-effort reconcile when the container runtime came up after boot.
+            }
+            tracked = manager.byInstanceId(instanceId.trim())
+                    .or(() -> manager.byInstanceId(normalizedId));
+        }
+        if (tracked.isPresent()) {
+            return readLogs(envId, tracked.get(), tail, since);
+        }
+        if (isPlatformSingletonId(normalizedId) && cli.available()) {
+            java.util.Optional<StatefulInstanceManager.StatefulContainerView> live = findPlatformContainer(normalizedId);
+            if (live.isPresent()) {
+                return readLiveContainerLogs(envId, live.get().name(), live.get().containerId(), null, tail, since);
+            }
+        }
+        return DaemonCommandOutcome.failed("stateful-instance-logs: unknown instanceId " + instanceId);
     }
 
     private DaemonCommandOutcome readLogs(String envId, StatefulInstance inst, int tail, String since) {
-        String containerName = inst.containerName();
-        String containerId = inst.containerId();
+        return readLiveContainerLogs(
+                envId, inst.containerName(), inst.containerId(), inst.lastBootOutput(), tail, since);
+    }
+
+    private DaemonCommandOutcome readLiveContainerLogs(String envId, String containerName, String containerId,
+                                                       String lastBootOutput, int tail, String since) {
         if (containerName == null || containerName.isBlank() || !cli.available()) {
             return DaemonCommandOutcome.failed("stateful-instance-logs: container runtime unavailable");
         }
@@ -108,15 +130,15 @@ public class StatefulInstanceLogsCommandHandler implements DaemonCommandHandler 
         String logs;
         if (r.ok()) {
             logs = redactor.redact(ContainerLogMerge.merge(r.stdout(), r.stderr()));
-        } else if (inst.lastBootOutput() != null) {
+        } else if (lastBootOutput != null) {
             // A failed start removes its container, so the runtime has nothing left to replay;
             // the output captured just before removal is the only record of why it died.
-            String redactedBoot = redactor.redact(inst.lastBootOutput());
+            String redactedBoot = redactor.redact(lastBootOutput);
             logs = "[container " + (containerId == null ? containerName : containerId)
                     + " was removed after a failed start — captured boot output]\n"
                     + (redactedBoot == null ? "" : redactedBoot);
         } else {
-            log.warn("[SQ-6b] stateful-instance-logs env={} container={} failed: {}", envId, containerName, r.firstErrLine());
+            log.warn("stateful-instance-logs env={} container={} failed: {}", envId, containerName, r.firstErrLine());
             return DaemonCommandOutcome.failed("stateful-instance-logs failed: " + r.firstErrLine());
         }
         try {
@@ -127,6 +149,30 @@ public class StatefulInstanceLogsCommandHandler implements DaemonCommandHandler 
         } catch (Exception e) {
             return DaemonCommandOutcome.failed("stateful-instance-logs: could not encode result: " + message(e));
         }
+    }
+
+    private java.util.Optional<StatefulInstanceManager.StatefulContainerView> findPlatformContainer(String instanceId) {
+        String base = "sq-stateful-" + instanceId;
+        String alt = base + "-b";
+        List<StatefulInstanceManager.StatefulContainerView> list = manager.listStatefulContainers();
+        if (list == null || list.isEmpty()) {
+            return java.util.Optional.empty();
+        }
+        return list.stream()
+                .filter(c -> c != null && (base.equals(c.name()) || alt.equals(c.name())))
+                .sorted((a, b) -> Boolean.compare(b.running(), a.running()))
+                .findFirst();
+    }
+
+    private static String normalizeSlotSuffix(String instanceId) {
+        if (instanceId != null && instanceId.length() > 2 && instanceId.endsWith("-b")) {
+            return instanceId.substring(0, instanceId.length() - 2);
+        }
+        return instanceId;
+    }
+
+    private static boolean isPlatformSingletonId(String instanceId) {
+        return StatefulInstance.isBuiltinNodeLibrary(instanceId) || "docling".equals(instanceId);
     }
 
     private static int clampTail(int tail) {
