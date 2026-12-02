@@ -252,6 +252,10 @@ public final class CliNetAgentClient implements NetAgentClient {
             hostname = text(root, "Self.HostName");
         }
         String publicKey = text(self, "PublicKey");
+        if (NetAgentStatus.isZeroNodeKey(publicKey)) {
+            // Treat an all-zero placeholder key as absent until the agent generates one.
+            publicKey = "";
+        }
         List<String> selfIps = stringList(self.get("TailscaleIPs"));
         if (selfIps.isEmpty()) {
             selfIps = stringList(root.get("TailscaleIPs"));

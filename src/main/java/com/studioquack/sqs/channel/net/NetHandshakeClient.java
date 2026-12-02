@@ -89,8 +89,9 @@ public class NetHandshakeClient {
         try {
             if (agent != null) {
                 NetAgentStatus st = agent.status();
-                if (st != null && st.publicKey() != null && !st.publicKey().isBlank()) {
-                    nodeKey = st.publicKey();
+                if (st != null && st.publicKey() != null && !st.publicKey().isBlank()
+                        && !NetAgentStatus.isZeroNodeKey(st.publicKey())) {
+                    nodeKey = st.publicKey().trim();
                 }
                 agentSessionUp = st != null && st.running();
             }

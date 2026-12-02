@@ -89,6 +89,18 @@ class CliNetAgentClientTest {
     }
 
     @Test
+    void parseStatus_treatsAllZeroSelfPublicKeyAsAbsent() throws Exception {
+        String zeroKey = "nodekey:" + "0".repeat(64);
+        String json = """
+                {"BackendState":"NeedsLogin","Self":{"HostName":"env-new","PublicKey":"%s"}}
+                """.formatted(zeroKey);
+        NetAgentStatus st = new CliNetAgentClient("sq-net", "sqnet0", new ObjectMapper()).parseStatus(json);
+        assertEquals("", st.publicKey());
+        assertTrue(NetAgentStatus.isZeroNodeKey(zeroKey));
+        assertFalse(NetAgentStatus.isZeroNodeKey("nodekey:0000000000000001"));
+    }
+
+    @Test
     void resolveCliPath_onMacPrefersLibraryBinary_andNeverSelectsTheAgent() {
         Path library = Path.of(CliNetAgentClient.MAC_LIBRARY_CLI);
         Path usrLocal = Path.of(CliNetAgentClient.USR_LOCAL_CLI);

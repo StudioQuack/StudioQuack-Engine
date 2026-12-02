@@ -28,6 +28,25 @@ public record NetAgentStatus(
     }
 
     /**
+     * True when the agent reports an all-zero placeholder node key before first login.
+     */
+    public static boolean isZeroNodeKey(String key) {
+        if (key == null) {
+            return false;
+        }
+        String trimmed = key.trim();
+        if (!trimmed.startsWith("nodekey:") || trimmed.length() <= "nodekey:".length()) {
+            return false;
+        }
+        for (int i = "nodekey:".length(); i < trimmed.length(); i++) {
+            if (trimmed.charAt(i) != '0') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * First IPv4, else the first advertised address (listeners never bind {@code 0.0.0.0}).
      */
     public Optional<String> primaryIp() {

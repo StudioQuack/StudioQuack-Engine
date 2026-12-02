@@ -340,6 +340,38 @@ class NetHandshakeClientTest {
         assertEquals(300L, NetWatchdog.authFailureBackoffSeconds(10));
     }
 
+    @Test
+    void handshake_omitsAllZeroPlaceholderNodeKey(@TempDir Path dataDir) throws Exception {
+        FakeNetAgentClient agent = new FakeNetAgentClient()
+                .withVersion("1.102.0-sq-net")
+                .withBackendState("NeedsLogin")
+                .withPublicKey("nodekey:" + "0".repeat(64))
+                .withHostname(PeerAddressResolver.hostnameFor(ENV_ID));
+        ListenerKeyStore keys = ListenerKeyStore.loadOrCreate(dataDir, ENV_ID, null);
+
+        try (MockBackend be = new MockBackend()) {
+            String envBase = be.baseUrl() + "/be/v1/sqvm/environments/" + ENV_ID;
+            be.stub(envBase.replace(be.baseUrl(), "") + NetHandshakeClient.PATH, req -> {
+                Map<?, ?> body = MAPPER.readValue(req.body(), Map.class);
+                assertFalse(body.containsKey("nodeKey"),
+                        "all-zero placeholder nodeKey must be omitted from handshake request");
+                assertEquals(Boolean.FALSE, body.get("agentSessionUp"));
+                String resp = """
+                        {"cellId":"cell-1","controlUrl":"https://hs.example/control","authKey":"ak_fresh",\
+                        "hostname":"env-%s","hubAddresses":[],"keyExpiresAt":"2027-01-01T00:00:00Z",\
+                        "meshToken":"tok","meshVerificationKey":null,"meshPeers":[],"envName":"self",\
+                        "networkRules":[],"outboundNetworkRules":[]}
+                        """.formatted(ENV_ID);
+                return MockBackend.Response.json(200, resp);
+            });
+
+            NetHandshakeClient client = newClient(envBase, agent, keys);
+            NetHandshakeResult result = client.handshake();
+            assertTrue(result.hasAuthKey());
+            assertEquals(1, agent.upCalls());
+        }
+    }
+
     private static NetHandshakeClient newClient(String envBase, NetAgentClient agent,
                                                 ListenerKeyStore keys) {
         OverlayPeerDirectory overlay = new OverlayPeerDirectory();
