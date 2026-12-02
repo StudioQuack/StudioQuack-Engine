@@ -94,4 +94,23 @@ class InboundListenerRecoveryTest {
         ReflectionTestUtils.invokeMethod(wd, "tick");
         assertEquals(2, ensured.get());
     }
+
+    @Test
+    void watchdog_stopsMeshAgentOnHttp401Unauthorized() {
+        FakeNetAgentClient agent = new FakeNetAgentClient().withBackendState("Running")
+                .withSelfIp("100.67.229.153");
+        SqsChannelProperties props = new SqsChannelProperties();
+        NetWatchdog wd = new NetWatchdog(props);
+        BackendBaseResolver resolver = new BackendBaseResolver("https://be.example/env/e", 3);
+        NetWatchdog.Context ctx = new NetWatchdog.Context(
+                resolver, agent, () -> null, new HubList(), null, resolver.publicBase(),
+                r -> { }, null);
+        ReflectionTestUtils.setField(wd, "context", ctx);
+
+        ReflectionTestUtils.invokeMethod(wd, "failedUnauthorized", ctx,
+                "net handshake: status 401 Error_BearerMismatch");
+
+        assertEquals("Stopped", agent.status().backendState(),
+                "a revoked daemon must stop the local mesh agent instead of hammering DERP");
+    }
 }

@@ -448,6 +448,9 @@ public class SqsChannelBootstrap {
                 EnrollmentStatus.State outcome = enrollmentStatus.failed(ex);
                 if (outcome != previous) {
                     logTokenOutcome(outcome);
+                    if (outcome == EnrollmentStatus.State.TOKEN_REJECTED && agent != null) {
+                        quietly("mesh agent down on rejected credential", agent::down);
+                    }
                 }
                 if (!isRetryableBootstrapFailure(ex)) {
                     log.error("channel: bootstrap failed env={} — control plane not started ({}). "

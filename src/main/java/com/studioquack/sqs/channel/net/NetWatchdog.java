@@ -191,7 +191,7 @@ public class NetWatchdog {
             resetOutageState();
         } catch (NetHandshakeException ex) {
             if (ex.unauthorized()) {
-                failedUnauthorized(ex.getMessage());
+                failedUnauthorized(ctx, ex.getMessage());
                 return;
             }
             if (ex.envNotFound()) {
@@ -259,14 +259,21 @@ public class NetWatchdog {
         return Math.min(AUTH_FAILURE_BASE_BACKOFF_SECONDS << shift, AUTH_FAILURE_MAX_BACKOFF_SECONDS);
     }
 
-    private void failedUnauthorized(String reason) {
+    private void failedUnauthorized(Context ctx, String reason) {
         lastError = reason;
         consecutiveAuthFailures++;
         consecutiveFailures = 0;
         long delaySeconds = authFailureBackoffSeconds(consecutiveAuthFailures);
         if (consecutiveAuthFailures == 1) {
+            // Stop a revoked mesh agent from reconnecting to the DERP relay in a loop.
+            if (ctx != null && ctx.agent() != null) {
+                try {
+                    ctx.agent().down();
+                } catch (Exception ignored) {
+                }
+            }
             log.warn("channel/net/watchdog: control plane rejected this daemon's credential (HTTP 401) — "
-                            + "backing off (next retry in {}s, ceiling {}s); {}",
+                            + "mesh agent stopped, backing off (next retry in {}s, ceiling {}s); {}",
                     delaySeconds, AUTH_FAILURE_MAX_BACKOFF_SECONDS, reason);
             downLogged = true;
         } else {
