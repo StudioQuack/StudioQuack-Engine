@@ -128,17 +128,20 @@ public final class NetHandshakeValidator {
         }
     }
 
-    private static void requireHubs(List<HubAddress> hubs) {
+    /**
+     * Refuses a hub that is not a literal address in {@code 100.64.0.0/10} or {@code fd7a:115c:a1e0::/48}.
+     */
+    public static void requireHubs(List<HubAddress> hubs) {
+        if (hubs == null) {
+            return;
+        }
         for (HubAddress h : hubs) {
             if (h == null || !h.usable()) {
                 throw malformed("hubAddresses entry unusable");
             }
             String addr = h.address().trim();
-            boolean ok = OverlayAddresses.isIpv4Literal(addr)
-                    || OverlayAddresses.isIpv6Literal(addr)
-                    || validHostname(addr);
-            if (!ok) {
-                throw malformed("hubAddresses entry is neither an IP literal nor a host name");
+            if (!OverlayAddresses.isOverlayAddress(addr)) {
+                throw malformed("hubAddresses entry is not an overlay address");
             }
             if (h.gatewayId() != null && !blank(h.gatewayId()) && !validIdentifier(h.gatewayId())) {
                 throw malformed("hubAddresses gatewayId malformed");

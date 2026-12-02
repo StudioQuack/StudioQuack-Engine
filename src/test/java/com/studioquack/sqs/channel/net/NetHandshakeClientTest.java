@@ -55,7 +55,7 @@ class NetHandshakeClientTest {
                 assertEquals(Boolean.TRUE, body.get("peerMtlsCapable"));
                 String resp = """
                         {"cellId":"cell-1","controlUrl":"https://hs.example/control","authKey":null,\
-                        "hostname":"env-%s","hubAddresses":[{"gatewayId":"g1","address":"203.0.113.10","port":443}],\
+                        "hostname":"env-%s","hubAddresses":[{"gatewayId":"g1","address":"100.64.0.1","port":443}],\
                         "keyExpiresAt":"2027-01-01T00:00:00Z","meshToken":"tok","meshVerificationKey":null,\
                         "meshPeers":[{"envId":"env-b","name":"gpu","scopes":["execute"],"nodePublic":"nodekey:peer-b"},\
                         {"envId":"env-c","name":"edge","scopes":["llm"]}],\

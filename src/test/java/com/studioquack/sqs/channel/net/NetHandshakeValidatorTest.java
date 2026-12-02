@@ -21,8 +21,8 @@ class NetHandshakeValidatorTest {
         return new NetHandshakeResult(
                 "cell-1", "https://control.example.com:443/", "mesh-auth-test-123-xyz",
                 "env-64f1c2a3b4d5e6f708091a2b",
-                List.of(new HubAddress("gw-1", "203.0.113.10", 5005),
-                        new HubAddress("gw-2", "hub-2.example.com", 5005)),
+                List.of(new HubAddress("gw-1", "100.64.0.1", 5005),
+                        new HubAddress("gw-2", "fd7a:115c:a1e0::2", 5005)),
                 Instant.now().plusSeconds(3600), "mesh.token.value", "AAAA",
                 List.of(new GrantedPeerDirectory.GrantedPeer("64f1c2a3b4d5e6f708091a2c", "sibling", List.of("execute", "llm"))),
                 PEM, PEM, "prod",
@@ -89,16 +89,26 @@ class NetHandshakeValidatorTest {
     }
 
     @Test
-    void hub_entries_must_be_ip_literals_or_host_names() {
+    void hub_entries_must_be_overlay_addresses() {
         NetHandshakeResult g = good();
         refused(with(g.controlUrl(), g.authKey(), g.hostname(),
                 List.of(new HubAddress("gw", "203.0.113.10; curl evil", 5005))));
         refused(with(g.controlUrl(), g.authKey(), g.hostname(),
                 List.of(new HubAddress("gw", "", 5005))));
         refused(with(g.controlUrl(), g.authKey(), g.hostname(),
-                List.of(new HubAddress("gw/../x", "203.0.113.10", 5005))));
+                List.of(new HubAddress("gw/../x", "100.64.0.1", 5005))));
+        for (String rejected : List.of(
+                "169.254.169.254", "10.0.0.1", "192.168.1.1", "8.8.8.8", "evil.example",
+                "127.0.0.1", "::1", "100.128.0.1", "hub-2.example.com")) {
+            refused(with(g.controlUrl(), g.authKey(), g.hostname(),
+                    List.of(new HubAddress("gw", rejected, 5005))));
+        }
         assertDoesNotThrow(() -> NetHandshakeValidator.validate(with(g.controlUrl(), g.authKey(), g.hostname(),
-                List.of(new HubAddress(null, "2001:db8::10", 5005)))));
+                List.of(new HubAddress(null, "fd7a:115c:a1e0::10", 5005)))));
+        assertDoesNotThrow(() -> NetHandshakeValidator.validate(with(g.controlUrl(), g.authKey(), g.hostname(),
+                List.of(new HubAddress("gw", "100.64.0.0", 5005)))));
+        assertDoesNotThrow(() -> NetHandshakeValidator.validate(with(g.controlUrl(), g.authKey(), g.hostname(),
+                List.of(new HubAddress("gw", "100.127.255.255", 5005)))));
     }
 
     @Test

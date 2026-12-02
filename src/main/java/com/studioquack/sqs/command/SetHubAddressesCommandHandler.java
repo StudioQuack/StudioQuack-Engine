@@ -7,6 +7,7 @@ import com.studioquack.sqs.channel.command.DaemonCommandHandler;
 import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
 import com.studioquack.sqs.channel.net.HubAddress;
 import com.studioquack.sqs.channel.net.HubList;
+import com.studioquack.sqs.channel.net.NetHandshakeValidator;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -59,6 +60,7 @@ public class SetHubAddressesCommandHandler implements DaemonCommandHandler {
                     hubs.add(hub);
                 }
             }
+            NetHandshakeValidator.requireHubs(hubs);
             hubList.replace(hubs);
             log.info("{}: {} hub(s); currentGone={}", TYPE, hubs.size(), hubList.currentGone());
             return DaemonCommandOutcome.ok(objectMapper.writeValueAsString(Map.of("hubs", hubs.size())));

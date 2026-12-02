@@ -1,6 +1,7 @@
 package com.studioquack.sqs.maintenance;
 
 import com.studioquack.sqs.channel.net.NetAgentClient;
+import com.studioquack.sqs.channel.wg.LinuxOverlayFirewall;
 import com.studioquack.sqs.channel.wg.WindowsOverlayFirewall;
 import com.studioquack.sqs.sandbox.egress.PodmanNetnsTarget;
 import com.studioquack.sqs.sandbox.runtime.CliRunner;
@@ -111,6 +112,7 @@ public class UninstallService {
         // if the CLI path is gone. Privileged agent uninstall is the side-car / installer.
         withdrawMeshSession(notes);
         removeWindowsOverlayFirewall(notes);
+        removeLinuxOverlayFirewall(notes);
 
         boolean depsRemoved = false;
         if (removeDependencies) {
@@ -161,6 +163,17 @@ public class UninstallService {
         } catch (Exception e) {
             notes.add("windows overlay firewall rule not removed: " + safe(e));
             log.warn("uninstall: Windows overlay firewall delete failed: {}", safe(e));
+        }
+    }
+
+    private void removeLinuxOverlayFirewall(List<String> notes) {
+        try {
+            if (LinuxOverlayFirewall.remove()) {
+                notes.add("overlay inbound filter removed");
+            }
+        } catch (Exception e) {
+            notes.add("overlay inbound filter not removed: " + safe(e));
+            log.warn("uninstall: overlay inbound filter delete failed: {}", safe(e));
         }
     }
 

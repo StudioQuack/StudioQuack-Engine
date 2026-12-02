@@ -1,6 +1,7 @@
 package com.studioquack.sqs.sandbox.reverse;
 
 import com.studioquack.sqs.channel.net.OverlayAddressChangedEvent;
+import com.studioquack.sqs.channel.wg.LinuxOverlayFirewall;
 import com.studioquack.sqs.channel.wg.OverlayPeerDirectory;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -166,10 +167,12 @@ public class OverlayReversePortRelay {
             PublishedPort p = new PublishedPort(port, targetHost, targetPort, claimant, key);
             p.bind(overlayIps.get(key));
             published.put(port, p);
+            LinuxOverlayFirewall.syncRelayPorts(published.keySet());
             log.info("reverse-relay: published overlay:{} -> {}:{} for {} on network {}",
                     port, targetHost, targetPort, claimant, key);
         } catch (IOException e) {
             registry.release(port, claimant);
+            LinuxOverlayFirewall.syncRelayPorts(published.keySet());
             throw new IllegalStateException("reverse port " + port + " could not be published on network "
                     + key + ": " + e.getMessage(), e);
         }
@@ -182,6 +185,7 @@ public class OverlayReversePortRelay {
             p.close();
         }
         registry.release(port, claimant);
+        LinuxOverlayFirewall.syncRelayPorts(published.keySet());
     }
 
     /**

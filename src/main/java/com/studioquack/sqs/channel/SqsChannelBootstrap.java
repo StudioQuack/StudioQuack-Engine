@@ -22,6 +22,7 @@ import com.studioquack.sqs.channel.net.OverlayAddressChangedEvent;
 import com.studioquack.sqs.channel.overlay.OverlayPeerListener;
 import com.studioquack.sqs.channel.overlay.OverlayReverseListener;
 import com.studioquack.sqs.channel.wg.MeshPeerSetChangedEvent;
+import com.studioquack.sqs.channel.wg.LinuxOverlayFirewall;
 import com.studioquack.sqs.channel.wg.WindowsOverlayFirewall;
 import com.studioquack.sqs.maintenance.DaemonLifecycleService;
 import com.studioquack.sqs.maintenance.HostServiceUninstaller;
@@ -1016,6 +1017,7 @@ public class SqsChannelBootstrap {
             return;
         }
         String networkKey = overlayInterfaceName();
+        LinuxOverlayFirewall.ensure(networkKey, props.getNet().getDaemonApiPort(), overlayExecutePort);
         if (egressManager != null) {
             try {
                 egressManager.networkUp(networkKey, networkKey, overlayIp, null, null);
@@ -1211,6 +1213,7 @@ public class SqsChannelBootstrap {
         lastReverseListenerSkip = null;
         int port = props.getNet().getDaemonApiPort();
         WindowsOverlayFirewall.ensureInboundAllow(port);
+        LinuxOverlayFirewall.ensureInboundAllow(port, overlayInterfaceName());
         try {
             OverlayReverseListener listener = OverlayReverseListener.forMtls(
                     bindHost, port, identity,
@@ -1334,6 +1337,7 @@ public class SqsChannelBootstrap {
             return;
         }
         WindowsOverlayFirewall.ensureInboundAllow(overlayExecutePort);
+        LinuxOverlayFirewall.ensureInboundAllow(overlayExecutePort, overlayInterfaceName());
         try {
             OverlayPeerListener listener = new OverlayPeerListener(
                     bindHost, overlayExecutePort, peerExecute, meshPeerAuthenticator(),
@@ -1546,6 +1550,7 @@ public class SqsChannelBootstrap {
         if (execChannelClient != null) {
             execChannelClient.stop();
         }
+        quietly("overlay inbound filter", () -> LinuxOverlayFirewall.remove());
 
         // Taking it down here made every daemon restart a network event: the node flapped
         // in the mesh coordinator, peers lost this engine mid-call, and the relaunched daemon raced the agent
