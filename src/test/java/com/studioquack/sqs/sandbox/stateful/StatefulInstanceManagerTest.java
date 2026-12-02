@@ -76,6 +76,7 @@ class StatefulInstanceManagerTest {
 
     @BeforeEach
     void setUp() {
+        CgroupCapsTestSupport.reset();
         cli = new FakeOciCli();
         props = new StatefulRuntimeProperties();
         props.setBlobStore(blobDir.toString());

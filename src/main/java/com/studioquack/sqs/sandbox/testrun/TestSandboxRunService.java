@@ -367,9 +367,7 @@ public class TestSandboxRunService {
         int ramMb = TestSandboxRunCodec.parseRamMb(props.getRunMemory());
         double cpus = props.getRunCpus() > 0 ? props.getRunCpus() : 1.0;
         boolean isolationEnforced = runtime != null && runtime.isolationEnforced();
-        if (isolationEnforced) {
-            CgroupCaps.setIsolationEnforce(true);
-        }
+        CgroupCaps.setIsolationEnforce(isolationEnforced);
         EgressPolicy childEgress = child != null && child.egressPolicy() != null
                 ? child.egressPolicy() : EgressPolicy.OPEN;
         if (caller != null && caller.egressPolicy() == EgressPolicy.NONE) {

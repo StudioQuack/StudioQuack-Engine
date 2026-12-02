@@ -105,8 +105,27 @@ class OverlayReversePortRelayTest {
         }
     }
 
+    private static Socket connectDistinctPort(int port) throws Exception {
+        for (int attempt = 0; attempt < 8; attempt++) {
+            Socket s = new Socket();
+            s.bind(new java.net.InetSocketAddress("127.0.0.1", 0));
+            if (s.getLocalPort() == port) {
+                s.close();
+                continue;
+            }
+            try {
+                s.connect(new java.net.InetSocketAddress("127.0.0.1", port), 4000);
+                return s;
+            } catch (Exception e) {
+                s.close();
+                throw e;
+            }
+        }
+        throw new java.net.ConnectException("ephemeral port collided with target port " + port);
+    }
+
     private static String roundTrip(int port, String payload) throws Exception {
-        try (Socket s = new Socket("127.0.0.1", port)) {
+        try (Socket s = connectDistinctPort(port)) {
             s.setSoTimeout(4000);
             s.getOutputStream().write(payload.getBytes(StandardCharsets.UTF_8));
             s.getOutputStream().flush();

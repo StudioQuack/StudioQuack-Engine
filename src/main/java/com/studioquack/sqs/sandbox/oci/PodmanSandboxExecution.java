@@ -143,9 +143,7 @@ public class PodmanSandboxExecution implements SandboxExecutionPort {
         int maxContainers = environment.getProperty(
                 "sqs.sandbox.max-concurrent-containers", Integer.class, 16);
         this.coldContainerPermits = new Semaphore(Math.max(1, maxContainers), true);
-        if (runtime != null && runtime.isolationEnforced()) {
-            CgroupCaps.setIsolationEnforce(true);
-        }
+        CgroupCaps.setIsolationEnforce(runtime != null && runtime.isolationEnforced());
         // Step 3 — same helper-broker config keys OciWarmer reads, so a cold job gets the identical broker
         // posture (enabled/timeout) a warm slot would have. HelperRouter is null on a mock/test double
         // that never stubs it; ColdContainerLauncher treats that the same as "broker disabled".
