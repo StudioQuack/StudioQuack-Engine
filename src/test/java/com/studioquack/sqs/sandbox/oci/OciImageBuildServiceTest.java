@@ -59,6 +59,8 @@ class OciImageBuildServiceTest {
         Files.writeString(ctx.resolve("Containerfile"), "FROM scratch\n");
         Path file = ctx.resolve("Containerfile").toAbsolutePath().normalize();
         List<String> argv = OciImageBuildService.buildArgv("/usr/bin/podman", "sq-local/app:1", ctx);
+        assertFalse(argv.stream().anyMatch(a -> a.startsWith("--pids-limit")),
+                "podman build rejects --pids-limit; process count is bounded via --ulimit nproc");
         assertEquals(List.of(
                 "/usr/bin/podman",
                 "build",
@@ -67,9 +69,19 @@ class OciImageBuildServiceTest {
                 "--cpu-period", OciImageBuildService.BUILD_CPU_PERIOD,
                 "--cpu-quota", OciImageBuildService.BUILD_CPU_QUOTA,
                 "--ulimit", OciImageBuildService.BUILD_FSIZE_ULIMIT,
+                "--ulimit", OciImageBuildService.BUILD_NPROC_ULIMIT,
                 "--cap-drop=ALL",
+                "--cap-add=CAP_CHOWN",
+                "--cap-add=CAP_DAC_OVERRIDE",
+                "--cap-add=CAP_FOWNER",
+                "--cap-add=CAP_FSETID",
+                "--cap-add=CAP_KILL",
+                "--cap-add=CAP_SETGID",
+                "--cap-add=CAP_SETUID",
+                "--cap-add=CAP_SETPCAP",
+                "--cap-add=CAP_SETFCAP",
+                "--cap-add=CAP_SYS_CHROOT",
                 "--security-opt=no-new-privileges",
-                "--pids-limit=256",
                 // Its own network: the build reaches the internet but is not adjacent to a running
                 // job or stateful instance, which the default bridge would allow.
                 "--network", SandboxNetworks.BUILD,
@@ -163,7 +175,8 @@ class OciImageBuildServiceTest {
         assertTrue(argvs.get(0).contains("--network"), "rootless build joins sqs-build when it exists");
         assertTrue(argvs.get(0).contains(SandboxNetworks.BUILD));
         assertTrue(argvs.get(0).contains("--cap-drop=ALL"));
-        assertTrue(argvs.get(0).contains("--pids-limit=256"));
+        assertTrue(argvs.get(0).contains(OciImageBuildService.BUILD_NPROC_ULIMIT));
+        assertFalse(argvs.get(0).stream().anyMatch(a -> a.startsWith("--pids-limit")));
     }
 
     @Test

@@ -56,6 +56,20 @@ public class OciImageBuildService {
     public static final String BUILD_CPU_QUOTA = "200000";
     /** 4 GiB file-size ulimit — disk ceiling for build containers. */
     public static final String BUILD_FSIZE_ULIMIT = "fsize=4294967296:4294967296";
+    /** Process-count ulimit for build steps (podman build does not accept --pids-limit). */
+    public static final String BUILD_NPROC_ULIMIT = "nproc=1024:1024";
+    /** Minimal file and UID capabilities needed by package managers after --cap-drop=ALL. */
+    static final List<String> BUILD_CAP_ADD = List.of(
+            "CAP_CHOWN",
+            "CAP_DAC_OVERRIDE",
+            "CAP_FOWNER",
+            "CAP_FSETID",
+            "CAP_KILL",
+            "CAP_SETGID",
+            "CAP_SETUID",
+            "CAP_SETPCAP",
+            "CAP_SETFCAP",
+            "CAP_SYS_CHROOT");
     /** Default wall-clock for a local image build (20 min). */
     public static final int DEFAULT_WALL_CLOCK_SECONDS = 1200;
     /** Bound for FAILED {@code error} strings posted to the digest callback. */
@@ -329,9 +343,13 @@ public class OciImageBuildService {
         }
         argv.add("--ulimit");
         argv.add(BUILD_FSIZE_ULIMIT);
+        argv.add("--ulimit");
+        argv.add(BUILD_NPROC_ULIMIT);
         argv.add("--cap-drop=ALL");
+        for (String cap : BUILD_CAP_ADD) {
+            argv.add("--cap-add=" + cap);
+        }
         argv.add("--security-opt=no-new-privileges");
-        argv.add("--pids-limit=256");
         // The build reaches the internet (it resolves its own dependencies) but runs on its own network,
         // so untrusted source being compiled is not adjacent to a running job or stateful instance.
         // Podman's default bridge would put it next to both. Rootless attaches the same network when
