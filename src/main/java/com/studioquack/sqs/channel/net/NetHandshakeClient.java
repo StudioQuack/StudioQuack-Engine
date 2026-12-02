@@ -122,9 +122,10 @@ public class NetHandshakeClient {
                     parseRetryAfter(resp));
         }
         if (status == 409) {
-            throw new NetHandshakeException(status, NetHandshakeException.ERROR_NO_CELL_CAPACITY,
-                    "net handshake: " + NetHandshakeException.ERROR_NO_CELL_CAPACITY
-                            + " body=" + ChannelHttp.trim(resp.body()),
+            String errCode = errorCodeOf(resp.body());
+            String effectiveCode = errCode.isEmpty() ? NetHandshakeException.ERROR_NO_CELL_CAPACITY : errCode;
+            throw new NetHandshakeException(status, effectiveCode,
+                    "net handshake: " + effectiveCode + " body=" + ChannelHttp.trim(resp.body()),
                     parseRetryAfter(resp));
         }
         if (!ChannelHttp.isOk(status)) {
