@@ -155,8 +155,8 @@ public final class DaemonBoundSealedStore {
                 }
             }
             return opened;
-        } catch (SecurityException se) {
-            throw se;
+        } catch (SecurityException | com.studioquack.sqs.secrets.os.SecretStoreUnavailableException ex) {
+            throw ex;
         } catch (Exception e) {
             return Optional.empty();
         }
@@ -286,6 +286,8 @@ public final class DaemonBoundSealedStore {
             return raw.length == KEY_BYTES
                     ? Optional.of(new SecretKeySpec(raw, "AES"))
                     : Optional.empty();
+        } catch (com.studioquack.sqs.secrets.os.SecretStoreUnavailableException ex) {
+            throw ex;
         } catch (Exception e) {
             return Optional.empty();
         }

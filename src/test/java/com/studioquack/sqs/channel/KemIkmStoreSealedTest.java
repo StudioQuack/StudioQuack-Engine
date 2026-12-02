@@ -138,6 +138,44 @@ class KemIkmStoreSealedTest {
                 "unsealed bytes after .sealed marker must fail closed");
     }
 
+    @Test
+    void lockedSecretStore_propagatesUnavailableException_insteadOfEmpty() throws Exception {
+        InMemorySecretManager unlocked = new InMemorySecretManager();
+        KemIkmStore writer = KemIkmStore.under(dataDir, custody(unlocked, ENV_A).kemIkm(dataDir));
+        writer.save(ikm());
+
+        com.studioquack.sqs.secrets.os.OsSecretManager transientlyLocked =
+                new com.studioquack.sqs.secrets.os.OsSecretManager() {
+                    @Override
+                    public boolean available() {
+                        return true;
+                    }
+
+                    @Override
+                    public String name() {
+                        return "locked-test";
+                    }
+
+                    @Override
+                    public Optional<String> get(String service, String account) {
+                        throw new SecretStoreUnavailableException("OS keychain not yet unlocked");
+                    }
+
+                    @Override
+                    public void put(String service, String account, String secret) {
+                        throw new SecretStoreUnavailableException("OS keychain not yet unlocked");
+                    }
+
+                    @Override
+                    public boolean delete(String service, String account) {
+                        return false;
+                    }
+                };
+        KemIkmStore reader = KemIkmStore.under(dataDir, custody(transientlyLocked, ENV_A).kemIkm(dataDir));
+        assertThrows(SecretStoreUnavailableException.class, reader::load,
+                "transient OS keychain lock must throw SecretStoreUnavailableException so bootstrap retries");
+    }
+
     // --- helpers ------------------------------------------------------------------------------
 
     private static DaemonFileCustody custody(com.studioquack.sqs.secrets.os.OsSecretManager os,

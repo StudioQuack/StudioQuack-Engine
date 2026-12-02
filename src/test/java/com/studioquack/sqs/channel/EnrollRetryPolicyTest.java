@@ -50,6 +50,36 @@ class EnrollRetryPolicyTest {
                 new EnrollmentClient.EnrollmentException("enroll: status 503 body=")));
         assertTrue(SqsChannelBootstrap.isRetryableBootstrapFailure(
                 new EnrollmentClient.EnrollmentException("enroll: status 401 body=")));
+        assertTrue(SqsChannelBootstrap.isRetryableBootstrapFailure(
+                new com.studioquack.sqs.secrets.os.SecretStoreUnavailableException("keychain locked")));
+    }
+
+    @Test
+    void additionalLocationWithSpacesInPath_bindsEnrollmentProperties() throws Exception {
+        java.nio.file.Path root = java.nio.file.Files.createTempDirectory("sq-space-cfg");
+        try {
+            java.nio.file.Path cfg = root.resolve("Program Files").resolve("StudioQuack")
+                    .resolve("sqs").resolve("config").resolve("enrollment.properties");
+            java.nio.file.Files.createDirectories(cfg.getParent());
+            java.nio.file.Files.writeString(cfg,
+                    "sqs.channel.enabled=true\nsqs.channel.env-id=env-space-123\n");
+            String normalized = cfg.toAbsolutePath().toString().replace('\\', '/');
+            var env = new org.springframework.core.env.StandardEnvironment();
+            env.getPropertySources().addFirst(new org.springframework.core.env.SimpleCommandLinePropertySource(
+                    "--spring.config.additional-location=optional:file:" + normalized));
+            org.springframework.boot.context.config.ConfigDataEnvironmentPostProcessor.applyTo(env);
+            assertEquals("true", env.getProperty("sqs.channel.enabled"));
+            assertEquals("env-space-123", env.getProperty("sqs.channel.env-id"));
+        } finally {
+            try (var walk = java.nio.file.Files.walk(root)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        java.nio.file.Files.deleteIfExists(p);
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+        }
     }
 
     @Test

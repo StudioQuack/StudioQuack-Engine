@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 import java.util.Optional;
 import java.util.UUID;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -176,10 +177,41 @@ class OsSecretManagerTest {
     }
 
     @Test
-    void windows_dpapi_scripts_never_interpolate_paths() {
+    void windows_dpapi_scripts_never_interpolate_paths() throws Exception {
         assertTrue(WindowsCredentialSecretManager.PUT_SCRIPT.contains("$env:SQ_DPAPI_TMP"));
         assertTrue(WindowsCredentialSecretManager.PUT_SCRIPT.contains("$env:SQ_DPAPI_DEST"));
+        assertTrue(WindowsCredentialSecretManager.PUT_SCRIPT.contains("$env:SQ_DPAPI_ENTROPY"));
+        assertTrue(WindowsCredentialSecretManager.PUT_SCRIPT.contains("'LocalMachine'"));
         assertTrue(WindowsCredentialSecretManager.GET_SCRIPT.contains("$env:SQ_DPAPI_DEST"));
+        assertTrue(WindowsCredentialSecretManager.GET_SCRIPT.contains("$env:SQ_DPAPI_ENTROPY"));
+        assertTrue(WindowsCredentialSecretManager.GET_SCRIPT.contains("'LocalMachine'"));
+        assertTrue(WindowsCredentialSecretManager.GET_SCRIPT.contains("'CurrentUser'"));
         assertTrue(WindowsCredentialSecretManager.DELETE_SCRIPT.contains("$env:SQ_DPAPI_DEST"));
+
+        java.nio.file.Path tmp = java.nio.file.Files.createTempDirectory("sq-win-dpapi-test");
+        try {
+            WindowsCredentialSecretManager mgr = new WindowsCredentialSecretManager(tmp);
+            java.nio.file.Path entropy = mgr.ensureEntropyFile();
+            byte[] first = java.nio.file.Files.readAllBytes(entropy);
+            assertEquals(32, first.length);
+            assertArrayEquals(first, java.nio.file.Files.readAllBytes(mgr.ensureEntropyFile()));
+
+            java.nio.file.Path v2Blob = tmp.resolve("v2.bin");
+            java.nio.file.Files.write(v2Blob, new byte[]{'S', 'Q', 'D', 'P', '2', 1, 2, 3});
+            assertTrue(WindowsCredentialSecretManager.hasV2Magic(v2Blob));
+
+            java.nio.file.Path v1Blob = tmp.resolve("v1.bin");
+            java.nio.file.Files.write(v1Blob, new byte[]{1, 0, 0, 0, (byte) 0xd0, (byte) 0x8c});
+            assertFalse(WindowsCredentialSecretManager.hasV2Magic(v1Blob));
+        } finally {
+            try (var walk = java.nio.file.Files.walk(tmp)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        java.nio.file.Files.deleteIfExists(p);
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+        }
     }
 }

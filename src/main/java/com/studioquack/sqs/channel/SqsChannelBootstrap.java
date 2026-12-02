@@ -262,7 +262,7 @@ public class SqsChannelBootstrap {
      */
     private void startBootstrapIfPermitted(String trigger) {
         if (props.getEnvId() == null || props.getEnvId().isBlank()
-                || props.getBearer() == null || props.getBearer().isBlank()) {
+                || !hasConfiguredOrPersistedCredential()) {
             log.warn("channel: enabled but envId/bearer not configured — channel idle "
                     + "(set sqs.channel.env-id + sqs.channel.bearer)");
             return;
@@ -304,6 +304,38 @@ public class SqsChannelBootstrap {
         }
     }
 
+    private boolean hasConfiguredOrPersistedCredential() {
+        if (props.getBearer() != null && !props.getBearer().isBlank()) {
+            return true;
+        }
+        try {
+            Path dataDir = Path.of(props.getDataDir());
+            if (java.nio.file.Files.isRegularFile(KemIkmStore.under(dataDir).path())) {
+                return true;
+            }
+            DaemonFileCustody c = fileCustody == null ? null : fileCustody.getIfAvailable();
+            if (c != null && c.enrollmentBearer().sealedFilePresent()) {
+                return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private void reloadSealedBearerIfNeeded() {
+        if (props.getInstallerBearer() != null && !props.getInstallerBearer().isBlank()) {
+            return;
+        }
+        DaemonFileCustody c = fileCustody == null ? null : fileCustody.getIfAvailable();
+        if (c == null || !c.enrollmentBearer().sealedFilePresent()) {
+            return;
+        }
+        c.enrollmentBearer().load().ifPresent(bytes -> {
+            props.setBearer(new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+            log.info("channel: enrolment bearer loaded from daemon-bound sealed custody during bootstrap");
+        });
+    }
+
     private void bootstrap() throws Exception {
         String environmentBase = props.environmentBase(backendBaseUrl);
         log.info("channel: bootstrapping env={} base={}", props.getEnvId(), environmentBase);
@@ -312,6 +344,7 @@ public class SqsChannelBootstrap {
                 new BackendBaseResolver(environmentBase, props.getNet().getOutboundFailureThreshold());
         this.resolver = resolver;
         outboundBaseHolder.bind(resolver);
+        reloadSealedBearerIfNeeded();
         KemIkmStore kemStore = KemIkmStore.under(
                 Path.of(props.getDataDir()), kemIkmCustody(), requireSecretCustody);
         byte[] persistedIkm = kemStore.load().orElse(null);
@@ -321,11 +354,35 @@ public class SqsChannelBootstrap {
             log.info("channel: loaded persisted kemIkm; channel auth=kemIkm-proof env={}",
                     props.getEnvId());
         }
+        if (props.getBearer() == null || props.getBearer().isBlank()) {
+            throw new com.studioquack.sqs.secrets.os.SecretStoreUnavailableException(
+                    "channel: enrolment credential is sealed and OS secret custody is not yet available");
+        }
 
-        EnrollmentClient enrollment = new EnrollmentClient(
-                environmentBase, props.getEnvId(), props.getBearer(), identity, httpClients, mapper);
-        EnrollmentClient.Result result = enrollment.enroll(
-                new EnrollmentClient.Params(null, null, null), props.getAgentVersion(), persistedIkm);
+        EnrollmentClient.Result result;
+        try {
+            EnrollmentClient enrollment = new EnrollmentClient(
+                    environmentBase, props.getEnvId(), props.getBearer(), identity, httpClients, mapper);
+            result = enrollment.enroll(
+                    new EnrollmentClient.Params(null, null, null), props.getAgentVersion(), persistedIkm);
+        } catch (EnrollmentClient.EnrollmentException ex) {
+            String installerBearer = props.getInstallerBearer();
+            if (persistedIkm != null && ex.statusCode() == 401
+                    && installerBearer != null && !installerBearer.isBlank()) {
+                log.info("channel: persisted kemIkm rejected by control plane (HTTP 401) — discarding "
+                        + "deactivated identity and re-enrolling with installer bearer env={}",
+                        props.getEnvId());
+                kemStore.clear();
+                persistedIkm = null;
+                props.installChannelCredential(null);
+                EnrollmentClient freshEnrollment = new EnrollmentClient(
+                        environmentBase, props.getEnvId(), installerBearer, identity, httpClients, mapper);
+                result = freshEnrollment.enroll(
+                        new EnrollmentClient.Params(null, null, null), props.getAgentVersion(), null);
+            } else {
+                throw ex;
+            }
+        }
         log.info("channel: enrolled status={} hybridIkm={} mtls={}",
                 result.status(), result.hybridIkm(), result.mtlsEnrolled());
 

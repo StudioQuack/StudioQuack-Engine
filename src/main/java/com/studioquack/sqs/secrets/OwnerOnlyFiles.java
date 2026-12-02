@@ -173,9 +173,14 @@ public final class OwnerOnlyFiles {
         }
         UserPrincipal owner = view.getOwner();
         UserPrincipalLookupService lookup = path.getFileSystem().getUserPrincipalLookupService();
-        List<AclEntry> entries = new ArrayList<>(3);
+        List<AclEntry> entries = new ArrayList<>(4);
         if (owner != null) {
             entries.add(buildAclEntry(owner, directory));
+        }
+        // Grant the current process account explicitly when elevation assigns Administrators as file owner.
+        String currentUser = System.getProperty("user.name");
+        if (currentUser != null && !currentUser.isBlank()) {
+            addWellKnownPrincipal(lookup, currentUser.trim(), directory, entries);
         }
         addWellKnownPrincipal(lookup, "NT AUTHORITY\\SYSTEM", directory, entries);
         addWellKnownPrincipal(lookup, "BUILTIN\\Administrators", directory, entries);
@@ -190,6 +195,11 @@ public final class OwnerOnlyFiles {
                                               List<AclEntry> out) {
         try {
             UserPrincipal principal = lookup.lookupPrincipalByName(name);
+            for (AclEntry existing : out) {
+                if (principal.equals(existing.principal())) {
+                    return;
+                }
+            }
             out.add(buildAclEntry(principal, directory));
         } catch (IOException ignored) {
             // Non-English or non-Windows environment where well-known SID lookup by name is absent; owner entry still applies.

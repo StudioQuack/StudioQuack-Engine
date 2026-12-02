@@ -12,6 +12,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -19,26 +20,38 @@ import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Windows {@link OsSecretManager} backed by DPAPI (Data Protection API, {@code CurrentUser} scope)
- * driven through PowerShell — no external module required, works on stock Windows.
+ * Windows {@link OsSecretManager} backed by DPAPI ({@code LocalMachine} scope combined with an
+ * owner-ACL 32-byte entropy key) driven through PowerShell so unattended S4U scheduled tasks can
+ * unseal secrets across host reboots without an interactive password logon.
  *
  * <p>Secret plaintext is streamed to PowerShell on stdin (Base64) and returned on stdout (Base64),
- * while target/staging paths are passed exclusively via child environment variables
- * ({@code SQ_DPAPI_TMP}, {@code SQ_DPAPI_DEST}) so neither secrets nor paths are interpolated into
- * PowerShell source code or exposed on the command line.
+ * while target/staging/entropy paths are passed exclusively via child environment variables
+ * ({@code SQ_DPAPI_TMP}, {@code SQ_DPAPI_DEST}, {@code SQ_DPAPI_ENTROPY}) so neither secrets nor
+ * paths are interpolated into PowerShell source code or exposed on the command line.
  */
 @Slf4j
 public class WindowsCredentialSecretManager extends CliBackedSecretManager {
 
     private static final int ERR_NOT_FOUND = 44;
     private static final int STREAM_CAP_BYTES = 256 * 1024;
+    private static final int ENTROPY_BYTES = 32;
+    private static final String ENTROPY_FILE = ".entropy.key";
+    static final byte[] V2_MAGIC = "SQDP2".getBytes(StandardCharsets.US_ASCII);
+    private static final SecureRandom RANDOM = new SecureRandom();
 
     static final String GET_SCRIPT =
             "$ErrorActionPreference = 'Stop';"
             + " if (-not (Test-Path -LiteralPath $env:SQ_DPAPI_DEST)) { exit 44 };"
             + " Add-Type -AssemblyName System.Security;"
             + " $p = [IO.File]::ReadAllBytes($env:SQ_DPAPI_DEST);"
-            + " $b = [Security.Cryptography.ProtectedData]::Unprotect($p, $null, 'CurrentUser');"
+            + " if ($p.Length -gt 5 -and $p[0] -eq 83 -and $p[1] -eq 81 -and $p[2] -eq 68 -and $p[3] -eq 80 -and $p[4] -eq 50) {"
+            + " $e = [IO.File]::ReadAllBytes($env:SQ_DPAPI_ENTROPY);"
+            + " $c = New-Object byte[] ($p.Length - 5);"
+            + " [Array]::Copy($p, 5, $c, 0, $c.Length);"
+            + " $b = [Security.Cryptography.ProtectedData]::Unprotect($c, $e, 'LocalMachine')"
+            + " } else {"
+            + " $b = [Security.Cryptography.ProtectedData]::Unprotect($p, $null, 'CurrentUser')"
+            + " };"
             + " [Console]::Out.Write([Convert]::ToBase64String($b))";
 
     static final String PUT_SCRIPT =
@@ -46,7 +59,12 @@ public class WindowsCredentialSecretManager extends CliBackedSecretManager {
             + " Add-Type -AssemblyName System.Security;"
             + " $in = [Console]::In.ReadToEnd().Trim();"
             + " $b = [Convert]::FromBase64String($in);"
-            + " $p = [Security.Cryptography.ProtectedData]::Protect($b, $null, 'CurrentUser');"
+            + " $e = [IO.File]::ReadAllBytes($env:SQ_DPAPI_ENTROPY);"
+            + " $c = [Security.Cryptography.ProtectedData]::Protect($b, $e, 'LocalMachine');"
+            + " $hdr = [Text.Encoding]::ASCII.GetBytes('SQDP2');"
+            + " $p = New-Object byte[] ($hdr.Length + $c.Length);"
+            + " [Array]::Copy($hdr, 0, $p, 0, $hdr.Length);"
+            + " [Array]::Copy($c, 0, $p, $hdr.Length, $c.Length);"
             + " [IO.File]::WriteAllBytes($env:SQ_DPAPI_TMP, $p);"
             + " if ([IO.File].GetMethod('Move', [Type[]]@([string],[string],[bool])) -ne $null) {"
             + " [IO.File]::Move($env:SQ_DPAPI_TMP, $env:SQ_DPAPI_DEST, $true)"
@@ -99,18 +117,32 @@ public class WindowsCredentialSecretManager extends CliBackedSecretManager {
         if (Files.isSymbolicLink(dest)) {
             throw new SecretStoreUnavailableException("windows dpapi: refusing symbolic link blob " + dest);
         }
-        CliRunner.Result r = runPowerShell(GET_SCRIPT, null, Map.of("SQ_DPAPI_DEST", dest.toString()));
+        boolean legacyCurrentUser = !hasV2Magic(dest);
+        Map<String, String> env = legacyCurrentUser
+                ? Map.of("SQ_DPAPI_DEST", dest.toString())
+                : Map.of("SQ_DPAPI_DEST", dest.toString(), "SQ_DPAPI_ENTROPY", ensureEntropyFile().toString());
+        CliRunner.Result r = runPowerShell(GET_SCRIPT, null, env);
         if (r.ok()) {
             if (r.stdout() == null || r.stdout().isBlank()) {
                 return Optional.empty();
             }
+            String secret;
             try {
-                return Optional.of(dec(r.stdout()));
+                secret = dec(r.stdout());
             } catch (IllegalArgumentException e) {
                 log.warn("windows dpapi: blob for service={} account={} not valid Base64 — treating as absent",
                         service, account);
                 return Optional.empty();
             }
+            if (legacyCurrentUser) {
+                try {
+                    put(service, account, secret);
+                } catch (Exception ex) {
+                    log.debug("windows dpapi: deferred v2 migration for service={} account={} ({})",
+                            service, account, ex.toString());
+                }
+            }
+            return Optional.of(secret);
         }
         if (!r.timedOut() && r.exitCode() == ERR_NOT_FOUND) {
             return Optional.empty();
@@ -129,12 +161,16 @@ public class WindowsCredentialSecretManager extends CliBackedSecretManager {
             if (Files.exists(dest, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(dest)) {
                 throw new OsSecretException("windows dpapi: refusing symbolic link target " + dest);
             }
+            Path entropy = ensureEntropyFile();
             tmp = OwnerOnlyFiles.createOwnerOnlyTempFile(
                     storeDir, dest.getFileName().toString() + ".", ".tmp", false);
             CliRunner.Result r = runPowerShell(
                     PUT_SCRIPT,
                     enc(secret),
-                    Map.of("SQ_DPAPI_TMP", tmp.toString(), "SQ_DPAPI_DEST", dest.toString()));
+                    Map.of(
+                            "SQ_DPAPI_TMP", tmp.toString(),
+                            "SQ_DPAPI_DEST", dest.toString(),
+                            "SQ_DPAPI_ENTROPY", entropy.toString()));
             if (!r.ok()) {
                 throw new OsSecretException("windows dpapi protect failed service=" + service
                         + " account=" + account + " exit=" + r.exitCode() + " err=" + r.stderr());
@@ -152,6 +188,55 @@ public class WindowsCredentialSecretManager extends CliBackedSecretManager {
                 } catch (IOException ignored) {
                 }
             }
+        }
+    }
+
+    static boolean hasV2Magic(Path blob) {
+        try {
+            if (!Files.isRegularFile(blob, LinkOption.NOFOLLOW_LINKS)) {
+                return false;
+            }
+            byte[] head = Files.readAllBytes(blob);
+            if (head.length <= V2_MAGIC.length) {
+                return false;
+            }
+            for (int i = 0; i < V2_MAGIC.length; i++) {
+                if (head[i] != V2_MAGIC[i]) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    synchronized Path ensureEntropyFile() {
+        Path entropy = storeDir.resolve(ENTROPY_FILE);
+        try {
+            OwnerOnlyFiles.ensureOwnerOnlyDir(storeDir);
+            if (Files.exists(entropy, LinkOption.NOFOLLOW_LINKS)) {
+                if (Files.isSymbolicLink(entropy) || !Files.isRegularFile(entropy, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new SecretStoreUnavailableException(
+                            "windows dpapi: entropy path is not a regular file: " + entropy);
+                }
+                byte[] existing = Files.readAllBytes(entropy);
+                if (existing.length != ENTROPY_BYTES) {
+                    throw new SecretStoreUnavailableException(
+                            "windows dpapi: entropy file has unexpected length (" + existing.length + ")");
+                }
+                OwnerOnlyFiles.restrictFileToOwner(entropy);
+                return entropy;
+            }
+            byte[] generated = new byte[ENTROPY_BYTES];
+            RANDOM.nextBytes(generated);
+            OwnerOnlyFiles.writeAtomic(entropy, generated);
+            return entropy;
+        } catch (SecretStoreUnavailableException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new SecretStoreUnavailableException(
+                    "windows dpapi: failed to load or persist entropy file at " + entropy, e);
         }
     }
 
