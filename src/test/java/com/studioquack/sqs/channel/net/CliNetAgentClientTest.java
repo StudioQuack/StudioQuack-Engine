@@ -142,6 +142,25 @@ class CliNetAgentClientTest {
         assertEquals(CliNetAgentClient.needsUnattended(System.getProperty("os.name")),
                 log.contains("--unattended"),
                 "--unattended rides only on Windows (a Windows-only flag): " + log);
+        String expectedOp = CliNetAgentClient.operatorFlagValue(
+                System.getProperty("os.name"), System.getProperty("user.name"));
+        if (expectedOp != null) {
+            assertTrue(log.contains("--operator=" + expectedOp),
+                    "Unix non-root up --reset must preserve --operator so LocalAPI stays accessible: " + log);
+        } else {
+            assertFalse(log.contains("--operator="),
+                    "Windows and root must not pass --operator: " + log);
+        }
+    }
+
+    @Test
+    void operatorFlagValue_preservesUnixNonRootOnly() {
+        assertEquals("bigbrother", CliNetAgentClient.operatorFlagValue("Linux", "bigbrother"));
+        assertEquals("ea", CliNetAgentClient.operatorFlagValue("Mac OS X", "ea"));
+        assertEquals(null, CliNetAgentClient.operatorFlagValue("Linux", "root"));
+        assertEquals(null, CliNetAgentClient.operatorFlagValue("Windows 11", "Mert"));
+        assertEquals(null, CliNetAgentClient.operatorFlagValue("Linux", "  "));
+        assertEquals(null, CliNetAgentClient.operatorFlagValue("Linux", "bad\nuser"));
     }
 
     /**

@@ -856,6 +856,11 @@ public class SqsChannelBootstrap {
                 if (ex.envNotFound()) {
                     throw ex;
                 }
+                if (ex.status() == 429) {
+                    log.warn("channel/net: handshake 429 TooManyRequests after {}ms — deferring to watchdog",
+                            (System.nanoTime() - startNanos) / 1_000_000L);
+                    break;
+                }
                 if (ex.networkUnavailable()) {
                     log.warn("channel/net: handshake 503 NetworkUnavailable after {}ms (Retry-After={}) "
                                     + "— staying on public HTTPS. {}",

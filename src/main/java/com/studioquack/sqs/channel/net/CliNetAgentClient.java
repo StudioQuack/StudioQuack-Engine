@@ -154,6 +154,12 @@ public final class CliNetAgentClient implements NetAgentClient {
                 // so `up` succeeds and the agent is never Running again (wg-not-up).
                 argv.add("--unattended");
             }
+            String operatorUser = operatorFlagValue(
+                    System.getProperty("os.name"), System.getProperty("user.name"));
+            if (operatorUser != null) {
+                // Preserve LocalAPI operator access; --reset otherwise clears OperatorUser to "".
+                argv.add("--operator=" + operatorUser);
+            }
             argv.add("--timeout=60s");
             CliRunner.Result r = exec(argv, UP_TIMEOUT);
             if (r.exitCode() != 0) {
@@ -176,6 +182,24 @@ public final class CliNetAgentClient implements NetAgentClient {
      */
     static boolean needsUnattended(String osName) {
         return osName != null && osName.toLowerCase(java.util.Locale.ROOT).startsWith("windows");
+    }
+
+    /**
+     * Unix non-root operator username to pass as {@code --operator=} on {@code sq-net up --reset},
+     * or {@code null} on Windows / root / blank user.
+     */
+    static String operatorFlagValue(String osName, String userName) {
+        if (needsUnattended(osName)) {
+            return null;
+        }
+        if (userName == null) {
+            return null;
+        }
+        String trimmed = userName.trim();
+        if (trimmed.isEmpty() || "root".equals(trimmed) || hasControlChars(trimmed)) {
+            return null;
+        }
+        return trimmed;
     }
 
     @Override
