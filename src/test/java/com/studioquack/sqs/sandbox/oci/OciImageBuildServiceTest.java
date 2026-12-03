@@ -165,18 +165,40 @@ class OciImageBuildServiceTest {
     }
 
     /**
-     * A rootless builder still joins sqs-build when that network exists. Skipping the network
-     * left RUN steps on the unfiltered default rootless network.
+     * Rootless Buildah refuses named networks ("cannot use networks as rootless") even when egress
+     * rules are enforced inside the rootless namespace. Rootless builds omit --network while
+     * keeping caps and DNS pins.
      */
     @Test
-    void rootlessBuilderKeepsTheSqsBuildNetwork() throws Exception {
-        List<List<String>> argvs = buildOnceWithRootlessAnswer("build-rootless-1", "true\n");
+    void rootlessBuilderOmitsTheNamedNetwork() throws Exception {
+        OciBuildContextStore store = new OciBuildContextStore(tempDir);
+        store.writeFile("build-rootless-1", "Dockerfile", "FROM scratch\n".getBytes(StandardCharsets.UTF_8));
+        executor = Executors.newSingleThreadExecutor();
+        FakeOciCli cli = new FakeOciCli();
+        cli.responder = argv -> argv.contains("{{.Host.Security.Rootless}}")
+                ? new OciCli.Result(0, "true\n", "", false)
+                : new OciCli.Result(0, "sha256:abc", "", false);
+        List<List<String>> argvs = new java.util.concurrent.CopyOnWriteArrayList<>();
+        OciImageBuildService service = new OciImageBuildService(
+                cli, store, mock(OciImageBuildProgressReporter.class), mock(OciImageDigestReporter.class), executor,
+                (argv, wall, sink) -> {
+                    argvs.add(argv);
+                    return new OciBuildLogStreamer.Outcome(0, false, null);
+                },
+                StubSandboxEgressManager.enforced());
+
+        OciImageBuildService.SyncBuildResult result = service.buildSync("env-1", "build-rootless-1", "sq-local/lib:1", 60);
+        assertTrue(result.success(), () -> "rootless build should run: " + result.error());
         assertEquals(1, argvs.size());
-        assertTrue(argvs.get(0).contains("--network"), "rootless build joins sqs-build when it exists");
-        assertTrue(argvs.get(0).contains(SandboxNetworks.BUILD));
+        assertFalse(argvs.get(0).contains("--network"), "rootless buildah cannot join a named network");
+        assertFalse(argvs.get(0).contains(SandboxNetworks.BUILD));
         assertTrue(argvs.get(0).contains("--cap-drop=ALL"));
         assertTrue(argvs.get(0).contains(OciImageBuildService.BUILD_NPROC_ULIMIT));
+        assertTrue(argvs.get(0).contains("--dns"));
         assertFalse(argvs.get(0).stream().anyMatch(a -> a.startsWith("--pids-limit")));
+        SandboxNetworkGuard.validateBuildNetwork(argvs.get(0), true);
+        assertFalse(cli.sawCallContaining(SandboxNetworks.BUILD),
+                "rootless build must not ensure sqs-build");
     }
 
     @Test
@@ -185,6 +207,37 @@ class OciImageBuildServiceTest {
         assertEquals(1, argvs.size());
         assertTrue(argvs.get(0).contains("--network"), "a rootful build stays on its own network");
         assertTrue(argvs.get(0).contains(SandboxNetworks.BUILD));
+        SandboxNetworkGuard.validateBuildNetwork(argvs.get(0), false);
+    }
+
+    @Test
+    void failedRootlessProbeIsNotCached() throws Exception {
+        OciBuildContextStore store = new OciBuildContextStore(tempDir);
+        store.writeFile("build-retry-1", "Dockerfile", "FROM scratch\n".getBytes(StandardCharsets.UTF_8));
+        executor = Executors.newSingleThreadExecutor();
+        AtomicInteger probes = new AtomicInteger();
+        FakeOciCli cli = new FakeOciCli();
+        cli.responder = argv -> {
+            if (argv.contains("{{.Host.Security.Rootless}}")) {
+                return probes.incrementAndGet() == 1
+                        ? new OciCli.Result(1, "", "socket not ready", false)
+                        : new OciCli.Result(0, "true\n", "", false);
+            }
+            return new OciCli.Result(0, "sha256:abc", "", false);
+        };
+        List<List<String>> argvs = new java.util.concurrent.CopyOnWriteArrayList<>();
+        OciImageBuildService service = new OciImageBuildService(
+                cli, store, mock(OciImageBuildProgressReporter.class), mock(OciImageDigestReporter.class), executor,
+                (argv, wall, sink) -> {
+                    argvs.add(argv);
+                    return new OciBuildLogStreamer.Outcome(0, false, null);
+                });
+
+        assertTrue(service.buildSync("env-1", "build-retry-1", "sq-local/lib:1", 60).success());
+        assertTrue(service.buildSync("env-1", "build-retry-1", "sq-local/lib:1", 60).success());
+        assertEquals(2, probes.get(), "failed first probe must not be cached");
+        assertTrue(argvs.get(0).contains(SandboxNetworks.BUILD));
+        assertFalse(argvs.get(1).contains("--network"), "second build honors rootless=true");
     }
 
     private List<List<String>> buildOnceWithRootlessAnswer(String buildId, String rootlessStdout) throws Exception {

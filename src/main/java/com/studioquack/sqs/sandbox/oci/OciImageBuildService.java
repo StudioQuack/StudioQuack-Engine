@@ -314,13 +314,12 @@ public class OciImageBuildService {
 
     /**
      * Package-visible for tests: build argv without running, with explicit DNS pins and
-     * degraded-posture flag. {@code degraded} is the no-named-network shape — a DEGRADED egress
-     * posture rides the host's implicit default bridge, so the argv carries NO {@code --network}
-     * token at all. A rootless builder still attaches {@code sqs-build} when that network exists.
+     * no-named-network flag. Both DEGRADED egress hosts and rootless builders omit {@code --network}
+     * because rootless Buildah refuses named networks.
      */
     static List<String> buildArgv(String cliPath, String ref, Path contextDir, List<String> dnsServers,
-                                  boolean degraded) {
-        return buildArgv(cliPath, ref, contextDir, dnsServers, degraded, true);
+                                  boolean omitNamedNetwork) {
+        return buildArgv(cliPath, ref, contextDir, dnsServers, omitNamedNetwork, true);
     }
 
     /**
@@ -329,7 +328,7 @@ public class OciImageBuildService {
      * {@link CgroupCaps}); the rlimit-backed {@code fsize} ulimit stays.
      */
     static List<String> buildArgv(String cliPath, String ref, Path contextDir, List<String> dnsServers,
-                                  boolean degraded, boolean resourceCaps) {
+                                  boolean omitNamedNetwork, boolean resourceCaps) {
         List<String> argv = new ArrayList<>(14);
         argv.add(cliPath);
         argv.add("build");
@@ -350,11 +349,9 @@ public class OciImageBuildService {
             argv.add("--cap-add=" + cap);
         }
         argv.add("--security-opt=no-new-privileges");
-        // The build reaches the internet (it resolves its own dependencies) but runs on its own network,
-        // so untrusted source being compiled is not adjacent to a running job or stateful instance.
-        // Podman's default bridge would put it next to both. Rootless attaches the same network when
-        // it exists; only a DEGRADED host omits the token.
-        if (!degraded) {
+        // Rootful builds join sqs-build; rootless Buildah rejects named networks, and DEGRADED
+        // hosts omit the network token as well.
+        if (!omitNamedNetwork) {
             argv.add("--network");
             argv.add(SandboxNetworks.BUILD);
         }
@@ -373,9 +370,9 @@ public class OciImageBuildService {
         argv.add("-t");
         argv.add(safeRef);
         argv.add(contextDir.toAbsolutePath().normalize().toString());
-        // Build-time --network is a different surface than run; only sqs-build|none, or no network token
-        // at all on a DEGRADED host.
-        SandboxNetworkGuard.validateBuildNetwork(argv, degraded);
+        // Build-time --network allows only sqs-build|none on rootful ENFORCED hosts, or no network
+        // token when building on a rootless or DEGRADED host.
+        SandboxNetworkGuard.validateBuildNetwork(argv, omitNamedNetwork);
         return List.copyOf(argv);
     }
 
@@ -398,15 +395,21 @@ public class OciImageBuildService {
      * sqs-build}, DNS, and caps through {@link #buildArgv}.
      */
     private List<String> prepareBuildArgv(String buildId, String ref, boolean resourceCaps) {
-        // DEGRADED hosts cannot attach a build step to a named network. The build then rides the
-        // implicit default bridge: no network to ensure, no --network token in the argv.
+        // Rootless Buildah rejects named networks ("cannot use networks as rootless") even when
+        // egress rules are enforced inside the rootless namespace. Both DEGRADED hosts and rootless
+        // builders omit --network and rely on the default private build network namespace.
         boolean degraded = egressManager != null
                 && egressManager.readiness().state() == EgressReadiness.State.DEGRADED;
-        if (degraded) {
-            log.warn("oci-build DEGRADED network posture buildId={} ref={} — building on the host default bridge; "
-                    + "sqs-build isolation is not enforceable for this build", buildId, ref);
+        boolean rootless = !degraded && rootlessBuilder();
+        boolean omitNamedNetwork = degraded || rootless;
+        if (omitNamedNetwork) {
+            if (rootless) {
+                SandboxNetworkEnsure.installRootlessPastaGuard();
+            }
+            log.warn("oci-build {} buildId={} ref={} — building without a named network; "
+                    + "sqs-build isolation is not enforceable for this build",
+                    degraded ? "DEGRADED network posture" : "rootless builder", buildId, ref);
         } else {
-            // Rootless included: when sqs-build exists (or ensure creates it), the build joins it.
             // Drive the ensure through the injected OciCli seam, not the static CliRunner, so this
             // stays unit-testable against FakeOciCli with no runtime on the box.
             SandboxNetworkEnsure.ensure(cli.cliPath(), SandboxNetworks.BUILD, (argv, timeout) -> {
@@ -416,17 +419,15 @@ public class OciImageBuildService {
             });
         }
         Path contextDir = contextStore.contextDir(buildId);
-        return buildArgv(cli.cliPath(), ref, contextDir, dnsServers, degraded, resourceCaps);
+        return buildArgv(cli.cliPath(), ref, contextDir, dnsServers, omitNamedNetwork, resourceCaps);
     }
 
     /** Cached answer of {@link #rootlessBuilder()}; null until one probe has succeeded. */
     private volatile Boolean rootlessBuilderCache;
 
     /**
-     * True only when {@code podman info} positively reports a rootless engine. A failed probe
-     * answers false without caching, so an engine that is still starting is asked again on the
-     * next build instead of being pinned to a guess. Rootless builds still attach {@code sqs-build}
-     * when that network exists.
+     * True only when {@code podman info} positively reports a rootless engine, which cannot honour
+     * {@code --network sqs-build}. Unparseable or failed probes are not cached.
      */
     private boolean rootlessBuilder() {
         Boolean known = rootlessBuilderCache;
@@ -435,12 +436,19 @@ public class OciImageBuildService {
         }
         OciCli.Result r = cli.run(List.of(cli.cliPath(), "info", "--format", "{{.Host.Security.Rootless}}"),
                 Duration.ofSeconds(15));
-        if (!r.ok()) {
+        if (!r.ok() || r.stdout() == null) {
             return false;
         }
-        boolean rootless = r.stdout() != null && "true".equalsIgnoreCase(r.stdout().trim());
-        rootlessBuilderCache = rootless;
-        return rootless;
+        String out = r.stdout().trim();
+        if ("true".equalsIgnoreCase(out)) {
+            rootlessBuilderCache = true;
+            return true;
+        }
+        if ("false".equalsIgnoreCase(out)) {
+            rootlessBuilderCache = false;
+            return false;
+        }
+        return false;
     }
 
     /**

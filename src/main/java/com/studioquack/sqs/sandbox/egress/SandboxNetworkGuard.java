@@ -68,10 +68,10 @@ public final class SandboxNetworkGuard {
     }
 
     /**
-     * DEGRADED-host build validation. On a host where sandbox egress is not enforceable, containers
-     * already start on the default Podman bridge, so the build argv must state NO network flag and
-     * ride the implicit default bridge while still enforcing all shared pod/share, port-publish,
-     * and tail-zone guards. A rootless builder that has {@code sqs-build} is not this shape.
+     * Build validation for hosts where a named network cannot be attached: a DEGRADED egress
+     * posture or a rootless builder (rootless Buildah refuses named networks). The build argv must
+     * state NO network flag while still enforcing all shared pod/share, port-publish, and
+     * tail-zone guards.
      */
     public static void validateBuildNetwork(List<String> argv, boolean degraded) {
         if (!degraded) {

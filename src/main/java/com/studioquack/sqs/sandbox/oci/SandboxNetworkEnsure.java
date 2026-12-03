@@ -204,6 +204,7 @@ public final class SandboxNetworkEnsure {
             throw new IllegalStateException("cannot ensure podman network: exec is null");
         }
         synchronized (LOCKS.computeIfAbsent(networkName, name -> new Object())) {
+            installRootlessPastaGuard();
             READY.remove(networkName);
             ENSURED.remove(networkName);
             ENSURED_DEGRADED.remove(networkName);
@@ -367,7 +368,7 @@ public final class SandboxNetworkEnsure {
      * is set. The drop-in is read by rootless podman from the user config directory. Rootful
      * podman (uid 0) does not get this file.
      */
-    private static void installRootlessPastaGuard() {
+    public static void installRootlessPastaGuard() {
         if (PASTA_GUARD.get() || !linuxNonRoot()) {
             PASTA_GUARD.set(true);
             return;
