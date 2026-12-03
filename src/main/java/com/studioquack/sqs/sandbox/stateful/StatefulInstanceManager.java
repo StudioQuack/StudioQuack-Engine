@@ -362,13 +362,15 @@ public class StatefulInstanceManager {
         return buildImage(ref, containerFile, timeout, false);
     }
 
+    /** Cached answer of {@link #isRootlessRuntime()}; null until one probe returns true/false. */
+    private volatile Boolean rootlessRuntimeCache;
+
     /**
-     * {@code hostNetwork=true} runs the build's RUN steps on the HOST network namespace. Reserved for
-     * daemon-trusted Containerfiles (the Docling ASR layer): a private build namespace's DNS depends
-     * on the host's podman/aardvark/systemd-resolved chain, and broken stub-resolver forwarding makes
-     * every RUN-time fetch fail with "dns error" while the host itself resolves fine (seen on DGX OS).
+     * Builds a derived image from a daemon-owned Containerfile. Rootful ENFORCED hosts attach
+     * {@code sqs-build}; rootless and DEGRADED hosts omit {@code --network} because rootless
+     * Buildah rejects named networks.
      */
-    public LoadResult buildImage(String ref, Path containerFile, Duration timeout, boolean hostNetwork) {
+    public LoadResult buildImage(String ref, Path containerFile, Duration timeout, boolean useBuildNetwork) {
         String safeRef = HardeningArgs.requireSafeImageRef(ref);
         if (containerFile == null) {
             return new LoadResult(safeRef, null, StatefulStatus.FAILED);
@@ -377,14 +379,33 @@ public class StatefulInstanceManager {
             log.warn("build-image ref={} — no container runtime available; reporting FAILED", safeRef);
             return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
+        if (egressManager != null && !egressManager.readiness().internetAllowed()) {
+            log.warn("build-image ref={} refused: {}", safeRef, egressManager.readiness().refusalMessage());
+            return new LoadResult(safeRef, null, StatefulStatus.FAILED);
+        }
         try {
+            boolean degraded = egressManager != null
+                    && egressManager.readiness().state() == com.studioquack.sqs.sandbox.egress.EgressReadiness.State.DEGRADED;
+            boolean rootless = !degraded && isRootlessRuntime();
+            boolean attachBuildNet = useBuildNetwork && !degraded && !rootless;
             List<String> argv = new ArrayList<>(List.of(cli.cliPath(), "build", "--pull=missing",
                     "-t", safeRef, "-f", containerFile.toString()));
-            if (hostNetwork) {
+            if (attachBuildNet) {
+                SandboxNetworkEnsure.ensure(cli.cliPath(), SandboxNetworks.BUILD, (cmd, t) -> {
+                    OciCli.Result res = cli.run(cmd, t);
+                    return new SandboxNetworkEnsure.ExecResult(res.ok(), res.exitCode(), res.stdout(), res.stderr());
+                });
                 argv.add("--network");
-                argv.add("sqs-build");
+                argv.add(SandboxNetworks.BUILD);
+            } else if (rootless) {
+                SandboxNetworkEnsure.installRootlessPastaGuard();
+            }
+            for (String dns : com.studioquack.sqs.sandbox.egress.SandboxDns.validate(dnsServers)) {
+                argv.add("--dns");
+                argv.add(dns);
             }
             argv.add(containerFile.getParent().toString());
+            com.studioquack.sqs.sandbox.egress.SandboxNetworkGuard.validateBuildNetwork(argv, !attachBuildNet);
             OciCli.Result r = cli.run(argv, timeout);
             if (!r.ok()) {
                 // buildah prints progress and warnings first — the REAL error is at the end of
@@ -400,6 +421,29 @@ public class StatefulInstanceManager {
             log.warn("build-image ref={} error: {}", safeRef, e.toString());
             return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
+    }
+
+    /** True only when {@code podman info} positively reports a rootless runtime. */
+    private boolean isRootlessRuntime() {
+        Boolean known = rootlessRuntimeCache;
+        if (known != null) {
+            return known;
+        }
+        OciCli.Result r = cli.run(List.of(cli.cliPath(), "info", "--format", "{{.Host.Security.Rootless}}"),
+                Duration.ofSeconds(15));
+        if (!r.ok() || r.stdout() == null) {
+            return false;
+        }
+        String out = r.stdout().trim();
+        if ("true".equalsIgnoreCase(out)) {
+            rootlessRuntimeCache = true;
+            return true;
+        }
+        if ("false".equalsIgnoreCase(out)) {
+            rootlessRuntimeCache = false;
+            return false;
+        }
+        return false;
     }
 
     /** The LAST {@code maxLines} of a failed command's stderr, trimmed — where buildah puts the error. */
@@ -2439,11 +2483,17 @@ public class StatefulInstanceManager {
     static String statefulBrokerPlantScript() {
         String raw = HelperBroker.plantScript();
         String from = "base64 -d > " + HelperBroker.SCRIPT_PATH;
-        String to = "mkdir -p /usr/local/lib/sq && base64 -d > " + STATEFUL_BROKER_SCRIPT
+        if (!raw.contains(from)) {
+            return raw;
+        }
+        String withDir = raw.startsWith("set -eu\n")
+                ? "set -eu\nmkdir -p /usr/local/lib/sq\n" + raw.substring("set -eu\n".length())
+                : "mkdir -p /usr/local/lib/sq\n" + raw;
+        String to = "base64 -d > " + STATEFUL_BROKER_SCRIPT
                 + " && chmod 0755 " + STATEFUL_BROKER_SCRIPT
                 + " && { [ ! -L " + HelperBroker.SOCKET_PATH + " ] && [ -S " + HelperBroker.SOCKET_PATH
                 + " ] && rm -f " + HelperBroker.SOCKET_PATH + " || true; }";
-        return raw.contains(from) ? raw.replace(from, to) : raw;
+        return withDir.replace(from, to);
     }
 
     /**

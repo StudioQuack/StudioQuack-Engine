@@ -1091,7 +1091,8 @@ class StatefulInstanceManagerTest {
     }
 
     @Test
-    void statefulBrokerIdentityAndProcessBuilderPinWorkloadUidGidWithoutWorldWritableSocket() {
+    void statefulBrokerIdentityAndProcessBuilderPinWorkloadUidGidWithoutWorldWritableSocket(
+            @org.junit.jupiter.api.io.TempDir Path tmp) throws Exception {
         StatefulInstanceManager.WorkloadIdentity nonRoot =
                 StatefulInstanceManager.parseWorkloadIdentity("10001:10001\n");
         assertNotNull(nonRoot);
@@ -1123,9 +1124,26 @@ class StatefulInstanceManagerTest {
         String plant = StatefulInstanceManager.statefulBrokerPlantScript();
         assertTrue(plant.contains("/usr/local/lib/sq/sq_helper_broker.py"), plant);
         assertTrue(plant.contains("chmod 0755"), plant);
+        assertTrue(plant.contains("| base64 -d > /usr/local/lib/sq/sq_helper_broker.py"),
+                "printf must pipe directly into base64 -d, not mkdir: " + plant);
         assertTrue(plant.contains("[ ! -L " + com.studioquack.sqs.sandbox.oci.HelperBroker.SOCKET_PATH + " ]"),
                 "stale socket cleanup must never follow a symlink: " + plant);
         assertFalse(plant.contains("0666"), "broker plant must never use 0666: " + plant);
+
+        // Execute the plant script via real /bin/sh against a temp dir so a shell pipeline bug
+        // can never produce a 0-byte broker script.
+        Path testBrokerDir = tmp.resolve("sq-broker-plant");
+        Path testBrokerFile = testBrokerDir.resolve("sq_helper_broker.py");
+        String relocated = plant
+                .replace("/usr/local/lib/sq", testBrokerDir.toString())
+                .replace(com.studioquack.sqs.sandbox.oci.HelperBroker.SOCKET_PATH,
+                        tmp.resolve("nonexistent.sock").toString());
+        Process sh = new ProcessBuilder("/bin/sh", "-c", relocated).start();
+        assertTrue(sh.waitFor(10, java.util.concurrent.TimeUnit.SECONDS));
+        assertEquals(0, sh.exitValue(), "plant script must succeed under /bin/sh");
+        String written = java.nio.file.Files.readString(testBrokerFile);
+        assertTrue(written.contains("SO_PEERCRED") && written.contains("SQ_HELPER_PEER_UID"),
+                "planted broker script must contain full broker source, got len=" + written.length());
 
         // Warm/ephemeral broker launch must clear SQ_HELPER_PEER_UID so image ENV cannot override it.
         ProcessBuilder ephemeral = com.studioquack.sqs.sandbox.oci.HelperBroker.launch("podman", "cid-warm");
@@ -1173,5 +1191,62 @@ class StatefulInstanceManagerTest {
                         a.contains("exec") && a.contains("--user") && a.contains("0:0")
                                 && a.stream().anyMatch(s -> s.contains("/usr/local/lib/sq/sq_helper_broker.py"))),
                 "plant exec must run as --user 0:0: " + cli.calls);
+    }
+
+    @Test
+    void buildImageOmitsNamedNetworkOnRootlessAndEnforcesEgressGate() throws Exception {
+        Path cf = blobDir.resolve("Containerfile");
+        Files.writeString(cf, "FROM scratch\n");
+
+        // Deny path: unavailable egress refuses before invoking podman build.
+        StatefulInstanceManager refusedMgr = new StatefulInstanceManager(
+                cli, mapper, null, props, new OciImageBlobStore(props),
+                null, false, 1, StubSandboxEgressManager.unavailable("rules not applied"));
+        cli.calls.clear();
+        StatefulInstanceManager.LoadResult refused = refusedMgr.buildImage(
+                "localhost/sq-docling-serve-asr:latest-asr1", cf, Duration.ofSeconds(30), true);
+        assertEquals(StatefulStatus.FAILED, refused.status());
+        assertFalse(cli.sawCallContaining("build"), "refused egress must never invoke podman build");
+
+        // Rootless runtime: omits --network sqs-build (buildah refuses named networks as rootless).
+        StatefulInstanceManager rootlessMgr = new StatefulInstanceManager(
+                cli, mapper, null, props, new OciImageBlobStore(props),
+                null, false, 1, StubSandboxEgressManager.enforced());
+        cli.calls.clear();
+        cli.responder = argv -> {
+            if (argv.contains("{{.Host.Security.Rootless}}")) {
+                return new OciCli.Result(0, "true\n", "", false);
+            }
+            return respond(argv);
+        };
+        StatefulInstanceManager.LoadResult rootless = rootlessMgr.buildImage(
+                "localhost/sq-docling-serve-asr:latest-asr1", cf, Duration.ofSeconds(30), true);
+        assertEquals(StatefulStatus.ACTIVE, rootless.status());
+        List<String> rootlessBuild = cli.calls.stream()
+                .filter(a -> a.size() > 1 && "build".equals(a.get(1)))
+                .findFirst().orElseThrow();
+        assertFalse(rootlessBuild.contains("--network"), "rootless build must omit --network: " + rootlessBuild);
+        assertTrue(rootlessBuild.contains("--dns"), "rootless build must keep DNS pins: " + rootlessBuild);
+
+        // Rootful runtime: attaches --network sqs-build and pins --dns.
+        StatefulInstanceManager rootfulMgr = new StatefulInstanceManager(
+                cli, mapper, null, props, new OciImageBlobStore(props),
+                null, false, 1, StubSandboxEgressManager.enforced());
+        cli.calls.clear();
+        cli.responder = argv -> {
+            if (argv.contains("{{.Host.Security.Rootless}}")) {
+                return new OciCli.Result(0, "false\n", "", false);
+            }
+            return respond(argv);
+        };
+        StatefulInstanceManager.LoadResult rootful = rootfulMgr.buildImage(
+                "localhost/sq-docling-serve-asr:latest-asr1", cf, Duration.ofSeconds(30), true);
+        assertEquals(StatefulStatus.ACTIVE, rootful.status());
+        List<String> rootfulBuild = cli.calls.stream()
+                .filter(a -> a.size() > 1 && "build".equals(a.get(1)))
+                .findFirst().orElseThrow();
+        assertTrue(rootfulBuild.contains("--network") && rootfulBuild.contains("sqs-build"),
+                "rootful build must attach sqs-build: " + rootfulBuild);
+        assertTrue(rootfulBuild.contains("--dns"), "rootful build must keep DNS pins: " + rootfulBuild);
     }
 }
