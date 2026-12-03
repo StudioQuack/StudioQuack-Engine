@@ -77,7 +77,6 @@ public class ContainerTelemetryService {
     }
 
     private List<ContainerInfo> list(RuntimeCandidate candidate) {
-        List<ContainerInfo> out = new ArrayList<>();
         LinkedHashSet<String> ids = new LinkedHashSet<>();
         for (String selector : List.of(LABEL_SELECTOR, STATEFUL_LABEL_SELECTOR)) {
             CliRunner.Result ps = runner.run(List.of(
@@ -94,10 +93,47 @@ public class ContainerTelemetryService {
                 }
             }
         }
-        for (String id : ids) {
-            inspect(candidate, id).ifPresent(out::add);
+        if (ids.isEmpty()) {
+            return List.of();
         }
-        return out;
+        return inspectAll(candidate, new ArrayList<>(ids));
+    }
+
+    // Batch inspect into one CLI call; fall back per-id if a container disappears mid-inspect.
+    private List<ContainerInfo> inspectAll(RuntimeCandidate candidate, List<String> ids) {
+        List<String> argv = new ArrayList<>(ids.size() + 2);
+        argv.add(candidate.cli());
+        argv.add("inspect");
+        argv.addAll(ids);
+        CliRunner.Result batch = runner.run(argv, INSPECT_TIMEOUT);
+        if (batch.ok()) {
+            try {
+                JsonNode root = objectMapper.readTree(batch.stdout());
+                List<ContainerInfo> out = new ArrayList<>(ids.size());
+                if (root.isArray()) {
+                    for (int i = 0; i < root.size(); i++) {
+                        String fallbackId = i < ids.size() ? ids.get(i) : "";
+                        out.add(parseInspectNode(candidate, root.get(i), fallbackId));
+                    }
+                    return out;
+                }
+                if (root.isObject()) {
+                    out.add(parseInspectNode(candidate, root, ids.get(0)));
+                    return out;
+                }
+            } catch (Exception e) {
+                log.debug("container telemetry batch inspect parse failed runtime={}: {}",
+                        candidate.kind(), e.toString());
+            }
+        }
+        if (ids.size() == 1) {
+            return List.of();
+        }
+        List<ContainerInfo> fallback = new ArrayList<>(ids.size());
+        for (String id : ids) {
+            inspect(candidate, id).ifPresent(fallback::add);
+        }
+        return fallback;
     }
 
     private java.util.Optional<ContainerInfo> inspect(RuntimeCandidate candidate, String id) {
@@ -110,29 +146,33 @@ public class ContainerTelemetryService {
         try {
             JsonNode root = objectMapper.readTree(inspect.stdout());
             JsonNode node = root.isArray() && root.size() > 0 ? root.get(0) : root;
-            JsonNode labels = node.path("Config").path("Labels");
-            String language = text(labels.path("studioquack.sqs.lang"));
-            String role = text(labels.path(HardeningArgs.LABEL_ROLE));
-            String name = stripLeadingSlash(text(node.path("Name")));
-            String image = firstText(node.path("Config").path("Image"), node.path("ImageName"));
-            String status = firstText(node.path("State").path("Status"), node.path("State").path("Running"));
-            return java.util.Optional.of(new ContainerInfo(
-                    firstText(node.path("Id"), node.path("ID"), textNode(id)),
-                    name,
-                    status,
-                    image,
-                    emptyToNull(language),
-                    candidate.kind(),
-                    emptyToNull(text(node.path("Created"))),
-                    "1".equals(text(labels.path("studioquack.sqs.stateful")))
-                            ? ContainerKind.STATEFUL_INSTANCE
-                            : ContainerKind.fromRoleLabel(role),
-                    null));
+            return java.util.Optional.of(parseInspectNode(candidate, node, id));
         } catch (Exception e) {
             log.debug("container telemetry inspect parse failed runtime={} id={}: {}",
                     candidate.kind(), id, e.toString());
             return java.util.Optional.empty();
         }
+    }
+
+    private ContainerInfo parseInspectNode(RuntimeCandidate candidate, JsonNode node, String fallbackId) {
+        JsonNode labels = node.path("Config").path("Labels");
+        String language = text(labels.path("studioquack.sqs.lang"));
+        String role = text(labels.path(HardeningArgs.LABEL_ROLE));
+        String name = stripLeadingSlash(text(node.path("Name")));
+        String image = firstText(node.path("Config").path("Image"), node.path("ImageName"));
+        String status = firstText(node.path("State").path("Status"), node.path("State").path("Running"));
+        return new ContainerInfo(
+                firstText(node.path("Id"), node.path("ID"), textNode(fallbackId)),
+                name,
+                status,
+                image,
+                emptyToNull(language),
+                candidate.kind(),
+                emptyToNull(text(node.path("Created"))),
+                "1".equals(text(labels.path("studioquack.sqs.stateful")))
+                        ? ContainerKind.STATEFUL_INSTANCE
+                        : ContainerKind.fromRoleLabel(role),
+                null);
     }
 
     private List<RuntimeCandidate> candidates() {

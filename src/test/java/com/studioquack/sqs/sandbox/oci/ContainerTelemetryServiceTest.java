@@ -99,6 +99,61 @@ class ContainerTelemetryServiceTest {
         assertEquals("podman unavailable", telemetry.errors().get("podman"));
     }
 
+    @Test
+    void batchesMultipleContainersIntoOneInspectCall() {
+        FakeRunner runner = new FakeRunner();
+        runner.paths.put("podman", "/usr/bin/podman");
+        runner.outputs.put("/usr/bin/podman ps -a --filter label=studioquack.sqs=1 --format {{.ID}}", ok("c1\nc2\n"));
+        runner.outputs.put("/usr/bin/podman ps -a --filter label=studioquack.sqs.stateful=1 --format {{.ID}}", ok(""));
+        runner.outputs.put("/usr/bin/podman inspect c1 c2", ok("""
+                [
+                  {
+                    "Id": "c1-full",
+                    "Name": "/sqs-warm-py-1",
+                    "Config": { "Image": "python:3.12", "Labels": { "studioquack.sqs.role": "warm", "studioquack.sqs.lang": "python" } },
+                    "State": { "Status": "running" }
+                  },
+                  {
+                    "Id": "c2-full",
+                    "Name": "/sqs-warm-py-2",
+                    "Config": { "Image": "python:3.12", "Labels": { "studioquack.sqs.role": "warm", "studioquack.sqs.lang": "python" } },
+                    "State": { "Status": "running" }
+                  }
+                ]
+                """));
+
+        ContainerTelemetryService.ContainerTelemetry telemetry =
+                new ContainerTelemetryService(new ObjectMapper(), null, runner).snapshot();
+
+        assertEquals(2, telemetry.items().size());
+        assertEquals("c1-full", telemetry.items().get(0).id());
+        assertEquals("c2-full", telemetry.items().get(1).id());
+    }
+
+    @Test
+    void fallsBackPerIdWhenBatchInspectFails() {
+        FakeRunner runner = new FakeRunner();
+        runner.paths.put("podman", "/usr/bin/podman");
+        runner.outputs.put("/usr/bin/podman ps -a --filter label=studioquack.sqs=1 --format {{.ID}}", ok("alive\ngone\n"));
+        runner.outputs.put("/usr/bin/podman ps -a --filter label=studioquack.sqs.stateful=1 --format {{.ID}}", ok(""));
+        runner.outputs.put("/usr/bin/podman inspect alive gone", new CliRunner.Result(125, "", "no such object: gone", false, 1));
+        runner.outputs.put("/usr/bin/podman inspect alive", ok("""
+                [{
+                  "Id": "alive-full",
+                  "Name": "/sqs-warm-py-1",
+                  "Config": { "Image": "python:3.12", "Labels": { "studioquack.sqs.role": "warm" } },
+                  "State": { "Status": "running" }
+                }]
+                """));
+        runner.outputs.put("/usr/bin/podman inspect gone", new CliRunner.Result(125, "", "no such object: gone", false, 1));
+
+        ContainerTelemetryService.ContainerTelemetry telemetry =
+                new ContainerTelemetryService(new ObjectMapper(), null, runner).snapshot();
+
+        assertEquals(1, telemetry.items().size());
+        assertEquals("alive-full", telemetry.items().get(0).id());
+    }
+
     private static CliRunner.Result ok(String stdout) {
         return new CliRunner.Result(0, stdout, "", false, 1);
     }
