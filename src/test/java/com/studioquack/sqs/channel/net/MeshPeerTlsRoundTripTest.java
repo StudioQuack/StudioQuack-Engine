@@ -312,4 +312,126 @@ class MeshPeerTlsRoundTripTest {
                 "escaped comma inside OU must never spoof CN");
         assertTrue(MeshTls.hostnameMatches(pki.leaf(), "env-peer1"));
     }
+
+    /**
+     * Production peer-listener mTLS round-trip: server wires {@link MeshTls#meshClientTrust} so TLS
+     * advertises the mesh CA in CertificateRequest, {@link MeshPeerHttp} presents the caller's
+     * rotating listener cert, and {@link com.studioquack.sqs.channel.overlay.OverlayPeerListener}
+     * enforces both CN and {@code cnf.x5t#S256} binding (allow + deny paths).
+     */
+    @Test
+    void peerListenerMtls_presentsClientCertAndEnforcesCnfBinding() throws Exception {
+        Pki serverPki = pki(); // CN=env-peer1
+        ListenerKeyStore serverKeys = ListenerKeyStore.of(serverPki.leafKp());
+        serverKeys.installLeaf(serverPki.leaf());
+
+        // Caller cert signed by the SAME mesh CA with CN=env-caller1
+        KeyPairGenerator ecGen = KeyPairGenerator.getInstance("EC");
+        ecGen.initialize(256);
+        KeyPair callerKp = ecGen.generateKeyPair();
+        X509Certificate callerLeaf = signLeafForHost(serverPki.caKp(), callerKp, "env-caller1", 10L);
+        String callerThumb = MeshTls.sha256Thumbprint(callerLeaf);
+
+        // Second valid mesh cert with a DIFFERENT CN (env-other)
+        KeyPair otherKp = ecGen.generateKeyPair();
+        X509Certificate otherLeaf = signLeafForHost(serverPki.caKp(), otherKp, "env-other", 11L);
+
+        // Untrusted CA + leaf for TLS deny path
+        Pki roguePki = pki();
+
+        java.util.concurrent.atomic.AtomicReference<com.studioquack.sqs.channel.overlay.PeerCallAuthenticator.AuthResult>
+                authAnswer = new java.util.concurrent.atomic.AtomicReference<>(
+                com.studioquack.sqs.channel.overlay.PeerCallAuthenticator.AuthResult.allow("caller1", "own1", callerThumb));
+
+        com.studioquack.sqs.aimodel.AiModelProviderProxy llmProxy =
+                org.mockito.Mockito.mock(com.studioquack.sqs.aimodel.AiModelProviderProxy.class);
+        org.mockito.Mockito.when(llmProxy.forward(
+                        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any()))
+                .thenReturn(new com.studioquack.sqs.aimodel.AiModelProviderProxy.ProxyResult(
+                        200, "application/json", "{\"ok\":true}".getBytes(StandardCharsets.UTF_8)));
+
+        SSLContext serverSsl = MeshTls.serverContext(serverKeys, MeshTls.meshClientTrust(serverPki.caPem()));
+        com.studioquack.sqs.channel.overlay.OverlayPeerListener listener =
+                new com.studioquack.sqs.channel.overlay.OverlayPeerListener(
+                        "127.0.0.1", 0,
+                        org.mockito.Mockito.mock(com.studioquack.sqs.sandbox.helperchan.HelperExecuteService.class),
+                        (hdr, scope) -> authAnswer.get(),
+                        llmProxy, new com.fasterxml.jackson.databind.ObjectMapper(), serverSsl);
+        listener.start();
+        try {
+            String url = "https://127.0.0.1:" + listener.boundPort() + "/sqs/v1/overlay/llm/chat/completions";
+            HttpRequest post = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(Duration.ofSeconds(5))
+                    .header("Authorization", "Bearer tok")
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                    .build();
+
+            // 1. Allow path: valid mesh-CA client cert + matching CN + matching cnf thumbprint -> 200.
+            ListenerKeyStore callerKeys = ListenerKeyStore.of(callerKp);
+            callerKeys.installLeaf(callerLeaf);
+            MeshPeerHttp callerHttp = new MeshPeerHttp();
+            callerHttp.installMeshCa(serverPki.caPem());
+            callerHttp.installListenerKeys(callerKeys);
+            HttpResponse<String> ok = callerHttp.clientFor("peer1").send(post, HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, ok.statusCode(), "matching mTLS client cert + cnf must succeed: " + ok.body());
+
+            // 2. Deny path: mismatched cnf thumbprint -> 403 Error_Forbidden.
+            authAnswer.set(com.studioquack.sqs.channel.overlay.PeerCallAuthenticator.AuthResult
+                    .allow("caller1", "own1", "wrong-thumbprint"));
+            HttpResponse<String> badThumb = callerHttp.clientFor("peer1").send(post, HttpResponse.BodyHandlers.ofString());
+            assertEquals(403, badThumb.statusCode());
+
+            // 3. Deny path: client cert CN=env-other presenting caller1's token -> 403 Error_Forbidden.
+            authAnswer.set(com.studioquack.sqs.channel.overlay.PeerCallAuthenticator.AuthResult
+                    .allow("caller1", "own1", MeshTls.sha256Thumbprint(otherLeaf)));
+            ListenerKeyStore otherKeys = ListenerKeyStore.of(otherKp);
+            otherKeys.installLeaf(otherLeaf);
+            MeshPeerHttp otherHttp = new MeshPeerHttp();
+            otherHttp.installMeshCa(serverPki.caPem());
+            otherHttp.installListenerKeys(otherKeys);
+            HttpResponse<String> badCn = otherHttp.clientFor("peer1").send(post, HttpResponse.BodyHandlers.ofString());
+            assertEquals(403, badCn.statusCode());
+
+            // 4. Deny path: no client cert presented with cnf-bound token -> 403 Error_Forbidden.
+            authAnswer.set(com.studioquack.sqs.channel.overlay.PeerCallAuthenticator.AuthResult
+                    .allow("caller1", "own1", callerThumb));
+            MeshPeerHttp noCertHttp = new MeshPeerHttp();
+            noCertHttp.installMeshCa(serverPki.caPem());
+            HttpResponse<String> noCert = noCertHttp.clientFor("peer1").send(post, HttpResponse.BodyHandlers.ofString());
+            assertEquals(403, noCert.statusCode());
+
+            // 5. Deny path: client cert signed by a rogue CA is refused at the TLS handshake.
+            ListenerKeyStore rogueKeys = ListenerKeyStore.of(roguePki.leafKp());
+            rogueKeys.installLeaf(roguePki.leaf());
+            MeshPeerHttp rogueHttp = new MeshPeerHttp();
+            rogueHttp.installMeshCa(serverPki.caPem());
+            rogueHttp.installListenerKeys(rogueKeys);
+            assertThrows(Exception.class,
+                    () -> rogueHttp.clientFor("peer1").send(post, HttpResponse.BodyHandlers.ofString()),
+                    "client certificate signed by an untrusted CA must fail TLS handshake");
+        } finally {
+            listener.stop();
+        }
+    }
+
+    private static X509Certificate signLeafForHost(KeyPair caKp, KeyPair leafKp, String host, long serial)
+            throws Exception {
+        BouncyCastleProvider bc = new BouncyCastleProvider();
+        Instant nb = Instant.now().minus(1, ChronoUnit.MINUTES);
+        Instant na = Instant.now().plus(1, ChronoUnit.DAYS);
+        JcaX509v3CertificateBuilder b = new JcaX509v3CertificateBuilder(
+                new X500Name("CN=sq-mesh-ca"), BigInteger.valueOf(serial), Date.from(nb),
+                Date.from(na), new X500Name("CN=" + host), leafKp.getPublic());
+        b.addExtension(Extension.basicConstraints, true, new BasicConstraints(false));
+        b.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.digitalSignature));
+        b.addExtension(Extension.extendedKeyUsage, false,
+                new ExtendedKeyUsage(new KeyPurposeId[]{KeyPurposeId.id_kp_serverAuth, KeyPurposeId.id_kp_clientAuth}));
+        b.addExtension(Extension.subjectAlternativeName, false,
+                new GeneralNames(new GeneralName(GeneralName.dNSName, host)));
+        return new JcaX509CertificateConverter().setProvider(bc).getCertificate(b.build(
+                new JcaContentSignerBuilder("SHA256withECDSA").setProvider(bc).build(caKp.getPrivate())));
+    }
 }

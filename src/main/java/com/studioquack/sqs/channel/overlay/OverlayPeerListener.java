@@ -795,7 +795,18 @@ public final class OverlayPeerListener {
      * Caller address and certificate checks. Plain HTTP with no thumbprint skips the certificate.
      */
     private boolean peerBound(HttpExchange ex, PeerCallAuthenticator.AuthResult auth) {
-        return addressMatches(ex, auth.callerEnvId()) && certificateMatches(ex, auth);
+        if (!addressMatches(ex, auth.callerEnvId())) {
+            log.warn("channel/overlay: peer binding refused caller={} reason=address_mismatch",
+                    auth.callerEnvId());
+            return false;
+        }
+        String certRefusal = certificateRefusal(ex, auth);
+        if (certRefusal != null) {
+            log.warn("channel/overlay: peer binding refused caller={} reason={}",
+                    auth.callerEnvId(), certRefusal);
+            return false;
+        }
+        return true;
     }
 
     private boolean addressMatches(HttpExchange ex, String callerEnvId) {
@@ -846,29 +857,29 @@ public final class OverlayPeerListener {
         return value;
     }
 
-    private static boolean certificateMatches(HttpExchange ex, PeerCallAuthenticator.AuthResult auth) {
+    private static String certificateRefusal(HttpExchange ex, PeerCallAuthenticator.AuthResult auth) {
         String thumb = auth.certThumbprint();
         boolean thumbRequired = thumb != null && !thumb.isBlank();
         X509Certificate peer = peerCertificate(ex);
         if (!(ex instanceof com.sun.net.httpserver.HttpsExchange)) {
-            return !thumbRequired;
+            return thumbRequired ? "non_tls_with_cnf" : null;
         }
         if (peer != null) {
             String caller = auth.callerEnvId();
             String cn = MeshTls.commonName(peer);
             String want = PeerAddressResolver.hostnameFor(caller);
             if (want.isEmpty() || cn == null || !cn.equalsIgnoreCase(want)) {
-                return false;
+                return "cn_mismatch";
             }
         }
         if (!thumbRequired) {
-            return true;
+            return null;
         }
         if (peer == null) {
-            return false;
+            return "missing_peer_cert";
         }
         String actual = MeshTls.sha256Thumbprint(peer);
-        return actual != null && thumb.equals(actual);
+        return (actual != null && thumb.equals(actual)) ? null : "thumbprint_mismatch";
     }
 
     private static X509Certificate peerCertificate(HttpExchange ex) {

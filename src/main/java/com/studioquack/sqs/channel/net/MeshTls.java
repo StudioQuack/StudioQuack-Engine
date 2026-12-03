@@ -160,6 +160,17 @@ public final class MeshTls {
     }
 
     private static final String OID_SERVER_AUTH = "1.3.6.1.5.5.7.3.1";
+    private static final String OID_CLIENT_AUTH = "1.3.6.1.5.5.7.3.2";
+
+    /**
+     * Client-auth trust manager for the peer listener: accepts only peer leaf certificates signed
+     * by {@code caPem} with {@code digitalSignature} key usage, {@code clientAuth} EKU, and an
+     * {@code env-} CN. Advertises {@code caPem} in TLS {@code CertificateRequest}.
+     */
+    public static TrustManager[] meshClientTrust(String caPem) throws Exception {
+        X509Certificate ca = parseFirstCert(caPem);
+        return new TrustManager[]{new MeshClientCaTrust(ca)};
+    }
 
     /**
      * Leaf matches {@code expected} as CN or a DNS SAN.
@@ -285,6 +296,96 @@ public final class MeshTls {
             if (!hostnameMatches(leaf, expectedHostname)) {
                 throw new CertificateException(
                         "mesh-tls: peer CN/SAN does not match " + expectedHostname);
+            }
+        }
+    }
+
+    private static final class MeshClientCaTrust extends X509ExtendedTrustManager {
+        private final X509Certificate ca;
+
+        MeshClientCaTrust(X509Certificate ca) {
+            this.ca = ca;
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType)
+                throws CertificateException {
+            checkClient(chain);
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType, Socket socket)
+                throws CertificateException {
+            checkClient(chain);
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType, SSLEngine engine)
+                throws CertificateException {
+            checkClient(chain);
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType)
+                throws CertificateException {
+            throw new CertificateException("mesh-tls: client trust manager does not validate servers");
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType, Socket socket)
+                throws CertificateException {
+            throw new CertificateException("mesh-tls: client trust manager does not validate servers");
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType, SSLEngine engine)
+                throws CertificateException {
+            throw new CertificateException("mesh-tls: client trust manager does not validate servers");
+        }
+
+        @Override
+        public X509Certificate[] getAcceptedIssuers() {
+            return ca == null ? new X509Certificate[0] : new X509Certificate[]{ca};
+        }
+
+        private void checkClient(X509Certificate[] chain) throws CertificateException {
+            if (chain == null || chain.length == 0) {
+                throw new CertificateException("mesh-tls: empty peer client chain");
+            }
+            if (ca == null) {
+                throw new CertificateException("mesh-tls: missing mesh CA");
+            }
+            ca.checkValidity();
+            if (ca.getBasicConstraints() < 0) {
+                throw new CertificateException("mesh-tls: mesh CA lacks cA=true BasicConstraints");
+            }
+            boolean[] caKeyUsage = ca.getKeyUsage();
+            if (caKeyUsage == null || caKeyUsage.length <= 5 || !caKeyUsage[5]) {
+                throw new CertificateException("mesh-tls: mesh CA lacks keyCertSign KeyUsage");
+            }
+            X509Certificate leaf = chain[0];
+            try {
+                leaf.checkValidity();
+                leaf.verify(ca.getPublicKey());
+            } catch (CertificateException ce) {
+                throw ce;
+            } catch (Exception ex) {
+                throw new CertificateException("mesh-tls: peer client not signed by mesh CA", ex);
+            }
+            if (leaf.getBasicConstraints() != -1) {
+                throw new CertificateException("mesh-tls: peer client leaf must not be a CA certificate");
+            }
+            boolean[] leafKeyUsage = leaf.getKeyUsage();
+            if (leafKeyUsage == null || leafKeyUsage.length == 0 || !leafKeyUsage[0]) {
+                throw new CertificateException("mesh-tls: peer client leaf lacks digitalSignature KeyUsage");
+            }
+            List<String> eku = leaf.getExtendedKeyUsage();
+            if (eku == null || !eku.contains(OID_CLIENT_AUTH)) {
+                throw new CertificateException("mesh-tls: peer client leaf lacks clientAuth EKU");
+            }
+            String cn = commonName(leaf);
+            if (cn == null || !cn.toLowerCase(Locale.ROOT).startsWith("env-")) {
+                throw new CertificateException("mesh-tls: peer client leaf CN must start with env-");
             }
         }
     }

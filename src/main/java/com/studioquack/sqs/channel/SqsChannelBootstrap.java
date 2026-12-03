@@ -1455,8 +1455,16 @@ public class SqsChannelBootstrap {
         if (keys == null || keys.leaf() == null) {
             return null;
         }
+        String meshCaPem = meshPeerHttp == null ? null : meshPeerHttp.meshCaPem();
+        if ((meshCaPem == null || meshCaPem.isBlank()) && lastHandshake != null) {
+            meshCaPem = lastHandshake.meshCaCertPem();
+        }
+        if (meshCaPem == null || meshCaPem.isBlank()) {
+            log.warn("channel/overlay: mesh CA not installed — deferring peer listener start");
+            return null;
+        }
         try {
-            return MeshTls.serverContext(keys, null);
+            return MeshTls.serverContext(keys, MeshTls.meshClientTrust(meshCaPem));
         } catch (Exception ex) {
             log.warn("channel/overlay: peer listener SSLContext failed ({})", ex.toString());
             return null;
