@@ -8,6 +8,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
 /**
@@ -25,6 +26,16 @@ public final class CliRunner {
         public boolean ok() {
             return exitCode == 0 && !timedOut;
         }
+    }
+
+    /** Streaming consumer for a child process's stdout when buffering in memory is undesirable. */
+    @FunctionalInterface
+    public interface StdoutConsumer {
+        void accept(InputStream stdout) throws IOException;
+    }
+
+    /** Result of a streaming CLI invocation, pairing process status with any consumer failure. */
+    public record StreamResult(Result result, Throwable stdoutError) {
     }
 
     /** Runs {@code argv} with the given deadline, inheriting no stdin. */
@@ -121,6 +132,106 @@ public final class CliRunner {
         ContainerEnv.deleteQuietly(launched.envFile);
         long ms = (System.nanoTime() - start) / 1_000_000L;
         return new Result(exit, out, err, timedOut, ms);
+    }
+
+    /**
+     * Runs {@code argv}, streaming stdout directly into {@code stdoutConsumer} instead of buffering
+     * it in memory. Captures bounded stderr, enforces {@code timeout}, and forcibly stops the child
+     * if {@code stdoutConsumer} throws so a rejected stream cannot outlive its caller.
+     */
+    public static StreamResult runWithStdoutConsumer(List<String> argv, Duration timeout,
+                                                     int stderrCap,
+                                                     java.util.Map<String, String> containerEnv,
+                                                     StdoutConsumer stdoutConsumer) {
+        long start = System.nanoTime();
+        Launched launched = launch(argv, containerEnv);
+        if (launched.failure != null) {
+            long ms = (System.nanoTime() - start) / 1_000_000L;
+            return new StreamResult(new Result(-1, "", launched.failure, false, ms), null);
+        }
+        ProcessBuilder pb = launched.builder;
+        Process proc;
+        try {
+            proc = pb.start();
+        } catch (IOException e) {
+            ContainerEnv.deleteQuietly(launched.envFile);
+            long ms = (System.nanoTime() - start) / 1_000_000L;
+            return new StreamResult(new Result(-1, "", "spawn failed: " + e.getMessage(), false, ms), null);
+        }
+
+        try {
+            proc.getOutputStream().close();
+        } catch (IOException ignore) {
+            // best-effort
+        }
+
+        ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+        Thread errPump = pump(proc.getErrorStream(), errBuf, stderrCap);
+        AtomicReference<Throwable> stdoutError = new AtomicReference<>();
+        Thread outPump = new Thread(() -> {
+            try (InputStream stdout = proc.getInputStream()) {
+                if (stdoutConsumer != null) {
+                    stdoutConsumer.accept(stdout);
+                } else {
+                    stdout.transferTo(java.io.OutputStream.nullOutputStream());
+                }
+            } catch (Throwable t) {
+                stdoutError.compareAndSet(null, t);
+                // Stop the child immediately so a rejected stream does not wait for timeout.
+                proc.destroyForcibly();
+            }
+        }, "cli-stdout-stream");
+        outPump.setDaemon(true);
+        outPump.start();
+
+        boolean finished;
+        try {
+            finished = timeout == null || timeout.isZero() || timeout.isNegative()
+                    ? await(proc)
+                    : proc.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            proc.destroyForcibly();
+            joinQuietly(outPump, 5_000);
+            ContainerEnv.deleteQuietly(launched.envFile);
+            long ms = (System.nanoTime() - start) / 1_000_000L;
+            return new StreamResult(new Result(-1, "", drain(errPump, errBuf), false, ms), stdoutError.get());
+        }
+
+        boolean timedOut = false;
+        int exit;
+        if (!finished) {
+            timedOut = true;
+            proc.destroyForcibly();
+            try {
+                proc.waitFor(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            exit = -1;
+            joinQuietly(outPump, 5_000);
+        } else {
+            exit = proc.exitValue();
+            // Wait for the consumer to finish draining buffered pipe bytes after normal process exit.
+            joinQuietly(outPump, 0);
+        }
+
+        String err = drain(errPump, errBuf);
+        ContainerEnv.deleteQuietly(launched.envFile);
+        long ms = (System.nanoTime() - start) / 1_000_000L;
+        return new StreamResult(new Result(exit, "", err, timedOut, ms), stdoutError.get());
+    }
+
+    private static void joinQuietly(Thread t, long timeoutMs) {
+        try {
+            if (timeoutMs > 0) {
+                t.join(timeoutMs);
+            } else {
+                t.join();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /**

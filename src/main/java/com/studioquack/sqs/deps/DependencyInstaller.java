@@ -9,6 +9,7 @@ import com.studioquack.sqs.sandbox.oci.SandboxHostBudget;
 import com.studioquack.sqs.sandbox.oci.SandboxNetworkEnsure;
 import com.studioquack.sqs.sandbox.oci.SandboxNetworks;
 import com.studioquack.sqs.sandbox.oci.SeccompProfile;
+import com.studioquack.sqs.sandbox.oci.ShExec;
 import com.studioquack.sqs.sandbox.runtime.CliRunner;
 import com.studioquack.sqs.sandbox.runtime.ContainerEnv;
 import com.studioquack.sqs.sandbox.runtime.ContainerRuntime;
@@ -47,6 +48,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -66,6 +68,15 @@ public class DependencyInstaller {
 
     /** Bounded failure-message budget (last N chars of stderr) so a chatty build can't bloat the row. */
     private static final int MAX_MESSAGE_CHARS = 4_096;
+
+    /** Container env variable carrying the validated package spec via mode-0600 {@code --env-file}. */
+    static final String CONTAINER_DEP_SPEC_ENV = "SQ_DEP_SPEC";
+
+    /** Size cap (MiB) for the in-container {@code /tmp} tmpfs scratch mount. */
+    private static final int INSTALL_TMP_MB = 256;
+
+    /** Maximum extracted archive bytes accepted from an install container (2 GiB hard ceiling). */
+    private static final long MAX_STAGE_EXTRACT_BYTES = 2L * 1024 * 1024 * 1024;
 
     /**
      * Anchored, so it rejects a leading {@code -} (option injection), path separators, whitespace and
@@ -117,7 +128,7 @@ public class DependencyInstaller {
                                DependencyStatusReporter reporter,
                                Environment environment,
                                ContainerRuntime containerRuntime) {
-        this(holder, reporter, DepsConfig.fromEnvironment(environment), DependencyInstaller::runCli,
+        this(holder, reporter, DepsConfig.fromEnvironment(environment), null,
                 defaultExecutor(DepsConfig.fromEnvironment(environment).maxParallel()), containerRuntime, true);
         int memory = environment.getProperty("sqs.deps.install-memory-mb", Integer.class, 2048);
         double cpus = environment.getProperty("sqs.deps.install-cpus", Double.class, 2.0);
@@ -132,10 +143,6 @@ public class DependencyInstaller {
     @Autowired(required = false)
     void setEgressManager(@Nullable SandboxEgressManager egressManager) {
         this.egressManager = egressManager;
-    }
-
-    private static CliRunner.Result runCli(List<String> argv, Duration timeout, Map<String, String> env) {
-        return CliRunner.run(argv, null, timeout, 256 * 1024, 256 * 1024, env);
     }
 
     /** Test constructor (host-pip mode: no container runtime). */
@@ -503,8 +510,21 @@ public class DependencyInstaller {
     /* ------------------------------------------------------------------ */
 
     private void installPython(DependencyEntry entry, String key, String name, String version) {
+        installInContainer(entry, key, name, version, true);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* JavaScript / TypeScript (npm)                                      */
+    /* ------------------------------------------------------------------ */
+
+    private void installNode(DependencyEntry entry, String key, String name, String version) {
+        installInContainer(entry, key, name, version, false);
+    }
+
+    private void installInContainer(DependencyEntry entry, String key, String name, String version, boolean python) {
         Path depsRoot = config.targetRoot();
-        Path target = depsRoot.resolve("python");
+        String bucket = python ? "python" : "node";
+        Path target = depsRoot.resolve(bucket);
         try {
             Files.createDirectories(target);
         } catch (IOException e) {
@@ -524,28 +544,51 @@ public class DependencyInstaller {
         try {
             stageDir = createStagingDir(depsRoot);
             String cname = registerContainerName(key);
-            Map<String, String> env = installEnv(true);
-            List<String> argv = buildContainerPipArgv(containerRuntime.cli(), imageFor(SandboxLanguage.PYTHON),
-                    stageDir.toString(), name, version, cname, env);
-            log.info("deps: installing python name={} version={} mode=container", name,
+            String packageSpec = spec(name, version, python ? "==" : "@");
+            Map<String, String> env = installEnv(packageSpec);
+            List<String> argv = python
+                    ? buildContainerPipArgv(containerRuntime.cli(), imageFor(SandboxLanguage.PYTHON),
+                            version == null || version.isEmpty(), cname, env)
+                    : buildContainerNpmArgv(containerRuntime.cli(), imageFor(SandboxLanguage.JAVASCRIPT),
+                            cname, env);
+            log.info("deps: installing {} name={} version={} mode=container", bucket, name,
                     version.isEmpty() ? "latest" : version);
-            CliRunner.Result result;
+            StageRunResult run = null;
             try {
-                result = runner.run(argv, config.installTimeout(), env);
+                run = executeStageInstall(argv, config.installTimeout(), env, stageDir);
             } finally {
-                inFlightContainer.remove(key);
+                boolean timedOut = run != null && run.cliResult() != null && run.cliResult().timedOut();
+                boolean extractFailed = run != null && run.extractError() != null;
+                if (runner == null && (timedOut || extractFailed)) {
+                    cancelInFlight(key, timedOut ? "install timed out" : "staged archive rejected");
+                } else {
+                    inFlightContainer.remove(key);
+                }
             }
+            if (run.extractError() != null) {
+                log.warn("deps: staged {} archive rejected name={}: {}", bucket, name, run.extractError().toString());
+                reporter.report(entry, STATE_FAILED, null, null, null,
+                        "staged dependency rejected: " + run.extractError().getMessage());
+                return;
+            }
+            CliRunner.Result result = run.cliResult();
             if (result != null && result.ok()) {
+                if (run.archiveChecked() && !run.sawArchive()) {
+                    log.warn("deps: staged {} install produced no archive name={}", bucket, name);
+                    reporter.report(entry, STATE_FAILED, null, null, null,
+                            "staged dependency rejected: install container produced no package archive");
+                    return;
+                }
                 try {
-                    validateAndMergeStagedInstall(stageDir, target, name, true);
+                    validateAndMergeStagedInstall(stageDir, target, name, python);
                 } catch (IOException e) {
-                    log.warn("deps: staged python install rejected name={}: {}", name, e.toString());
+                    log.warn("deps: staged {} install rejected name={}: {}", bucket, name, e.toString());
                     reporter.report(entry, STATE_FAILED, null, null, null,
                             "staged dependency rejected: " + e.getMessage());
                     return;
                 }
             }
-            finishInstall(entry, key, name, version, target, result, /* python */ true);
+            finishInstall(entry, key, name, version, target, result, python);
         } catch (IOException e) {
             reporter.report(entry, STATE_FAILED, null, null, null,
                     "could not prepare dep staging dir: " + e.getMessage());
@@ -554,60 +597,27 @@ public class DependencyInstaller {
         }
     }
 
-    /* ------------------------------------------------------------------ */
-    /* JavaScript / TypeScript (npm)                                      */
-    /* ------------------------------------------------------------------ */
+    private StageRunResult executeStageInstall(List<String> argv, Duration timeout,
+                                               Map<String, String> env, Path stageDir) {
+        if (runner != null) {
+            return new StageRunResult(runner.run(argv, timeout, env), false, false, null);
+        }
+        return runContainerToStageDir(argv, timeout, env, stageDir);
+    }
 
-    private void installNode(DependencyEntry entry, String key, String name, String version) {
-        Path depsRoot = config.targetRoot();
-        Path target = depsRoot.resolve("node");
-        try {
-            Files.createDirectories(target);
-        } catch (IOException e) {
-            reporter.report(entry, STATE_FAILED, null, null, null,
-                    "could not create dep target dir: " + e.getMessage());
-            return;
+    StageRunResult runContainerToStageDir(List<String> argv, Duration timeout,
+                                          Map<String, String> env, Path stageDir) {
+        AtomicReference<SafeTarExtractor.Summary> summary = new AtomicReference<>();
+        CliRunner.StreamResult streamed = CliRunner.runWithStdoutConsumer(
+                argv, timeout, 256 * 1024, env,
+                stdout -> summary.set(SafeTarExtractor.extract(stdout, stageDir, extractLimits())));
+        Throwable err = streamed.stdoutError();
+        IOException extractErr = null;
+        if (err != null) {
+            extractErr = err instanceof IOException io ? io : new IOException(err.getMessage(), err);
         }
-        if (!containerInstallAvailable()) {
-            reporter.report(entry, STATE_FAILED, null, null, null,
-                    "dependency installation requires the container runtime");
-            return;
-        }
-        if (!ensureInstallNetwork(entry)) {
-            return;
-        }
-        Path stageDir = null;
-        try {
-            stageDir = createStagingDir(depsRoot);
-            String cname = registerContainerName(key);
-            Map<String, String> env = installEnv(false);
-            List<String> argv = buildContainerNpmArgv(containerRuntime.cli(), imageFor(SandboxLanguage.JAVASCRIPT),
-                    stageDir.toString(), name, version, cname, env);
-            log.info("deps: installing node name={} version={} mode=container", name,
-                    version.isEmpty() ? "latest" : version);
-            CliRunner.Result result;
-            try {
-                result = runner.run(argv, config.installTimeout(), env);
-            } finally {
-                inFlightContainer.remove(key);
-            }
-            if (result != null && result.ok()) {
-                try {
-                    validateAndMergeStagedInstall(stageDir, target, name, false);
-                } catch (IOException e) {
-                    log.warn("deps: staged node install rejected name={}: {}", name, e.toString());
-                    reporter.report(entry, STATE_FAILED, null, null, null,
-                            "staged dependency rejected: " + e.getMessage());
-                    return;
-                }
-            }
-            finishInstall(entry, key, name, version, target, result, /* python */ false);
-        } catch (IOException e) {
-            reporter.report(entry, STATE_FAILED, null, null, null,
-                    "could not prepare dep staging dir: " + e.getMessage());
-        } finally {
-            deleteTreeNoFollow(stageDir);
-        }
+        SafeTarExtractor.Summary s = summary.get();
+        return new StageRunResult(streamed.result(), true, s != null && s.sawArchive(), extractErr);
     }
 
     /* ------------------------------------------------------------------ */
@@ -638,17 +648,24 @@ public class DependencyInstaller {
     }
 
     /**
-     * HOME stays {@code /tmp} so pip/npm caches do not land in the image's home. Not
-     * {@code — read-only} and not {@code — user}: the {@code /target} bind must be writable by the
-     * image's default user.
+     * HOME stays {@code /tmp} so package-manager metadata never touches the read-only rootfs, and
+     * {@code SQ_DEP_SPEC} carries the validated package spec via a mode-0600 {@code --env-file}.
      */
-    private Map<String, String> installEnv(boolean pipCache) {
+    static Map<String, String> installEnv(String packageSpec) {
         Map<String, String> env = new LinkedHashMap<>();
         env.put("HOME", "/tmp");
-        if (pipCache) {
-            env.put("PIP_CACHE_DIR", "/tmp/.pipcache");
-        }
+        env.put(CONTAINER_DEP_SPEC_ENV, packageSpec);
         return env;
+    }
+
+    int workTmpfsMb() {
+        return Math.max(256, installMemoryMb - 512);
+    }
+
+    private SafeTarExtractor.Limits extractLimits() {
+        long maxTotal = Math.min(MAX_STAGE_EXTRACT_BYTES, Math.max(512L, workTmpfsMb()) * 1024L * 1024L);
+        return new SafeTarExtractor.Limits(
+                SafeTarExtractor.DEFAULT_MAX_ENTRIES, maxTotal, SafeTarExtractor.DEFAULT_MAX_ENTRY_BYTES);
     }
 
     private boolean ensureInstallNetwork(DependencyEntry entry) {
@@ -666,9 +683,8 @@ public class DependencyInstaller {
     }
 
     /**
-     * Hardened {@code podman run} on {@code sqs-build} (not the default bridge).
-     * Caps match the job sandbox shape: cap-drop, no-new-privileges, seccomp under
-     * the same required/optional policy, pids, memory with swap disabled, cpus.
+     * Hardened {@code podman run} on {@code sqs-build} with no host bind mounts. The container runs
+     * as uid 65534 with a read-only rootfs and writes only to its in-container tmpfs scratch mounts.
      */
     private void appendInstallHardening(List<String> argv, Map<String, String> env) {
         argv.add("--network");
@@ -685,7 +701,9 @@ public class DependencyInstaller {
         argv.add("65534:65534");
         argv.add("--read-only");
         argv.add("--tmpfs");
-        argv.add("/tmp:rw,noexec,nosuid,size=256m");
+        argv.add("/tmp:rw,noexec,nosuid,nodev,size=" + INSTALL_TMP_MB + "m,mode=1777");
+        argv.add("--tmpfs");
+        argv.add("/work:rw,noexec,nosuid,nodev,size=" + workTmpfsMb() + "m,mode=1777");
         boolean seccompRequired = containerRuntime != null && containerRuntime.isolationEnforced();
         String seccomp = SeccompProfile.profilePath(seccompRequired);
         if (seccomp != null && !seccomp.isBlank()) {
@@ -713,49 +731,53 @@ public class DependencyInstaller {
                     : Double.toString(installCpus));
         }
         ContainerEnv.appendNameOnly(argv, env);
+        // Bypass image ENTRYPOINT so a custom image cannot hijack execution or write to stdout.
+        argv.add("--entrypoint");
+        argv.add("");
     }
 
     /**
-     * Pip inside the sandbox image. The spec stays after {@code --} so a hostile
-     * name cannot be read as a pip option.
+     * Installs into the same tmpfs mount as {@code TMPDIR} so pip renames in-place as uid 65534,
+     * sends tool diagnostics to stderr, and streams the resulting tree as a tar archive on stdout.
      */
-    List<String> buildContainerPipArgv(String cli, String image, String targetHostDir,
-                                       String name, String version, String containerName,
-                                       Map<String, String> env) {
-        List<String> argv = new ArrayList<>();
-        argv.add(cli);
-        argv.add("run");
-        argv.add("--rm");
-        argv.add("--name");
-        argv.add(containerName);
-        appendInstallHardening(argv, env);
-        argv.add("-v");
-        argv.add(targetHostDir + ":/target:rw,nosuid,nodev");
-        argv.add(image);
-        argv.add("python");
-        argv.add("-m");
-        argv.add("pip");
-        argv.add("install");
-        argv.add("--no-input");
-        argv.add("--disable-pip-version-check");
-        argv.add("--no-warn-script-location");
-        argv.add("--prefer-binary");
-        argv.add("--only-binary");
-        argv.add(":all:");
-        argv.add("--target");
-        argv.add("/target");
-        if (version == null || version.isEmpty()) {
-            argv.add("--upgrade");
+    static String containerPipScript(boolean upgrade) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("set -eu\n");
+        sb.append("mkdir -p /work/tmp /work/target\n");
+        sb.append("TMPDIR=/work/tmp python -m pip install --no-input --disable-pip-version-check ")
+                .append("--no-warn-script-location --no-cache-dir --prefer-binary --only-binary :all: ")
+                .append("--target /work/target ");
+        if (upgrade) {
+            sb.append("--upgrade ");
         }
-        argv.add("--");
-        argv.add(spec(name, version, "=="));
-        return argv;
+        sb.append("-- \"$").append(CONTAINER_DEP_SPEC_ENV).append("\" </dev/null 1>&2\n");
+        sb.append("rm -rf /work/tmp\n");
+        sb.append("exec tar -C /work/target -cf - .\n");
+        return sb.toString();
     }
 
-    /** npm inside the sandbox image. The spec stays after {@code --}. */
-    List<String> buildContainerNpmArgv(String cli, String image, String targetHostDir,
-                                       String name, String version, String containerName,
-                                       Map<String, String> env) {
+    /**
+     * Installs into an in-container tmpfs prefix owned by uid 65534, sends npm diagnostics to
+     * stderr, and streams the resulting tree as a tar archive on stdout.
+     */
+    static String containerNpmScript() {
+        return String.join("\n",
+                "set -eu",
+                "mkdir -p /work/tmp /work/target",
+                "TMPDIR=/work/tmp npm install --ignore-scripts --prefix /work/target "
+                        + "--cache /work/tmp/.npm --no-audit --no-fund --save=false "
+                        + "-- \"$" + CONTAINER_DEP_SPEC_ENV + "\" </dev/null 1>&2",
+                "rm -rf /work/tmp",
+                "exec tar -C /work/target -cf - .",
+                "");
+    }
+
+    /**
+     * Pip inside the sandbox image. The validated spec stays in {@code SQ_DEP_SPEC} after {@code --}
+     * and the container receives no host bind mount.
+     */
+    List<String> buildContainerPipArgv(String cli, String image, boolean upgrade,
+                                       String containerName, Map<String, String> env) {
         List<String> argv = new ArrayList<>();
         argv.add(cli);
         argv.add("run");
@@ -763,31 +785,43 @@ public class DependencyInstaller {
         argv.add("--name");
         argv.add(containerName);
         appendInstallHardening(argv, env);
-        argv.add("-v");
-        argv.add(targetHostDir + ":/target:rw,nosuid,nodev");
         argv.add(image);
-        argv.add("npm");
-        argv.add("install");
-        argv.add("--ignore-scripts");
-        argv.add("--prefix");
-        argv.add("/target");
-        argv.add("--no-audit");
-        argv.add("--no-fund");
-        argv.add("--save=false");
-        argv.add("--");
-        argv.add(spec(name, version, "@"));
+        argv.add("sh");
+        argv.add("-c");
+        argv.add(ShExec.plantAndExec(containerPipScript(upgrade), "sq_dep_pip"));
         return argv;
     }
 
-    /** Force-kill an in-flight install container for a removed (cancelled) dep key. Best-effort. */
+    /** npm inside the sandbox image. The validated spec stays in {@code SQ_DEP_SPEC} after {@code --}. */
+    List<String> buildContainerNpmArgv(String cli, String image,
+                                       String containerName, Map<String, String> env) {
+        List<String> argv = new ArrayList<>();
+        argv.add(cli);
+        argv.add("run");
+        argv.add("--rm");
+        argv.add("--name");
+        argv.add(containerName);
+        appendInstallHardening(argv, env);
+        argv.add(image);
+        argv.add("sh");
+        argv.add("-c");
+        argv.add(ShExec.plantAndExec(containerNpmScript(), "sq_dep_npm"));
+        return argv;
+    }
+
+    /** Force-kill an in-flight install container for a removed/aborted dep key. Best-effort. */
     private void cancelInFlight(String key) {
+        cancelInFlight(key, "dep removed from manifest");
+    }
+
+    private void cancelInFlight(String key, String reason) {
         String cname = inFlightContainer.remove(key);
         if (cname == null || !containerInstallAvailable()) {
             return;
         }
         try {
             CliRunner.run(List.of(containerRuntime.cli(), "rm", "-f", cname), Duration.ofSeconds(15));
-            log.info("deps: cancelled in-flight install container={} (dep removed from manifest)", cname);
+            log.info("deps: cancelled in-flight install container={} ({})", cname, reason);
         } catch (Exception e) {
             log.debug("deps: cancel of {} failed (non-fatal): {}", cname, e.getMessage());
         }
@@ -817,6 +851,9 @@ public class DependencyInstaller {
         }
         // Success — resolve the concrete version + a content digest for the row.
         String resolved = parseInstalledVersion(result.stdout(), name);
+        if (resolved == null || resolved.isBlank()) {
+            resolved = parseInstalledVersion(result.stderr(), name);
+        }
         Installed info = python ? resolveInstalledPython(target, name) : null;
         if (info != null && info.version() != null && !info.version().isBlank()) {
             resolved = info.version();
@@ -848,7 +885,8 @@ public class DependencyInstaller {
         Files.createDirectories(depsRoot);
         Path stageDir = Files.createTempDirectory(depsRoot, ".stage-");
         try {
-            Files.setPosixFilePermissions(stageDir, PosixFilePermissions.fromString("rwxr-xr-x"));
+            // Restrict staging to the daemon user; containers never mount this directory.
+            Files.setPosixFilePermissions(stageDir, PosixFilePermissions.fromString("rwx------"));
         } catch (UnsupportedOperationException | IOException ignore) {
             // Non-POSIX or restricted filesystem: default permissions apply.
         }
@@ -1347,6 +1385,11 @@ public class DependencyInstaller {
     @FunctionalInterface
     interface InstallRunner {
         CliRunner.Result run(List<String> argv, Duration timeout, Map<String, String> processEnv);
+    }
+
+    /** Outcome of running an install container and streaming its stdout archive into {@code stageDir}. */
+    record StageRunResult(CliRunner.Result cliResult, boolean archiveChecked, boolean sawArchive,
+                          IOException extractError) {
     }
 
     /** Resolved install metadata (version + content digest + size). */

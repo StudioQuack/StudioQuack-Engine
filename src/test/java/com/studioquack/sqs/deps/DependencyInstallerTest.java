@@ -369,11 +369,11 @@ class DependencyInstallerTest {
     }
 
     @Test
-    void containerPipArgv_isHardenedOnTheBuildNetwork_andPinsTheSpec() throws Exception {
+    void containerPipArgv_isHardenedOnTheBuildNetwork_withNoHostBindMount() throws Exception {
         DependencyInstaller installer = hardenedInstaller();
-        java.util.Map<String, String> env = java.util.Map.of("HOME", "/tmp", "PIP_CACHE_DIR", "/tmp/.pipcache");
+        java.util.Map<String, String> env = DependencyInstaller.installEnv("requests==2.31.0");
         List<String> argv = installer.buildContainerPipArgv("podman", "python:3.12-slim",
-                "/tmp/deps/python", "requests", "2.31.0", "sq-dep", env);
+                false, "sq-dep", env);
         assertEquals("podman", argv.get(0));
         assertTrue(pair(argv, "--network", "sqs-build") >= 0, argv.toString());
         assertFalse(argv.contains("bridge"));
@@ -384,19 +384,26 @@ class DependencyInstallerTest {
         assertTrue(pair(argv, "--memory-swap", "2048m") >= 0);
         assertTrue(pair(argv, "--cpus", "2") >= 0);
         assertTrue(pair(argv, "-e", "HOME") >= 0);
-        assertTrue(pair(argv, "-e", "PIP_CACHE_DIR") >= 0);
-        assertFalse(argv.stream().anyMatch(a -> a.contains("/tmp/.pipcache") || "HOME=/tmp".equals(a)));
-        assertTrue(argv.contains("/tmp/deps/python:/target:rw,nosuid,nodev"));
+        assertTrue(pair(argv, "-e", DependencyInstaller.CONTAINER_DEP_SPEC_ENV) >= 0);
+        assertFalse(argv.stream().anyMatch(a -> a.contains("requests==2.31.0") || "HOME=/tmp".equals(a)));
+        // No host bind mount is attached to the install container.
+        assertFalse(argv.contains("-v"));
         assertTrue(pair(argv, "--user", "65534:65534") >= 0);
-        assertTrue(argv.contains("--only-binary"));
-        assertTrue(argv.contains(":all:"));
-        int dashIdx = argv.indexOf("--");
-        assertEquals("requests==2.31.0", argv.get(argv.size() - 1));
-        assertEquals(argv.size() - 1, dashIdx + 1);
-        assertFalse(argv.contains("--upgrade"));
         assertTrue(argv.contains("--read-only"));
-        assertTrue(pair(argv, "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m") >= 0);
-        assertTrue(pair(argv, "--user", "65534:65534") >= 0);
+        assertTrue(pair(argv, "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=256m,mode=1777") >= 0);
+        assertTrue(pair(argv, "--tmpfs", "/work:rw,noexec,nosuid,nodev,size=1536m,mode=1777") >= 0);
+        assertTrue(pair(argv, "--entrypoint", "") >= 0);
+        // Argv stays free of double quotes so Windows CreateProcess quoting cannot shatter sh -c.
+        assertFalse(argv.stream().anyMatch(a -> a.contains("\"")), argv.toString());
+
+        String script = DependencyInstaller.containerPipScript(false);
+        assertTrue(script.contains("TMPDIR=/work/tmp"));
+        assertTrue(script.contains("--only-binary :all:"));
+        assertTrue(script.contains("--no-cache-dir"));
+        assertTrue(script.contains("--target /work/target"));
+        assertTrue(script.contains("-- \"$SQ_DEP_SPEC\" </dev/null 1>&2"));
+        assertTrue(script.contains("exec tar -C /work/target -cf - ."));
+        assertFalse(script.contains("--upgrade"));
     }
 
     @Test
@@ -431,23 +438,84 @@ class DependencyInstallerTest {
     }
 
     @Test
-    void containerPipArgv_latestAddsUpgrade() throws Exception {
-        List<String> argv = hardenedInstaller().buildContainerPipArgv("podman", "python:3.12-slim",
-                "/tmp/deps/python", "requests", "", "sq-dep", java.util.Map.of("HOME", "/tmp"));
-        assertTrue(argv.contains("--upgrade"));
-        assertEquals("requests", argv.get(argv.size() - 1));
+    void containerPipScript_latestAddsUpgrade() {
+        String script = DependencyInstaller.containerPipScript(true);
+        assertTrue(script.contains("--upgrade"));
+        assertTrue(script.contains("-- \"$SQ_DEP_SPEC\""));
     }
 
     @Test
-    void containerNpmArgv_usesPrefixAndBuildNetwork() throws Exception {
+    void containerNpmArgv_usesTmpfsPrefixAndBuildNetwork() {
+        java.util.Map<String, String> env = DependencyInstaller.installEnv("lodash@4.17.21");
         List<String> argv = hardenedInstaller().buildContainerNpmArgv("podman", "node:22-slim",
-                "/tmp/deps/node", "lodash", "4.17.21", "sq-dep", java.util.Map.of("HOME", "/tmp"));
+                "sq-dep", env);
         assertTrue(pair(argv, "--network", "sqs-build") >= 0);
-        assertTrue(argv.contains("--prefix"));
-        assertTrue(argv.contains("--ignore-scripts"));
-        assertTrue(argv.contains("/tmp/deps/node:/target:rw,nosuid,nodev"));
-        assertEquals("lodash@4.17.21", argv.get(argv.size() - 1));
+        assertTrue(pair(argv, "--user", "65534:65534") >= 0);
+        assertTrue(argv.contains("--read-only"));
+        assertFalse(argv.contains("-v"));
+        assertTrue(pair(argv, "--tmpfs", "/work:rw,noexec,nosuid,nodev,size=1536m,mode=1777") >= 0);
+        assertTrue(pair(argv, "-e", DependencyInstaller.CONTAINER_DEP_SPEC_ENV) >= 0);
+        assertFalse(argv.stream().anyMatch(a -> a.contains("lodash@4.17.21")));
         assertFalse(argv.contains("bridge"));
+        assertFalse(argv.stream().anyMatch(a -> a.contains("\"")), argv.toString());
+
+        String script = DependencyInstaller.containerNpmScript();
+        assertTrue(script.contains("--prefix /work/target"));
+        assertTrue(script.contains("--ignore-scripts"));
+        assertTrue(script.contains("--cache /work/tmp/.npm"));
+        assertTrue(script.contains("-- \"$SQ_DEP_SPEC\" </dev/null 1>&2"));
+        assertTrue(script.contains("exec tar -C /work/target -cf - ."));
+    }
+
+    @Test
+    void pythonInstallSuccess_resolvesVersionFromStderrWhenStdoutCarriesTar() throws Exception {
+        AtomicReference<String> installedVersion = new AtomicReference<>();
+        DependencyStatusReporter reporter = mock(DependencyStatusReporter.class);
+        when(reporter.report(any(), anyString(), any(), any(), any(), any())).thenAnswer(inv -> {
+            if ("installed".equals(inv.getArgument(1))) {
+                installedVersion.set(inv.getArgument(2));
+            }
+            return true;
+        });
+        InstallRunner runner = (argv, timeout, env) ->
+                new CliRunner.Result(0, "", "Successfully installed httpx-0.27.2\n", false, 8);
+        ExecutorService exec = Executors.newSingleThreadExecutor();
+        DependencyInstaller installer = new DependencyInstaller(
+                new DependencyManifestHolder(), reporter, config(EgressPolicy.OPEN, "npm"), runner, exec,
+                containerRuntime());
+
+        reconcileAndAwait(installer, exec, dep("python", "httpx", ""));
+
+        assertEquals("0.27.2", installedVersion.get());
+    }
+
+    @Test
+    void streamingExtraction_extractsRealTarFromChildProcess_andRejectsCorruptStream() throws Exception {
+        if (System.getProperty("os.name", "").toLowerCase().contains("win")) {
+            return;
+        }
+        // Build a tiny source dir and stream it via the host's real tar through runContainerToStageDir.
+        Path src = tmp.resolve("tar-src");
+        Files.createDirectories(src.resolve("node_modules/demo"));
+        Files.writeString(src.resolve("node_modules/demo/package.json"), "{\"name\":\"demo\",\"version\":\"1.0.0\"}");
+        Path stage = tmp.resolve("tar-stage");
+
+        DependencyInstaller installer = hardenedInstaller();
+        DependencyInstaller.StageRunResult okRun = installer.runContainerToStageDir(
+                List.of("tar", "-C", src.toString(), "-cf", "-", "."),
+                Duration.ofSeconds(15), java.util.Map.of(), stage);
+        assertNull(okRun.extractError());
+        assertTrue(okRun.cliResult().ok(), okRun.cliResult().stderr());
+        assertTrue(okRun.sawArchive());
+        assertEquals("{\"name\":\"demo\",\"version\":\"1.0.0\"}",
+                Files.readString(stage.resolve("node_modules/demo/package.json")));
+
+        // Corrupt stdout must fail closed with an extract error.
+        Path badStage = tmp.resolve("bad-stage");
+        DependencyInstaller.StageRunResult badRun = installer.runContainerToStageDir(
+                List.of("sh", "-c", "printf 'not-a-tar-archive'"),
+                Duration.ofSeconds(15), java.util.Map.of(), badStage);
+        assertNotNull(badRun.extractError());
     }
 
     @Test
