@@ -14,10 +14,12 @@ import threading
 import time
 
 SOCKET_PATH = os.environ.get("SQ_HELPER_SOCKET", "")
+PEER_UID_RAW = os.environ.get("SQ_HELPER_PEER_UID", "").strip()
 PREFIX = "/v1/helper/"
 # No wait limit on a relayed request: an LLM generation or a parked studioquack.execute may take
 # hours.
 BROKER_VERSION = "3"
+_ALLOWED_PEER_UID = None
 # Chunk the base64 body so no frame ever nears the pipe capacity, like the small log frames.
 FRAME_BODY_SAFE = 16384  # base64 chars per frame -> each wire frame stays ~17 KiB
 MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB ceiling matching daemon JSON body bounds
@@ -262,8 +264,20 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 
+def _resolve_allowed_uid():
+    """Return the sole peer uid permitted on SO_PEERCRED, or None when invalid."""
+    if not PEER_UID_RAW:
+        return os.getuid()
+    if not all("0" <= c <= "9" for c in PEER_UID_RAW):
+        return None
+    uid = int(PEER_UID_RAW)
+    if uid < 0 or uid > 0xFFFFFFFF:
+        return None
+    return uid
+
+
 def _peer_allowed(conn):
-    """Refuse a peer whose uid is not this process."""
+    """Refuse a peer whose uid does not match the permitted workload uid."""
     try:
         opt = socket.SO_PEERCRED
     except AttributeError:
@@ -271,15 +285,24 @@ def _peer_allowed(conn):
     try:
         raw = conn.getsockopt(socket.SOL_SOCKET, opt, struct.calcsize("3i"))
         _pid, uid, _gid = struct.unpack("3i", raw)
-    except (AttributeError, OSError, struct.error):
-        return True
-    return uid == os.getuid()
+    except (OSError, struct.error):
+        return False
+    return _ALLOWED_PEER_UID is not None and uid == _ALLOWED_PEER_UID
 
 
 def main():
+    global _ALLOWED_PEER_UID
     if not SOCKET_PATH:
         _log("SQ_HELPER_SOCKET is not set")
         return 2
+    allowed_uid = _resolve_allowed_uid()
+    if allowed_uid is None:
+        _log("SQ_HELPER_PEER_UID is invalid")
+        return 2
+    _ALLOWED_PEER_UID = allowed_uid
+    same_uid = (allowed_uid == os.getuid())
+    socket_mode = 0o600 if same_uid else 0o660
+    bind_umask = 0o177 if same_uid else 0o117
     try:
         if stat.S_ISSOCK(os.lstat(SOCKET_PATH).st_mode):
             os.unlink(SOCKET_PATH)
@@ -287,10 +310,10 @@ def main():
             raise RuntimeError("socket path is not a socket")
     except FileNotFoundError:
         pass
-    old_umask = os.umask(0o077)
+    old_umask = os.umask(bind_umask)
     try:
         server = _Server(SOCKET_PATH, _Handler)
-        os.chmod(SOCKET_PATH, 0o600)
+        os.chmod(SOCKET_PATH, socket_mode)
     finally:
         os.umask(old_umask)
     # Version banner on stderr (never stdout): the daemon WARN-drains it, so the daemon log

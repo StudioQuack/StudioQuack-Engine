@@ -798,6 +798,9 @@ public class SqsChannelBootstrap {
             hs.setCrossEnvGrantStore(crossEnvGrantStore);
             hs.setCrossEnvAuthorizationClient(crossEnvAuthorizationClient == null
                     ? null : crossEnvAuthorizationClient.getIfAvailable());
+            if (meshPeerHttp != null) {
+                hs.setOnListenerCertRotated(meshPeerHttp::invalidateAll);
+            }
             this.handshakeClient = hs;
         } catch (Exception ex) {
             log.warn("channel/net: could not initialise the handshake client ({}); staying on "

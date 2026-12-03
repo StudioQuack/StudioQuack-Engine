@@ -45,17 +45,20 @@ public final class HelperBroker {
     public static List<String> launchArgv(String cli, String containerId) {
         return List.of(cli, "exec",
                 "-e", "SQ_HELPER_SOCKET",
+                "-e", "SQ_HELPER_PEER_UID",
                 "-i", containerId,
                 INTERPRETER, "-u", SCRIPT_PATH);
     }
 
     /**
      * Start the broker with {@code SQ_HELPER_SOCKET} in the podman child environment so {@code -e
-     * SQ_HELPER_SOCKET} resolves inside the container.
+     * SQ_HELPER_SOCKET} resolves inside the container. Clears {@code SQ_HELPER_PEER_UID} so an
+     * image environment variable cannot override the same-UID peer check.
      */
     public static ProcessBuilder launch(String cli, String containerId) {
         ProcessBuilder pb = new ProcessBuilder(launchArgv(cli, containerId));
         pb.environment().put("SQ_HELPER_SOCKET", SOCKET_PATH);
+        pb.environment().put("SQ_HELPER_PEER_UID", "");
         pb.redirectErrorStream(false);
         return pb;
     }

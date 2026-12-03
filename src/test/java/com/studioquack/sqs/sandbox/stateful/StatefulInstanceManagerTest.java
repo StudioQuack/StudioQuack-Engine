@@ -1089,4 +1089,89 @@ class StatefulInstanceManagerTest {
         org.mockito.Mockito.verify(egress, org.mockito.Mockito.never()).releaseContainerNetwork("10.89.1.1");
         assertEquals("10.89.1.1", oldInst.assignedBridgeIp(), "old instance pin must remain untouched");
     }
+
+    @Test
+    void statefulBrokerIdentityAndProcessBuilderPinWorkloadUidGidWithoutWorldWritableSocket() {
+        StatefulInstanceManager.WorkloadIdentity nonRoot =
+                StatefulInstanceManager.parseWorkloadIdentity("10001:10001\n");
+        assertNotNull(nonRoot);
+        assertEquals(10001, nonRoot.uid());
+        assertEquals(10001, nonRoot.gid());
+
+        StatefulInstanceManager.WorkloadIdentity root =
+                StatefulInstanceManager.parseWorkloadIdentity("0:0");
+        assertNotNull(root);
+        assertEquals(0, root.uid());
+        assertEquals(0, root.gid());
+
+        // Deny malformed workload uid:gid output (fail closed).
+        assertNull(StatefulInstanceManager.parseWorkloadIdentity(""));
+        assertNull(StatefulInstanceManager.parseWorkloadIdentity("-1:10001"));
+        assertNull(StatefulInstanceManager.parseWorkloadIdentity("sqnode:10001"));
+        assertNull(StatefulInstanceManager.parseWorkloadIdentity("10001:10001:0"));
+
+        ProcessBuilder pb = manager.statefulBrokerProcessBuilder("cid-123", nonRoot);
+        List<String> cmd = pb.command();
+        assertTrue(cmd.contains("--user") && cmd.contains("65533:10001"),
+                "broker must run as UID 65533 with workload GID: " + cmd);
+        assertTrue(cmd.contains("SQ_HELPER_PEER_UID"),
+                "broker exec must pass -e SQ_HELPER_PEER_UID: " + cmd);
+        assertEquals("10001", pb.environment().get("SQ_HELPER_PEER_UID"));
+        assertEquals(com.studioquack.sqs.sandbox.oci.HelperBroker.SOCKET_PATH,
+                pb.environment().get("SQ_HELPER_SOCKET"));
+
+        String plant = StatefulInstanceManager.statefulBrokerPlantScript();
+        assertTrue(plant.contains("/usr/local/lib/sq/sq_helper_broker.py"), plant);
+        assertTrue(plant.contains("chmod 0755"), plant);
+        assertTrue(plant.contains("[ ! -L " + com.studioquack.sqs.sandbox.oci.HelperBroker.SOCKET_PATH + " ]"),
+                "stale socket cleanup must never follow a symlink: " + plant);
+        assertFalse(plant.contains("0666"), "broker plant must never use 0666: " + plant);
+
+        // Warm/ephemeral broker launch must clear SQ_HELPER_PEER_UID so image ENV cannot override it.
+        ProcessBuilder ephemeral = com.studioquack.sqs.sandbox.oci.HelperBroker.launch("podman", "cid-warm");
+        assertTrue(ephemeral.command().contains("SQ_HELPER_PEER_UID"));
+        assertEquals("", ephemeral.environment().get("SQ_HELPER_PEER_UID"));
+    }
+
+    @Test
+    void plantHelperBrokerUsesRootForPlantAndFailsClosedWhenIdentityLookupFails() {
+        com.studioquack.sqs.sandbox.helperchan.HelperRequestRouter router =
+                org.mockito.Mockito.mock(com.studioquack.sqs.sandbox.helperchan.HelperRequestRouter.class);
+        StatefulInstanceManager brokerMgr = new StatefulInstanceManager(
+                cli, mapper, null, props, new OciImageBlobStore(props),
+                router, true, 1, StubSandboxEgressManager.enforced());
+
+        // Deny path: workload identity exec fails -> never plants, brokerReady stays false.
+        cli.responder = argv -> {
+            if (argv.size() > 1 && "exec".equals(argv.get(1)) && argv.contains("python3")) {
+                return new OciCli.Result(127, "", "python3: not found", false);
+            }
+            return respond(argv);
+        };
+        StatefulInstanceManager.StartResult denied = brokerMgr.start(
+                "env-1", "sq-local/sq-builtin-node-library:1.0.0", true,
+                StatefulCaps.uncapped(), "sq-builtin-node-library", null, null);
+        assertEquals(StatefulStatus.RUNNING, denied.status());
+        StatefulInstance inst = brokerMgr.byInstanceId("sq-builtin-node-library").orElseThrow();
+        assertFalse(inst.brokerReady(), "failed workload identity lookup must fail closed");
+        assertFalse(cli.calls.stream().anyMatch(a -> a.contains("--user") && a.contains("0:0")),
+                "must not run root plant after workload identity lookup fails");
+
+        // Plant step must pass --user 0:0 so non-root images (USER 10001) can install into /usr/local/lib/sq.
+        cli.calls.clear();
+        cli.responder = argv -> {
+            if (argv.size() > 1 && "exec".equals(argv.get(1)) && argv.contains("python3")) {
+                return new OciCli.Result(0, "10001:10001\n", "", false);
+            }
+            if (argv.size() > 1 && "exec".equals(argv.get(1)) && argv.contains("--user") && argv.contains("0:0")) {
+                return new OciCli.Result(1, "", "simulated plant stop", false);
+            }
+            return respond(argv);
+        };
+        brokerMgr.start("env-1", "myenv/nonroot:1", true, StatefulCaps.defaults());
+        assertTrue(cli.calls.stream().anyMatch(a ->
+                        a.contains("exec") && a.contains("--user") && a.contains("0:0")
+                                && a.stream().anyMatch(s -> s.contains("/usr/local/lib/sq/sq_helper_broker.py"))),
+                "plant exec must run as --user 0:0: " + cli.calls);
+    }
 }

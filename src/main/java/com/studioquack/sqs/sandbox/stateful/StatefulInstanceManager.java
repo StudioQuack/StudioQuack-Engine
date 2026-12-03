@@ -2379,40 +2379,89 @@ public class StatefulInstanceManager {
         }
     }
 
-    /** Root-owned broker script. The broker process itself runs as UID 65533:65533. */
+    /** Dedicated unprivileged UID for the stateful helper broker process. */
+    static final int STATEFUL_BROKER_UID = 65533;
+    /** Root-owned broker script. The broker runs as {@link #STATEFUL_BROKER_UID} with the workload GID. */
     private static final String STATEFUL_BROKER_SCRIPT = "/usr/local/lib/sq/sq_helper_broker.py";
+    private static final String WORKLOAD_ID_SCRIPT = "import os; print(f'{os.getuid()}:{os.getgid()}')";
+
+    /** Numeric uid:gid of the container's default workload user. */
+    record WorkloadIdentity(int uid, int gid) {}
+
+    /** Parses {@code "<uid>:<gid>"}; returns {@code null} on malformed output. */
+    static WorkloadIdentity parseWorkloadIdentity(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String line = raw.trim();
+        int nl = line.indexOf('\n');
+        if (nl >= 0) {
+            line = line.substring(0, nl).trim();
+        }
+        int colon = line.indexOf(':');
+        if (colon <= 0 || colon == line.length() - 1 || line.indexOf(':', colon + 1) >= 0) {
+            return null;
+        }
+        String u = line.substring(0, colon);
+        String g = line.substring(colon + 1);
+        if (!isAsciiDigits(u) || !isAsciiDigits(g)) {
+            return null;
+        }
+        try {
+            long uid = Long.parseLong(u);
+            long gid = Long.parseLong(g);
+            if (uid < 0 || uid > Integer.MAX_VALUE || gid < 0 || gid > Integer.MAX_VALUE) {
+                return null;
+            }
+            return new WorkloadIdentity((int) uid, (int) gid);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static boolean isAsciiDigits(String s) {
+        if (s == null || s.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
 
     /**
-     * Installs the broker on a root-owned 0755 path instead of a world-writable {@code /tmp} script.
+     * Installs the broker on a root-owned 0755 path instead of a world-writable {@code /tmp} script,
+     * and clears any stale non-symlink socket left by a previous broker UID.
      */
-    private static String statefulBrokerPlantScript() {
+    static String statefulBrokerPlantScript() {
         String raw = HelperBroker.plantScript();
         String from = "base64 -d > " + HelperBroker.SCRIPT_PATH;
         String to = "mkdir -p /usr/local/lib/sq && base64 -d > " + STATEFUL_BROKER_SCRIPT
-                + " && chmod 0755 " + STATEFUL_BROKER_SCRIPT;
+                + " && chmod 0755 " + STATEFUL_BROKER_SCRIPT
+                + " && { [ ! -L " + HelperBroker.SOCKET_PATH + " ] && [ -S " + HelperBroker.SOCKET_PATH
+                + " ] && rm -f " + HelperBroker.SOCKET_PATH + " || true; }";
         return raw.contains(from) ? raw.replace(from, to) : raw;
     }
 
-    /** Broker process only. Numeric UID so the image does not need a passwd entry. */
-    private Process startStatefulBroker(String containerId) throws IOException {
+    /**
+     * Broker process only: runs as UID 65533 with the workload's GID and pins {@code SO_PEERCRED}
+     * to the workload's UID so only the workload user can connect to the socket.
+     */
+    ProcessBuilder statefulBrokerProcessBuilder(String containerId, WorkloadIdentity workload) {
         ProcessBuilder pb = new ProcessBuilder(
                 cli.cliPath(), "exec",
-                "--user", "65533:65533",
+                "--user", STATEFUL_BROKER_UID + ":" + workload.gid(),
                 "-e", "SQ_HELPER_SOCKET",
+                "-e", "SQ_HELPER_PEER_UID",
                 "-i", containerId,
                 "python3", "-u", STATEFUL_BROKER_SCRIPT);
         pb.environment().put("SQ_HELPER_SOCKET", HelperBroker.SOCKET_PATH);
+        pb.environment().put("SQ_HELPER_PEER_UID", Integer.toString(workload.uid()));
         pb.redirectErrorStream(false);
-        return pb.start();
-    }
-
-    /** Waits for the socket, then opens it to the workload UID after the broker's own mode set. */
-    private static String statefulBrokerReadyScript(int timeoutSec) {
-        int checks = Math.max(1, timeoutSec) * 10;
-        return "for i in $(seq 1 " + checks + "); do "
-                + "if [ -S " + HelperBroker.SOCKET_PATH + " ]; then "
-                + "sleep 0.2; chmod 0666 " + HelperBroker.SOCKET_PATH + "; exit 0; fi; "
-                + "sleep 0.1; done; exit 1";
+        return pb;
     }
 
     /**
@@ -2427,8 +2476,24 @@ public class StatefulInstanceManager {
         }
         Process process = null;
         try {
-            OciCli.Result plant = cli.run(List.of(cli.cliPath(), "exec", containerId, "sh", "-c",
-                    statefulBrokerPlantScript()), lifecycleTimeout());
+            OciCli.Result idRes = cli.run(List.of(cli.cliPath(), "exec", containerId,
+                    "python3", "-c", WORKLOAD_ID_SCRIPT), lifecycleTimeout());
+            WorkloadIdentity workload = idRes.ok() ? parseWorkloadIdentity(idRes.stdout()) : null;
+            if (workload == null) {
+                String detail = idRes.ok() ? "unparseable workload uid:gid" : idRes.firstErrLine();
+                String note = (detail == null || detail.isBlank())
+                        ? BROKER_NOTE_NO_RUNTIME
+                        : BROKER_NOTE_NO_RUNTIME + " — " + detail;
+                log.warn("helper-broker workload identity lookup failed for instance={} container={} (exit={}): {} — "
+                                + "helper callbacks (studioquack.execute/llm/connect) unavailable for this "
+                                + "instance — the image needs python3",
+                        inst.instanceId(), shortId(containerId), idRes.exitCode(), detail);
+                markBrokerUnavailable(inst, note);
+                return;
+            }
+            // Root exec installs the root-owned script when the container runs as a non-root user.
+            OciCli.Result plant = cli.run(List.of(cli.cliPath(), "exec", "--user", "0:0",
+                    containerId, "sh", "-c", statefulBrokerPlantScript()), lifecycleTimeout());
             if (!plant.ok()) {
                 String detail = plant.firstErrLine();
                 String note = (detail == null || detail.isBlank())
@@ -2441,9 +2506,9 @@ public class StatefulInstanceManager {
                 markBrokerUnavailable(inst, note);
                 return;
             }
-            process = startStatefulBroker(containerId);
+            process = statefulBrokerProcessBuilder(containerId, workload).start();
             OciCli.Result ready = cli.run(List.of(cli.cliPath(), "exec", containerId, "sh", "-c",
-                            statefulBrokerReadyScript(helperBrokerReadyTimeoutSec)),
+                            HelperBroker.readinessScript(helperBrokerReadyTimeoutSec)),
                     Duration.ofSeconds(helperBrokerReadyTimeoutSec + 5L));
             if (!ready.ok()) {
                 process.destroyForcibly();

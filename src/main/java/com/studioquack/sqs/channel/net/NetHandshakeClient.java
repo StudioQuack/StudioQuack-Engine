@@ -40,6 +40,7 @@ public class NetHandshakeClient {
     private final NetworkRuleStore networkRuleStore;
     private volatile com.studioquack.sqs.channel.wg.mesh.CrossEnvGrantStore crossEnvGrantStore;
     private volatile com.studioquack.sqs.channel.wg.mesh.CrossEnvAuthorizationClient crossEnvAuthorizationClient;
+    private volatile Runnable onListenerCertRotated;
     private final Duration timeout = Duration.ofSeconds(20);
 
     private volatile NetHandshakeResult last;
@@ -180,6 +181,11 @@ public class NetHandshakeClient {
         this.crossEnvAuthorizationClient = client;
     }
 
+    /** Callback run after a new listener certificate is installed so pooled mTLS connections reset. */
+    public void setOnListenerCertRotated(Runnable callback) {
+        this.onListenerCertRotated = callback;
+    }
+
     /**
      * {@code true} when a re-handshake should run now: never handshook, the mesh token is at 80 % of its signed
      * life (the common case — minutes), or 80 % of the node-key life has elapsed (days).
@@ -231,6 +237,16 @@ public class NetHandshakeClient {
     }
 
     private void apply(NetHandshakeResult result) throws Exception {
+        // Install the rotated leaf cert and reset pooled mTLS clients before publishing the new
+        // cnf-bound mesh token so outbound peer calls never pair a new token with an old TLS cert.
+        if (listenerKeys != null && result.listenerCertPem() != null && !result.listenerCertPem().isBlank()) {
+            X509Certificate leaf = MeshTls.parseFirstCert(result.listenerCertPem());
+            listenerKeys.installLeaf(leaf);
+            Runnable rotated = this.onListenerCertRotated;
+            if (rotated != null) {
+                rotated.run();
+            }
+        }
         if (meshIdentity != null) {
             meshIdentity.update(result.meshToken(), result.meshVerificationKey(), result.envName());
         }
@@ -253,10 +269,6 @@ public class NetHandshakeClient {
         com.studioquack.sqs.channel.wg.mesh.CrossEnvAuthorizationClient authz = this.crossEnvAuthorizationClient;
         if (authz != null) {
             authz.evictAll();
-        }
-        if (listenerKeys != null && result.listenerCertPem() != null && !result.listenerCertPem().isBlank()) {
-            X509Certificate leaf = MeshTls.parseFirstCert(result.listenerCertPem());
-            listenerKeys.installLeaf(leaf);
         }
     }
 

@@ -83,6 +83,15 @@ public final class MeshPeerHttp {
         shutdownQuietly(removed);
     }
 
+    /** Drops all cached peer clients so rotated mTLS leaf certificates take effect on the next call. */
+    public void invalidateAll() {
+        var previous = new java.util.ArrayList<>(byEnv.values());
+        byEnv.clear();
+        for (HttpClient old : previous) {
+            shutdownQuietly(old);
+        }
+    }
+
     private static void shutdownQuietly(HttpClient client) {
         if (client != null) {
             try {

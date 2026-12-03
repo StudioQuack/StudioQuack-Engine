@@ -20,6 +20,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Base64;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -137,6 +138,46 @@ class HelperBrokerStreamTest {
         }
     }
 
+    @Test
+    void peerUidPolicy_uses0600ForSameUid_0660ForConfiguredWorkloadUid_andRejectsInvalidUid() throws Exception {
+        Assumptions.assumeTrue(python3Available(), "python3 required for broker smoke");
+
+        // Same-UID default: mode 0600, world and group have no access.
+        try (BrokerProc same = BrokerProc.start(null)) {
+            Set<java.nio.file.attribute.PosixFilePermission> perms =
+                    Files.getPosixFilePermissions(same.socketPath);
+            assertEquals("rw-------", java.nio.file.attribute.PosixFilePermissions.toString(perms));
+        }
+
+        // Different configured workload UID: mode 0660 (group-only, never 0666).
+        // On Linux (SO_PEERCRED present), the mismatched caller UID must receive 403.
+        String otherUid = "65532";
+        try (BrokerProc split = BrokerProc.start(otherUid)) {
+            Set<java.nio.file.attribute.PosixFilePermission> perms =
+                    Files.getPosixFilePermissions(split.socketPath);
+            assertEquals("rw-rw----", java.nio.file.attribute.PosixFilePermissions.toString(perms));
+            if (System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("linux")) {
+                RawHttp denied = split.httpPost("/v1/helper/log", "{}").get(8, TimeUnit.SECONDS);
+                assertEquals(403, denied.status, "mismatched SO_PEERCRED uid must be refused");
+            }
+        }
+
+        // Malformed SQ_HELPER_PEER_UID must fail closed at startup (exit 2).
+        Path script = BrokerProc.copyBrokerScript();
+        Path sock = Path.of("/tmp/sq-hbr-bad-" + UUID.randomUUID() + ".sock");
+        try {
+            ProcessBuilder pb = new ProcessBuilder("python3", "-u", script.toString());
+            pb.environment().put("SQ_HELPER_SOCKET", sock.toString());
+            pb.environment().put("SQ_HELPER_PEER_UID", "not-a-uid");
+            Process bad = pb.start();
+            assertTrue(bad.waitFor(5, TimeUnit.SECONDS));
+            assertEquals(2, bad.exitValue(), "invalid SQ_HELPER_PEER_UID must fail closed");
+            assertFalse(Files.exists(sock), "failed broker must not bind socket");
+        } finally {
+            Files.deleteIfExists(sock);
+        }
+    }
+
     private static final class RawHttp {
         final int status;
         final String headers;
@@ -206,10 +247,19 @@ class HelperBrokerStreamTest {
         }
 
         static BrokerProc start() throws Exception {
+            return start(null);
+        }
+
+        static BrokerProc start(String peerUid) throws Exception {
             Path script = copyBrokerScript();
             Path sock = Path.of("/tmp/sq-hbr-" + UUID.randomUUID() + ".sock");
             ProcessBuilder pb = new ProcessBuilder("python3", "-u", script.toString());
             pb.environment().put("SQ_HELPER_SOCKET", sock.toString());
+            if (peerUid != null) {
+                pb.environment().put("SQ_HELPER_PEER_UID", peerUid);
+            } else {
+                pb.environment().remove("SQ_HELPER_PEER_UID");
+            }
             Process p = pb.start();
             waitForSocket(sock, p);
             return new BrokerProc(sock, p);
