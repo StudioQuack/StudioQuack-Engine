@@ -112,6 +112,7 @@ public final class DaemonBuild {
         if (jarSha256 != null) {
             build.put("jarSha256", jarSha256);
         }
+        build.put("commandEnvelope", Boolean.TRUE);
         build.put("update", update);
         return build;
     }

@@ -63,6 +63,7 @@ public class HeartbeatClient {
      * Runs pushed commands off the beat thread; results land in {@link #pendingResults} + wake the loop.
      */
     private final CommandLaneDispatcher commandDispatcher;
+    private final DaemonCommandRegistry commandRegistry;
     private final WgLivenessProvider wgLiveness;
     /**
      * Tamper-event source drained into every beat's {@code tamperEvents[]} (nullable — null on the back-compat
@@ -162,6 +163,7 @@ public class HeartbeatClient {
         HeartbeatResourceProvider wrapped = HeartbeatResourceCache.wrap(resources);
         this.resources = wrapped;
         this.resourceCache = wrapped instanceof HeartbeatResourceCache cache ? cache : null;
+        this.commandRegistry = registry;
         this.commandDispatcher = new CommandLaneDispatcher(registry, this::enqueueResult,
                 () -> beatNow("command-result-ready"));
         this.wgLiveness = wgLiveness;
@@ -337,6 +339,9 @@ public class HeartbeatClient {
         // Same fail-safe for the liveness capability: only a backend that advertises it derives
         // liveness from its overlay polls, and only against such a backend may this daemon go silent.
         cadence.noteOverlayLiveness(parsed.overlayLiveness());
+        if (Boolean.TRUE.equals(parsed.commandEnvelopeActive()) && commandRegistry != null) {
+            commandRegistry.markBackendCommandEnvelopeActive(true);
+        }
         dispatchCommands(parsed);
         handleDashboardReset(parsed.dashboardReset());
         return parsed;
@@ -683,10 +688,17 @@ public class HeartbeatClient {
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record HeartbeatResponse(DashboardReset dashboardReset, List<DaemonCommand> commands,
                                     Boolean overlayReachable, Boolean overlayLiveness,
-                                    Map<String, Object> nodeQuota) {
+                                    Map<String, Object> nodeQuota,
+                                    Boolean commandEnvelopeActive) {
         public HeartbeatResponse(DashboardReset dashboardReset, List<DaemonCommand> commands,
                                  Boolean overlayReachable, Boolean overlayLiveness) {
-            this(dashboardReset, commands, overlayReachable, overlayLiveness, null);
+            this(dashboardReset, commands, overlayReachable, overlayLiveness, null, null);
+        }
+
+        public HeartbeatResponse(DashboardReset dashboardReset, List<DaemonCommand> commands,
+                                 Boolean overlayReachable, Boolean overlayLiveness,
+                                 Map<String, Object> nodeQuota) {
+            this(dashboardReset, commands, overlayReachable, overlayLiveness, nodeQuota, null);
         }
     }
 

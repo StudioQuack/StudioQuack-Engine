@@ -2,14 +2,17 @@ package com.studioquack.sqs.channel.command;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.studioquack.common.security.envelope.Direction;
+import com.studioquack.common.security.envelope.EnvelopeCrypto;
+import com.studioquack.common.security.envelope.SecureEnvelope;
 import com.studioquack.sqs.channel.ChannelKemIkm;
 import com.studioquack.sqs.channel.net.NetAgentClient;
-import com.studioquack.common.security.envelope.EnvelopeCrypto;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 import org.springframework.beans.factory.annotation.Value;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -19,6 +22,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Routes BE-pushed {@link DaemonCommand}s to the registered {@link DaemonCommandHandler} for their type and
@@ -34,6 +38,26 @@ public class DaemonCommandRegistry {
      * Distinct wire error when a command arrives without a valid MAC after hybrid enrolment.
      */
     public static final String ERROR_COMMAND_UNAUTHENTICATED = "Error_CommandUnauthenticated";
+
+    /**
+     * Distinct wire error when a sealed command payload fails envelope verification or decryption.
+     */
+    public static final String ERROR_ENVELOPE_REJECTED = "Error_EnvelopeRejected";
+
+    /**
+     * Distinct wire error when a dispatch payload arrives unsealed after command envelope sealing is active.
+     */
+    public static final String ERROR_ENVELOPE_REQUIRED = "Error_EnvelopeRequired";
+
+    /** Wrapper field marking a command payload sealed with AES-256-GCM. */
+    public static final String COMMAND_ENVELOPE_FIELD = "$sqEnvelope";
+
+    /** Dispatch and configuration command types that must arrive sealed once command envelope sealing is active. */
+    public static final Set<String> ENVELOPE_PROTECTED_DISPATCH_TYPES = Set.of(
+            "deploy", "start-run", "conversation", "correlate-message",
+            "apply-inputs", "retry-incident", "skip-step", "replay-pi", "cancel-instance",
+            "set-ai-model", "set-deps", "test-connection", "test-sandbox-run",
+            "stateful-instance-exec", "stateful-shell-input");
 
     /**
      * Distinct wire error when the heartbeat lane refuses a non-emergency type.
@@ -127,6 +151,9 @@ public class DaemonCommandRegistry {
      * unsigned commands.
      */
     private final ChannelKemIkm channelKemIkm;
+
+    /** Flipped on once the control plane confirms command envelope sealing is active for this engine. */
+    private final AtomicBoolean backendCommandEnvelopeActive = new AtomicBoolean(false);
 
     /**
      * Crash-safe backing of {@link #resultCache}: a result is persisted before its claim completes, and a
@@ -289,46 +316,53 @@ public class DaemonCommandRegistry {
         if (stored != null) {
             return awaitClaimed(command, inboundTransport, stored);
         }
+
+        EnvelopeUnwrap unwrap = unwrapCommandEnvelope(command, inboundTransport);
+        if (unwrap.refusal() != null) {
+            return Optional.of(unwrap.refusal());
+        }
+        DaemonCommand effectiveCommand = unwrap.command();
+
         // : the heartbeat lane is emergency-only; refuse before claim so the overlay
         // redelivery of the same commandId can still run it. Read-only log-pull commands and
         // zero-PHI ephemeral none-start/none-end drafts are also admitted over HMAC-verified
         // HTTPS heartbeat so UDP-blocked networks do not cause false integrity failures.
         if (emergencyOnlyHeartbeat
                 && INBOUND_HEARTBEAT.equals(inboundTransport)
-                && !isHeartbeatLanePermitted(command)) {
-            return Optional.of(refuseHeartbeatEmergencyOnly(command, inboundTransport));
+                && !isHeartbeatLanePermitted(effectiveCommand)) {
+            return Optional.of(refuseHeartbeatEmergencyOnly(effectiveCommand, inboundTransport));
         }
 
         Dispatch mine = new Dispatch(new java.util.concurrent.CompletableFuture<>(),
                 System.currentTimeMillis());
-        Dispatch existing = resultCache.putIfAbsent(command.commandId(), mine);
+        Dispatch existing = resultCache.putIfAbsent(effectiveCommand.commandId(), mine);
         if (existing != null) {
             // Already claimed — either finished earlier (re-ship) or running right now on the other
             // transport. Either way the handler must not run a second time.
-            return awaitClaimed(command, inboundTransport, existing);
+            return awaitClaimed(effectiveCommand, inboundTransport, existing);
         }
 
         long startNanos = System.nanoTime();
         DaemonCommandResult result;
         try {
-            result = execute(command);
+            result = execute(effectiveCommand);
         } catch (RuntimeException | Error ex) {
             // execute() converts handler failures itself, so reaching here is a registry bug — but a
             // duplicate parked on this future must never hang because of one.
-            mine.result().complete(DaemonCommandResult.of(command,
+            mine.result().complete(DaemonCommandResult.of(effectiveCommand,
                     DaemonCommandOutcome.failed("dispatch failed: " + ex)));
             throw ex;
         }
         // Persist BEFORE completing the claim: a duplicate parked on this future must never be
         // answered with a result the process has not yet fsynced. High-frequency polls stay
         // in-memory-only — their loss just costs one cheap re-execution.
-        persist(command.type(), result);
+        persist(effectiveCommand.type(), result);
         mine.result().complete(result);
         long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
-        if (!isHighFrequencyPoll(command.type())) {
+        if (!isHighFrequencyPoll(effectiveCommand.type())) {
             // Skipped for status/list polls, which arrive every few seconds and would drown the file.
             log.info("[TRANSPORT] leg=daemon.command.received transport={} id={} type={} handlerMs={} status={}",
-                    inboundTransport, command.commandId(), command.type(), elapsedMs, result.status());
+                    inboundTransport, effectiveCommand.commandId(), effectiveCommand.type(), elapsedMs, result.status());
         }
         return Optional.of(result);
     }
@@ -468,6 +502,86 @@ public class DaemonCommandRegistry {
         }
         long now = System.currentTimeMillis();
         return issued <= now + ISSUED_AT_FUTURE_SKEW_MS && now - issued <= maxAgeMs;
+    }
+
+    /** Marks whether the control plane has confirmed active command-envelope sealing for this engine. */
+    public void markBackendCommandEnvelopeActive(boolean active) {
+        if (active && backendCommandEnvelopeActive.compareAndSet(false, true)) {
+            log.info("channel: app-layer command envelope encryption confirmed active");
+        }
+    }
+
+    /** True once command-envelope sealing has been confirmed active for this engine. */
+    public boolean isBackendCommandEnvelopeActive() {
+        return backendCommandEnvelopeActive.get();
+    }
+
+    private record EnvelopeUnwrap(DaemonCommand command, DaemonCommandResult refusal) {
+    }
+
+    /**
+     * Unwraps a {@code {"$sqEnvelope": ...}} command payload using the daemon's IKM and command-bound
+     * AAD ({@code cmd:<commandId>:<type>}). Fails closed on invalid envelopes and refuses unsealed
+     * dispatch payloads once command envelope sealing is confirmed active.
+     */
+    private EnvelopeUnwrap unwrapCommandEnvelope(DaemonCommand command, String inboundTransport) {
+        String rawPayload = command.payload();
+        if (rawPayload == null || rawPayload.isBlank()) {
+            return new EnvelopeUnwrap(command, null);
+        }
+        String trimmed = rawPayload.trim();
+        if (trimmed.startsWith("{") && trimmed.contains(COMMAND_ENVELOPE_FIELD)) {
+            try {
+                JsonNode root = PAYLOAD_JSON.readTree(trimmed);
+                if (root.isObject() && root.has(COMMAND_ENVELOPE_FIELD)) {
+                    if (channelKemIkm == null) {
+                        return new EnvelopeUnwrap(null, refuseEnvelope(command, inboundTransport,
+                                ERROR_ENVELOPE_REJECTED, "envelope IKM holder not wired"));
+                    }
+                    byte[] ikm = channelKemIkm.ikmOrNull();
+                    if (ikm == null) {
+                        return new EnvelopeUnwrap(null, refuseEnvelope(command, inboundTransport,
+                                ERROR_ENVELOPE_REJECTED, "envelope IKM unavailable"));
+                    }
+                    SecureEnvelope envelope = PAYLOAD_JSON.treeToValue(
+                            root.get(COMMAND_ENVELOPE_FIELD), SecureEnvelope.class);
+                    if (envelope == null) {
+                        return new EnvelopeUnwrap(null, refuseEnvelope(command, inboundTransport,
+                                ERROR_ENVELOPE_REJECTED, "null command envelope"));
+                    }
+                    String aadTag = "cmd:" + command.commandId() + ":" + command.type();
+                    byte[] plaintext = EnvelopeCrypto.open(
+                            ikm, envelope, Direction.BE_TO_AGENT, channelKemIkm.envId(), aadTag);
+                    markBackendCommandEnvelopeActive(true);
+                    DaemonCommand unwrapped = new DaemonCommand(
+                            command.commandId(), command.type(), command.issuedAt(),
+                            new String(plaintext, StandardCharsets.UTF_8), command.mac());
+                    return new EnvelopeUnwrap(unwrapped, null);
+                }
+            } catch (Exception ex) {
+                log.warn("channel: refusing command with invalid envelope id={} type={}: {}",
+                        command.commandId(), command.type(), ex.getClass().getSimpleName());
+                return new EnvelopeUnwrap(null, refuseEnvelope(command, inboundTransport,
+                        ERROR_ENVELOPE_REJECTED, "envelope decryption or AAD verification failed"));
+            }
+        }
+        if (channelKemIkm != null
+                && backendCommandEnvelopeActive.get()
+                && command.type() != null
+                && ENVELOPE_PROTECTED_DISPATCH_TYPES.contains(command.type())) {
+            log.warn("channel: refusing unsealed dispatch command while envelope encryption is active id={} type={}",
+                    command.commandId(), command.type());
+            return new EnvelopeUnwrap(null, refuseEnvelope(command, inboundTransport,
+                    ERROR_ENVELOPE_REQUIRED, "dispatch command must be sealed with an app-layer envelope"));
+        }
+        return new EnvelopeUnwrap(command, null);
+    }
+
+    private DaemonCommandResult refuseEnvelope(DaemonCommand command, String inboundTransport,
+                                               String errorCode, String detail) {
+        log.warn("[TRANSPORT] leg=daemon.command.refused transport={} id={} type={} reason={}",
+                inboundTransport, command.commandId(), command.type(), errorCode);
+        return DaemonCommandResult.of(command, DaemonCommandOutcome.failed(errorCode + ": " + detail));
     }
 
     private DaemonCommandResult refuseUnauthenticated(DaemonCommand command, String inboundTransport) {
