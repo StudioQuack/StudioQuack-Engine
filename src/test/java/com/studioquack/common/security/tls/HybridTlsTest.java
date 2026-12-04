@@ -10,11 +10,12 @@ import org.junit.jupiter.api.Test;
 
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLServerSocket;
+import javax.net.ssl.SSLSession;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManagerFactory;
+import java.lang.reflect.Proxy;
 import java.math.BigInteger;
 import java.net.InetSocketAddress;
 import java.security.KeyPair;
@@ -24,9 +25,13 @@ import java.security.Security;
 import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Arrays;
 import java.util.Date;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -76,6 +81,71 @@ class HybridTlsTest {
         assertFalse(r.ok, "x25519-only client vs hybrid-only server must fail — otherwise the group is ignored");
     }
 
+    @Test
+    void strictPq_enforcesTls13Hybrid256AndRefusesClassicOrTls12() throws Exception {
+        SSLContext ctx = HybridTls.newContext(null, null);
+        SSLParameters strict = HybridTls.strictPqParameters(ctx);
+        assertArrayEquals(HybridTls.STRICT_TLS13, strict.getProtocols());
+        assertArrayEquals(new String[]{HybridTls.HYBRID_GROUP}, strict.getNamedGroups());
+        assertTrue(Arrays.asList(strict.getCipherSuites()).contains("TLS_AES_256_GCM_SHA384"));
+        for (String suite : strict.getCipherSuites()) {
+            assertFalse(suite.contains("128"), suite);
+            assertFalse(suite.startsWith("TLS_ECDHE"), suite);
+        }
+        SSLParameters relaxed = HybridTls.hybridParameters(ctx, true);
+        assertEquals("TLSv1.3", relaxed.getProtocols()[0]);
+        assertTrue(Arrays.asList(relaxed.getProtocols()).contains("TLSv1.2"));
+
+        HandshakeResult classic = strictHandshake(new String[]{"x25519"}, new String[]{"TLSv1.3"});
+        assertFalse(classic.ok, classic.error);
+        HandshakeResult tls12 = strictHandshake(new String[]{HybridTls.HYBRID_GROUP}, new String[]{"TLSv1.2"});
+        assertFalse(tls12.ok, tls12.error);
+        HandshakeResult hybrid = strictHandshake(new String[]{HybridTls.HYBRID_GROUP}, HybridTls.STRICT_TLS13);
+        assertTrue(hybrid.ok, hybrid.error);
+    }
+
+    @Test
+    void downgradeCallbackFiresForKnownClassicGroupOnly() {
+        SSLSession classic = groupSession("x25519");
+        assertFalse(HybridTls.isPqNegotiated(classic));
+        AtomicReference<String> seen = new AtomicReference<>();
+        HybridTls.PQ_DOWNGRADE.set(seen::set);
+        try {
+            HybridTls.logNegotiatedOnce(classic, "env-downgrade-" + UUID.randomUUID());
+            assertEquals("x25519", seen.get());
+            seen.set(null);
+            HybridTls.logNegotiatedOnce(groupSession("X25519MLKEM768"), "env-pq-" + UUID.randomUUID());
+            assertEquals(null, seen.get());
+        } finally {
+            HybridTls.PQ_DOWNGRADE.set(null);
+        }
+        assertTrue(HybridTls.isPqNegotiated(groupSession("x25519MlKeM768")));
+    }
+
+    private static SSLSession groupSession(String group) {
+        return (SSLSession) Proxy.newProxyInstance(
+                SSLSession.class.getClassLoader(),
+                new Class<?>[]{SSLSession.class},
+                (proxy, method, args) -> {
+                    if ("getValueNames".equals(method.getName())) {
+                        return new String[]{"negotiatedGroup"};
+                    }
+                    if ("getValue".equals(method.getName())) {
+                        return group;
+                    }
+                    if (method.getReturnType() == boolean.class) {
+                        return false;
+                    }
+                    if (method.getReturnType() == int.class) {
+                        return 0;
+                    }
+                    if (method.getReturnType() == long.class) {
+                        return 0L;
+                    }
+                    return null;
+                });
+    }
+
     private static HandshakeResult handshake(String[] serverGroups, String[] clientGroups) throws Exception {
         EphemeralPki pki = EphemeralPki.generate();
         SSLContext serverCtx = HybridTls.newContext(pki.keyManagers, null);
@@ -117,6 +187,45 @@ class HybridTlsTest {
             }
             return new HandshakeResult(false, group, clientErr.getClass().getSimpleName()
                     + ": " + clientErr.getMessage());
+        }
+    }
+
+    private static HandshakeResult strictHandshake(String[] clientGroups, String[] clientProtocols) throws Exception {
+        EphemeralPki pki = EphemeralPki.generate();
+        SSLContext serverCtx = HybridTls.newContext(pki.keyManagers, null);
+        SSLContext clientCtx = HybridTls.newContext(null, pki.trustManagers);
+        try (SSLServerSocket server = (SSLServerSocket) serverCtx.getServerSocketFactory().createServerSocket()) {
+            server.bind(new InetSocketAddress("127.0.0.1", 0));
+            server.setSSLParameters(HybridTls.strictPqParameters(serverCtx));
+            int port = server.getLocalPort();
+            AtomicReference<Exception> serverErr = new AtomicReference<>();
+            Thread acceptor = new Thread(() -> {
+                try (SSLSocket accepted = (SSLSocket) server.accept()) {
+                    accepted.setSoTimeout(8_000);
+                    accepted.startHandshake();
+                } catch (Exception ex) {
+                    serverErr.set(ex);
+                }
+            }, "hybrid-tls-strict");
+            acceptor.setDaemon(true);
+            acceptor.start();
+            Exception clientErr = null;
+            try (SSLSocket client = (SSLSocket) clientCtx.getSocketFactory().createSocket()) {
+                SSLParameters cp = HybridTls.parameters(clientCtx, true, clientGroups);
+                cp.setProtocols(clientProtocols);
+                client.setSSLParameters(cp);
+                client.setSoTimeout(8_000);
+                client.connect(new InetSocketAddress("127.0.0.1", port), 8_000);
+                client.startHandshake();
+            } catch (java.io.IOException ex) {
+                clientErr = ex;
+            }
+            acceptor.join(8_000);
+            if (clientErr == null && serverErr.get() == null) {
+                return new HandshakeResult(true, "strict", null);
+            }
+            Exception err = clientErr != null ? clientErr : serverErr.get();
+            return new HandshakeResult(false, "strict", err.getClass().getSimpleName() + ": " + err.getMessage());
         }
     }
 

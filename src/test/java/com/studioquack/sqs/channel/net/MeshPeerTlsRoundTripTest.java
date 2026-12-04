@@ -181,6 +181,45 @@ class MeshPeerTlsRoundTripTest {
         assertEquals("peer-ok", get(clientCtx, HybridTls.hybridParameters(clientCtx, true), port));
     }
 
+    @Test
+    void mlDsaCa_roundTripsWithHybridTls_andRejectsTheWrongName() throws Exception {
+        java.security.Security.addProvider(new BouncyCastleProvider());
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("ML-DSA-65", BouncyCastleProvider.PROVIDER_NAME);
+        KeyPair caKp = kpg.generateKeyPair();
+        KeyPair leafKp = kpg.generateKeyPair();
+        Instant nb = Instant.now().minus(1, ChronoUnit.MINUTES);
+        BouncyCastleProvider bc = new BouncyCastleProvider();
+        String host = "env-peer-pq";
+        JcaX509v3CertificateBuilder caB = new JcaX509v3CertificateBuilder(
+                new X500Name("CN=sq-mesh-ca-pq"), BigInteger.ONE, Date.from(nb),
+                Date.from(nb.plus(2, ChronoUnit.DAYS)), new X500Name("CN=sq-mesh-ca-pq"), caKp.getPublic());
+        caB.addExtension(Extension.basicConstraints, true, new BasicConstraints(true));
+        caB.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.keyCertSign | KeyUsage.cRLSign));
+        X509Certificate ca = new JcaX509CertificateConverter().setProvider(bc).getCertificate(
+                caB.build(new JcaContentSignerBuilder("ML-DSA-65").setProvider(bc).build(caKp.getPrivate())));
+        JcaX509v3CertificateBuilder leafB = new JcaX509v3CertificateBuilder(
+                new X500Name("CN=sq-mesh-ca-pq"), BigInteger.TWO, Date.from(nb),
+                Date.from(nb.plus(1, ChronoUnit.DAYS)), new X500Name("CN=" + host), leafKp.getPublic());
+        leafB.addExtension(Extension.basicConstraints, true, new BasicConstraints(false));
+        leafB.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.digitalSignature));
+        leafB.addExtension(Extension.extendedKeyUsage, false,
+                new ExtendedKeyUsage(new KeyPurposeId[]{KeyPurposeId.id_kp_serverAuth, KeyPurposeId.id_kp_clientAuth}));
+        leafB.addExtension(Extension.subjectAlternativeName, false,
+                new GeneralNames(new GeneralName(GeneralName.dNSName, host)));
+        X509Certificate leaf = new JcaX509CertificateConverter().setProvider(bc).getCertificate(
+                leafB.build(new JcaContentSignerBuilder("ML-DSA-65").setProvider(bc).build(caKp.getPrivate())));
+        String caPem = "-----BEGIN CERTIFICATE-----\n"
+                + Base64.getMimeEncoder(64, "\n".getBytes()).encodeToString(ca.getEncoded())
+                + "\n-----END CERTIFICATE-----\n";
+        SSLContext serverCtx = MeshTls.serverContext(leafKp.getPrivate(), leaf, null);
+        int port = startServer(serverCtx, c -> HybridTls.hybridParameters(c, false));
+        SSLContext clientCtx = MeshTls.peerClientContext(caPem, host);
+        assertEquals("peer-ok", get(clientCtx, HybridTls.hybridParameters(clientCtx, true), port));
+        assertFalse(MeshTls.sha384Thumbprint(leaf).isBlank());
+        SSLContext wrong = MeshTls.peerClientContext(caPem, "env-peer-wrong");
+        assertThrows(Exception.class, () -> get(wrong, HybridTls.hybridParameters(wrong, true), port));
+    }
+
     private static Pki pki() throws Exception {
         BouncyCastleProvider bc = new BouncyCastleProvider();
         // Same as production: daemon ListenerKeyStore makes an EC key with the default JCA (SunEC),

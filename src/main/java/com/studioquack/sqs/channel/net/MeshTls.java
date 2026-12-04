@@ -1,6 +1,7 @@
 package com.studioquack.sqs.channel.net;
 
 import com.studioquack.common.security.tls.HybridTls;
+import org.bouncycastle.jce.provider.BouncyCastleProvider;
 
 import javax.naming.InvalidNameException;
 import javax.naming.ldap.LdapName;
@@ -17,6 +18,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.PrivateKey;
+import java.security.Security;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
@@ -54,7 +56,8 @@ public final class MeshTls {
      */
     public static SSLContext serverContext(PrivateKey key, X509Certificate leaf,
                                            TrustManager[] clientTrust) throws Exception {
-        KeyStore ks = KeyStore.getInstance("PKCS12");
+        // Sun PKCS12 returns an ML-DSA key as NamedPKCS8Key, which BCJSSE cannot sign with.
+        KeyStore ks = KeyStore.getInstance("PKCS12", new BouncyCastleProvider());
         ks.load(null, null);
         char[] pw = "mesh".toCharArray();
         ks.setKeyEntry("listener", key, pw, new Certificate[]{leaf});
@@ -92,8 +95,8 @@ public final class MeshTls {
      */
     public static SSLContext peerClientContext(String caPem, String expectedHostname,
                                                KeyManager[] keyManagers) throws Exception {
-        X509Certificate ca = parseFirstCert(caPem);
-        TrustManager[] tms = new TrustManager[]{new MeshCaTrust(ca, expectedHostname)};
+        List<X509Certificate> cas = parseCerts(caPem);
+        TrustManager[] tms = new TrustManager[]{new MeshCaTrust(cas, expectedHostname)};
         return HybridTls.newContext(keyManagers, tms);
     }
 
@@ -135,6 +138,21 @@ public final class MeshTls {
         }
     }
 
+    /**
+     * {@code base64url(SHA-384(cert.getEncoded()))} without padding.
+     */
+    public static String sha384Thumbprint(X509Certificate cert) {
+        if (cert == null) {
+            return null;
+        }
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-384").digest(cert.getEncoded());
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
     public static X509Certificate parseFirstCert(String pem) throws Exception {
         List<X509Certificate> all = parseCerts(pem);
         if (all.isEmpty()) {
@@ -168,8 +186,7 @@ public final class MeshTls {
      * {@code env-} CN. Advertises {@code caPem} in TLS {@code CertificateRequest}.
      */
     public static TrustManager[] meshClientTrust(String caPem) throws Exception {
-        X509Certificate ca = parseFirstCert(caPem);
-        return new TrustManager[]{new MeshClientCaTrust(ca)};
+        return new TrustManager[]{new MeshClientCaTrust(parseCerts(caPem))};
     }
 
     /**
@@ -202,12 +219,33 @@ public final class MeshTls {
         return false;
     }
 
+    /**
+     * Verifies {@code leaf} under {@code ca}. Falls back to the Bouncy Castle provider when the
+     * platform provider cannot verify an ML-DSA signature. The provider is appended, never inserted
+     * ahead of the platform JSSE.
+     */
+    private static void verifySignedBy(X509Certificate leaf, X509Certificate ca) throws CertificateException {
+        try {
+            leaf.verify(ca.getPublicKey());
+            return;
+        } catch (Exception first) {
+            try {
+                if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+                    Security.addProvider(new BouncyCastleProvider());
+                }
+                leaf.verify(ca.getPublicKey(), BouncyCastleProvider.PROVIDER_NAME);
+            } catch (Exception second) {
+                throw new CertificateException("mesh-tls: peer not signed by mesh CA", second);
+            }
+        }
+    }
+
     private static final class MeshCaTrust extends X509ExtendedTrustManager {
-        private final X509Certificate ca;
+        private final List<X509Certificate> cas;
         private final String expectedHostname;
 
-        MeshCaTrust(X509Certificate ca, String expectedHostname) {
-            this.ca = ca;
+        MeshCaTrust(List<X509Certificate> cas, String expectedHostname) {
+            this.cas = cas == null ? List.of() : List.copyOf(cas);
             this.expectedHostname = expectedHostname;
         }
 
@@ -249,7 +287,7 @@ public final class MeshTls {
 
         @Override
         public X509Certificate[] getAcceptedIssuers() {
-            return new X509Certificate[]{ca};
+            return cas.toArray(X509Certificate[]::new);
         }
 
         private void check(X509Certificate[] chain, boolean serverAuthRequired)
@@ -257,25 +295,34 @@ public final class MeshTls {
             if (chain == null || chain.length == 0) {
                 throw new CertificateException("mesh-tls: empty peer chain");
             }
-            if (ca == null) {
+            if (cas.isEmpty()) {
                 throw new CertificateException("mesh-tls: missing mesh CA");
             }
-            ca.checkValidity();
-            if (ca.getBasicConstraints() < 0) {
-                throw new CertificateException("mesh-tls: mesh CA lacks cA=true BasicConstraints");
-            }
-            boolean[] caKeyUsage = ca.getKeyUsage();
-            if (caKeyUsage == null || caKeyUsage.length <= 5 || !caKeyUsage[5]) {
-                throw new CertificateException("mesh-tls: mesh CA lacks keyCertSign KeyUsage");
-            }
             X509Certificate leaf = chain[0];
-            try {
-                leaf.checkValidity();
-                leaf.verify(ca.getPublicKey());
-            } catch (CertificateException ce) {
-                throw ce;
-            } catch (Exception ex) {
-                throw new CertificateException("mesh-tls: peer not signed by mesh CA", ex);
+            leaf.checkValidity();
+            CertificateException last = null;
+            boolean signed = false;
+            for (X509Certificate ca : cas) {
+                try {
+                    ca.checkValidity();
+                    if (ca.getBasicConstraints() < 0) {
+                        throw new CertificateException("mesh-tls: mesh CA lacks cA=true BasicConstraints");
+                    }
+                    boolean[] caKeyUsage = ca.getKeyUsage();
+                    if (caKeyUsage == null || caKeyUsage.length <= 5 || !caKeyUsage[5]) {
+                        throw new CertificateException("mesh-tls: mesh CA lacks keyCertSign KeyUsage");
+                    }
+                    verifySignedBy(leaf, ca);
+                    signed = true;
+                    break;
+                } catch (CertificateException ex) {
+                    last = ex;
+                }
+            }
+            if (!signed) {
+                throw last == null
+                        ? new CertificateException("mesh-tls: peer not signed by mesh CA")
+                        : last;
             }
             if (leaf.getBasicConstraints() != -1) {
                 throw new CertificateException("mesh-tls: peer leaf must not be a CA certificate");
@@ -301,10 +348,10 @@ public final class MeshTls {
     }
 
     private static final class MeshClientCaTrust extends X509ExtendedTrustManager {
-        private final X509Certificate ca;
+        private final List<X509Certificate> cas;
 
-        MeshClientCaTrust(X509Certificate ca) {
-            this.ca = ca;
+        MeshClientCaTrust(List<X509Certificate> cas) {
+            this.cas = cas == null ? List.of() : List.copyOf(cas);
         }
 
         @Override
@@ -345,32 +392,41 @@ public final class MeshTls {
 
         @Override
         public X509Certificate[] getAcceptedIssuers() {
-            return ca == null ? new X509Certificate[0] : new X509Certificate[]{ca};
+            return cas.toArray(X509Certificate[]::new);
         }
 
         private void checkClient(X509Certificate[] chain) throws CertificateException {
             if (chain == null || chain.length == 0) {
                 throw new CertificateException("mesh-tls: empty peer client chain");
             }
-            if (ca == null) {
+            if (cas.isEmpty()) {
                 throw new CertificateException("mesh-tls: missing mesh CA");
             }
-            ca.checkValidity();
-            if (ca.getBasicConstraints() < 0) {
-                throw new CertificateException("mesh-tls: mesh CA lacks cA=true BasicConstraints");
-            }
-            boolean[] caKeyUsage = ca.getKeyUsage();
-            if (caKeyUsage == null || caKeyUsage.length <= 5 || !caKeyUsage[5]) {
-                throw new CertificateException("mesh-tls: mesh CA lacks keyCertSign KeyUsage");
-            }
             X509Certificate leaf = chain[0];
-            try {
-                leaf.checkValidity();
-                leaf.verify(ca.getPublicKey());
-            } catch (CertificateException ce) {
-                throw ce;
-            } catch (Exception ex) {
-                throw new CertificateException("mesh-tls: peer client not signed by mesh CA", ex);
+            leaf.checkValidity();
+            CertificateException last = null;
+            boolean signed = false;
+            for (X509Certificate ca : cas) {
+                try {
+                    ca.checkValidity();
+                    if (ca.getBasicConstraints() < 0) {
+                        throw new CertificateException("mesh-tls: mesh CA lacks cA=true BasicConstraints");
+                    }
+                    boolean[] caKeyUsage = ca.getKeyUsage();
+                    if (caKeyUsage == null || caKeyUsage.length <= 5 || !caKeyUsage[5]) {
+                        throw new CertificateException("mesh-tls: mesh CA lacks keyCertSign KeyUsage");
+                    }
+                    verifySignedBy(leaf, ca);
+                    signed = true;
+                    break;
+                } catch (CertificateException ex) {
+                    last = ex;
+                }
+            }
+            if (!signed) {
+                throw last == null
+                        ? new CertificateException("mesh-tls: peer client not signed by mesh CA")
+                        : last;
             }
             if (leaf.getBasicConstraints() != -1) {
                 throw new CertificateException("mesh-tls: peer client leaf must not be a CA certificate");

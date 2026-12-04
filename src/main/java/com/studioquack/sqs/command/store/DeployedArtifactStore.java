@@ -7,6 +7,7 @@ import com.studioquack.common.dto.flow.EdgeDto;
 import com.studioquack.common.dto.flow.NodeDto;
 import com.studioquack.common.dto.flow.TemplateDto;
 import com.studioquack.common.dto.flow.TemplateScriptDto;
+import com.studioquack.common.dto.flow.WorkflowRetentionPolicyDto;
 import com.studioquack.sqs.command.DeployCommandPayload;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -71,6 +72,39 @@ public class DeployedArtifactStore {
         entity.setProcessDefinitionId(info.getProcessDefinitionId());
         entity.setDefinitionVersion(info.getVersion());
         entity.setGraphSignature(info.getGraphSignature());
+        entity.setUdate(now);
+        if (entity.getCdate() == null) {
+            entity.setCdate(now);
+        }
+        definitionRepository.save(entity);
+    }
+
+    /**
+     * Stores the workflow retention columns on the deployment row. Creates the row when deploy has not yet.
+     */
+    @Transactional
+    public void saveRetention(String workflowId, WorkflowRetentionPolicyDto policy, boolean legalHoldActive) {
+        if (StringUtils.isBlank(workflowId)) {
+            return;
+        }
+        WorkflowRetentionPolicyDto effective = policy == null ? WorkflowRetentionPolicyDto.engineDefault() : policy;
+        effective.validate();
+        OffsetDateTime now = OffsetDateTime.now();
+        DeployedDefinitionEntity entity = definitionRepository.findById(workflowId)
+                .orElseGet(() -> DeployedDefinitionEntity.builder().workflowId(workflowId).cdate(now).build());
+        WorkflowRetentionPolicyDto.Mode mode = effective.getMode() == null
+                ? WorkflowRetentionPolicyDto.Mode.ENGINE_DEFAULT : effective.getMode();
+        entity.setRetentionMode(mode.name());
+        entity.setRetentionValue(switch (mode) {
+            case HOURS -> effective.getRetentionHours();
+            case DAYS -> effective.getRetentionDays();
+            case IMMEDIATE -> 0;
+            default -> null;
+        });
+        entity.setPurgeOnDeploy(effective.purgeOnDeployEnabled());
+        entity.setLegalHoldActive(legalHoldActive);
+        entity.setIncludeActivitiHistory(effective.includeActivitiHistoryEnabled());
+        entity.setRetentionUpdatedAt(now);
         entity.setUdate(now);
         if (entity.getCdate() == null) {
             entity.setCdate(now);

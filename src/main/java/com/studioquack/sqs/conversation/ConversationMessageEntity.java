@@ -1,7 +1,11 @@
 package com.studioquack.sqs.conversation;
 
+import com.studioquack.sqs.persistence.SqencV2Converter;
+import com.studioquack.sqs.persistence.SqencV2EntityListener;
 import jakarta.persistence.Column;
+import jakarta.persistence.Convert;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EntityListeners;
 import jakarta.persistence.Id;
 import jakarta.persistence.Index;
 import jakarta.persistence.Table;
@@ -18,6 +22,7 @@ import java.time.OffsetDateTime;
  * does not delete them; they stay until the user deletes the conversation.
  */
 @Entity
+@EntityListeners(SqencV2EntityListener.class)
 @Table(name = "conversation_message", indexes = {
         // The dominant read is "the whole conversation, oldest first", issued by every Duckbot start
         // node, so the conversation + ordering columns are indexed together.
@@ -57,6 +62,7 @@ public class ConversationMessageEntity {
     private String role;
 
     /** Message body. {@code text} because an assistant answer has no useful length ceiling. */
+    @Convert(converter = SqencV2Converter.ConversationContent.class)
     @Column(name = "content", columnDefinition = "text")
     private String content;
 
@@ -64,6 +70,7 @@ public class ConversationMessageEntity {
      * Attachments as a JSON array. Stored denormalised rather than in a child table: it is always read
      * and written with its message and never queried across conversations, so a join would buy nothing.
      */
+    @Convert(converter = SqencV2Converter.ConversationAttachments.class)
     @Column(name = "attachments_json", columnDefinition = "text")
     private String attachmentsJson;
 

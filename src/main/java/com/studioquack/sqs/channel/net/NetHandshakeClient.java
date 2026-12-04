@@ -150,7 +150,8 @@ public class NetHandshakeClient {
                 firstNonBlank(hr.meshCaCertPem(), hr.meshCaCert()),
                 firstNonBlank(hr.listenerCertPem(), hr.listenerCert()),
                 hr.envName(),
-                hr.networkRules(), hr.outboundNetworkRules(), hr.crossEnvInbound());
+                hr.networkRules(), hr.outboundNetworkRules(), hr.crossEnvInbound(),
+                hr.allowedControlPlaneIps());
         // Nothing from the response reaches sq-net argv, TLS trust, the rule store or the
         // peer directory until every field has been parsed and bounded. A refusal keeps the
         // previous handshake's state in force.
@@ -394,7 +395,8 @@ public class NetHandshakeClient {
             String envName,
             List<NetworkRuleStore.Rule> networkRules,
             List<NetworkRuleStore.OutboundRule> outboundNetworkRules,
-            List<com.studioquack.sqs.entitlement.CrossEnvInboundGrant> crossEnvInbound) {
+            List<com.studioquack.sqs.entitlement.CrossEnvInboundGrant> crossEnvInbound,
+            List<String> allowedControlPlaneIps) {
     }
 
     /**

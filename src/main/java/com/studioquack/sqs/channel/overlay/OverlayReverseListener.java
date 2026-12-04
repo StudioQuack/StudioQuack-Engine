@@ -39,7 +39,10 @@ import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
@@ -123,6 +126,8 @@ public final class OverlayReverseListener {
     /** Disabled by default (404): all live overlay commands use {@code POST /sqvm/v1/command}. */
     private volatile boolean legacyJobsEndpointEnabled = false;
     private volatile ChannelKemIkm channelKemIkm;
+    private volatile com.studioquack.sqs.channel.TamperEventReporter tamperEventReporter;
+    private volatile ControlPlaneGate controlPlaneGate = ControlPlaneGate.open();
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile HttpsServer server;
@@ -177,6 +182,56 @@ public final class OverlayReverseListener {
     /** Wires the hybrid KEM IKM holder for MAC verification on {@code /sqvm/v1/jobs} when enabled. */
     public void setChannelKemIkm(ChannelKemIkm channelKemIkm) {
         this.channelKemIkm = channelKemIkm;
+    }
+
+    public void setTamperEventReporter(com.studioquack.sqs.channel.TamperEventReporter tamperEventReporter) {
+        this.tamperEventReporter = tamperEventReporter;
+    }
+
+    /**
+     * When true, an empty delivered allowlist denies every non-matching source.
+     */
+    public void setControlPlaneIpEnforce(boolean enforce) {
+        ControlPlaneGate current = this.controlPlaneGate;
+        this.controlPlaneGate = new ControlPlaneGate(enforce, current.delivered(), current.allowed());
+    }
+
+    /**
+     * Replaces the dispatch-listener source set. An empty collection fails closed once enforcement is on.
+     */
+    public void updateAllowedControlPlaneIps(Collection<String> ips) {
+        Set<InetAddress> next = new LinkedHashSet<>();
+        if (ips != null) {
+            for (String ip : ips) {
+                InetAddress parsed = literalAddress(ip);
+                if (parsed != null) {
+                    next.add(parsed);
+                }
+            }
+        }
+        ControlPlaneGate current = this.controlPlaneGate;
+        this.controlPlaneGate = new ControlPlaneGate(current.enforce(), true, Set.copyOf(next));
+    }
+
+    /**
+     * True when this source must be refused before a request body is read.
+     * An allowlist that has not been delivered does not refuse loopback.
+     */
+    public boolean rejectsControlPlaneSource(InetAddress remote) {
+        ControlPlaneGate gate = this.controlPlaneGate;
+        boolean active = !gate.allowed().isEmpty() || (gate.enforce() && gate.delivered());
+        if (!active) {
+            return false;
+        }
+        if (remote == null || gate.allowed().isEmpty()) {
+            return true;
+        }
+        for (InetAddress allowed : gate.allowed()) {
+            if (allowed.equals(remote)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -485,6 +540,9 @@ public final class OverlayReverseListener {
 
     private void route(HttpExchange ex) throws IOException {
         try {
+            if (rejectControlPlaneSource(ex)) {
+                return;
+            }
             if (ex instanceof com.sun.net.httpserver.HttpsExchange https) {
                 HybridTls.logNegotiatedOnce(https.getSSLSession(), "overlay-reverse");
             }
@@ -738,13 +796,70 @@ public final class OverlayReverseListener {
         String expectedSha = firstNonBlank(
                 ex.getRequestHeaders().getFirst("X-SQ-Expected-Sha256"),
                 query.get("expectedSha256"));
+        String expectedSha512 = firstNonBlank(
+                ex.getRequestHeaders().getFirst("X-SQ-Expected-Sha512"),
+                query.get("expectedSha512"));
         OciImageBlobIngestService.Result result = ociIngest.ingest(
                 ref, query.get("envId"), query.get("displayName"), ex.getRequestBody(), bearer,
-                expectedSha);
+                expectedSha, expectedSha512);
         writeJson(ex, result.httpStatus(), mapper.writeValueAsString(result.body()));
     }
 
     // Helpers ------------------------------------------------------------
+
+    private boolean rejectControlPlaneSource(HttpExchange ex) throws IOException {
+        InetAddress remote = ex.getRemoteAddress() == null ? null : ex.getRemoteAddress().getAddress();
+        if (!rejectsControlPlaneSource(remote)) {
+            return false;
+        }
+        String host = remote == null ? "unknown" : remote.getHostAddress();
+        com.studioquack.sqs.channel.TamperEventReporter reporter = this.tamperEventReporter;
+        if (reporter != null) {
+            reporter.report("overlay.control_ip.rejected",
+                    "sourceIp=" + host + " listenerPort=9876 layer=JVM");
+        }
+        writeError(ex, 403, "Error_ControlPlaneIpDenied", "control plane source address refused");
+        return true;
+    }
+
+    private static InetAddress literalAddress(String ip) {
+        if (ip == null) {
+            return null;
+        }
+        String s = ip.trim();
+        if (s.isEmpty() || s.indexOf('/') >= 0 || s.indexOf('%') >= 0) {
+            return null;
+        }
+        try {
+            if (s.indexOf(':') >= 0) {
+                return InetAddress.getByName(s);
+            }
+            String[] parts = s.split("\\.", -1);
+            if (parts.length != 4) {
+                return null;
+            }
+            byte[] bytes = new byte[4];
+            for (int i = 0; i < 4; i++) {
+                if (parts[i].isEmpty() || (parts[i].length() > 1 && parts[i].charAt(0) == '0')) {
+                    return null;
+                }
+                int n = Integer.parseInt(parts[i]);
+                if (n < 0 || n > 255) {
+                    return null;
+                }
+                bytes[i] = (byte) n;
+            }
+            return InetAddress.getByAddress(bytes);
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    private record ControlPlaneGate(boolean enforce, boolean delivered, Set<InetAddress> allowed) {
+        private static ControlPlaneGate open() {
+            return new ControlPlaneGate(false, false, Set.of());
+        }
+    }
 
     private void writeJson(HttpExchange ex, int status, String json) throws IOException {
         byte[] out = json == null ? new byte[0] : json.getBytes(StandardCharsets.UTF_8);

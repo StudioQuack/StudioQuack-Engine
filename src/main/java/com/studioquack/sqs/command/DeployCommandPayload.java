@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.studioquack.common.dto.flow.EdgeDto;
 import com.studioquack.common.dto.flow.NodeDto;
 import com.studioquack.common.dto.flow.TemplateDto;
+import com.studioquack.common.dto.flow.WorkflowRetentionPolicyDto;
 import com.studioquack.sqs.engine.WorkflowGraph;
 
 import java.util.List;
@@ -55,7 +56,9 @@ public record DeployCommandPayload(
         Integer projectVersion,
         String workflowShortCode,
         Map<String, Object> globalParams,
-        Map<String, Object> projectVariables) {
+        Map<String, Object> projectVariables,
+        WorkflowRetentionPolicyDto retentionPolicy,
+        Boolean legalHoldActive) {
 
     /**
      * A deploy with no draft namespace (a published version, or an older BE that predates the field).
@@ -64,7 +67,7 @@ public record DeployCommandPayload(
                                 List<EdgeDto> edges, List<TemplateDto> templates, String graphSignature,
                                 boolean redeploy, boolean ephemeral) {
         this(workflowId, version, name, nodes, edges, templates, graphSignature, redeploy, ephemeral,
-                null, null, null, null, null, null);
+                null, null, null, null, null, null, null, null);
     }
 
     /**
@@ -74,7 +77,24 @@ public record DeployCommandPayload(
                                 List<EdgeDto> edges, List<TemplateDto> templates, String graphSignature,
                                 boolean redeploy, boolean ephemeral, String draftToken) {
         this(workflowId, version, name, nodes, edges, templates, graphSignature, redeploy, ephemeral,
-                draftToken, null, null, null, null, null);
+                draftToken, null, null, null, null, null, null, null);
+    }
+
+    /**
+     * A payload from a control plane that does not send a retention policy.
+     */
+    public DeployCommandPayload(String workflowId, String version, String name, List<NodeDto> nodes,
+                                List<EdgeDto> edges, List<TemplateDto> templates, String graphSignature,
+                                boolean redeploy, boolean ephemeral, String draftToken,
+                                String projectShortCode, Integer projectVersion, String workflowShortCode,
+                                Map<String, Object> globalParams, Map<String, Object> projectVariables) {
+        this(workflowId, version, name, nodes, edges, templates, graphSignature, redeploy, ephemeral,
+                draftToken, projectShortCode, projectVersion, workflowShortCode, globalParams, projectVariables,
+                null, null);
+    }
+
+    public boolean legalHoldActiveFlag() {
+        return Boolean.TRUE.equals(legalHoldActive);
     }
 
     /**

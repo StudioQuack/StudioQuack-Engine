@@ -1,12 +1,18 @@
 package com.studioquack.sqs.release;
 
+import org.bouncycastle.jce.provider.BouncyCastleProvider;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
+import java.security.PrivateKey;
+import java.security.Provider;
 import java.security.Signature;
 import java.util.Base64;
+import java.util.HexFormat;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -115,5 +121,96 @@ class ReleaseSignatureVerifierTest {
         ReleaseSignatureVerifier v = new ReleaseSignatureVerifier(List.of(), true);
         assertThrows(ReleaseSignatureException.class,
                 () -> v.verify("m", MANIFEST, "AAAA".getBytes(StandardCharsets.US_ASCII)));
+    }
+
+    private static KeyPair edKey;
+    private static KeyPair mldsaKey;
+    private static KeyPair slhKey;
+    private static byte[] goodV3;
+
+    @BeforeAll
+    static void signV3Fixture() throws Exception {
+        edKey = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        mldsaKey = KeyPairGenerator.getInstance("ML-DSA-87").generateKeyPair();
+        Provider bc = new BouncyCastleProvider();
+        slhKey = KeyPairGenerator.getInstance("SLH-DSA-SHA2-192S", bc).generateKeyPair();
+        goodV3 = envelope(MANIFEST, edKey, mldsaKey, slhKey, bc);
+    }
+
+    @Test
+    void validV3_isAccepted() {
+        assertDoesNotThrow(() -> v3Verifier().verifyV3("m", MANIFEST, goodV3));
+    }
+
+    @Test
+    void oneBitTamperInEd25519_failsClosed() {
+        assertThrows(ReleaseSignatureException.class,
+                () -> v3Verifier().verifyV3("m", MANIFEST, flipSignatureBit(goodV3, "ed25519")));
+    }
+
+    @Test
+    void oneBitTamperInMldsa87_failsClosed() {
+        assertThrows(ReleaseSignatureException.class,
+                () -> v3Verifier().verifyV3("m", MANIFEST, flipSignatureBit(goodV3, "mldsa87")));
+    }
+
+    @Test
+    void oneBitTamperInSlhdsa192s_failsClosed() {
+        assertThrows(ReleaseSignatureException.class,
+                () -> v3Verifier().verifyV3("m", MANIFEST, flipSignatureBit(goodV3, "slhdsa192s")));
+    }
+
+    @Test
+    void oneBitTamperInManifest_failsClosed() {
+        byte[] tampered = MANIFEST.clone();
+        tampered[0] = (byte) (tampered[0] ^ 0x01);
+        assertThrows(ReleaseSignatureException.class,
+                () -> v3Verifier().verifyV3("m", tampered, goodV3));
+    }
+
+    @Test
+    void missingV3_failsClosedWhenRequired_andV2StillVerifiesWhenNot() throws Exception {
+        byte[] v2 = sigFile(edKey, MANIFEST);
+        ReleaseSignatureVerifier required = v3Verifier();
+        assertThrows(ReleaseSignatureException.class,
+                () -> required.verifyBest("m", MANIFEST, null, v2, true));
+        ReleaseSignatureVerifier optional = new ReleaseSignatureVerifier(
+                List.of(pub(edKey)), pub(mldsaKey), pub(slhKey), false);
+        assertDoesNotThrow(() -> optional.verifyBest("m", MANIFEST, null, v2, false));
+        assertDoesNotThrow(() -> optional.verifyBest("m", MANIFEST, goodV3, null, false));
+    }
+
+    private static ReleaseSignatureVerifier v3Verifier() {
+        return new ReleaseSignatureVerifier(List.of(pub(edKey)), pub(mldsaKey), pub(slhKey), true);
+    }
+
+    private static byte[] envelope(byte[] manifest, KeyPair ed, KeyPair ml, KeyPair slh, Provider bc) throws Exception {
+        String sha512 = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-512").digest(manifest));
+        byte[] message = ReleaseSignatureVerifier.domainMessage(manifest);
+        String json = "{\"version\":3,\"manifestSha512\":\"" + sha512
+                + "\",\"keyId\":\"" + ReleaseSignatureVerifier.KEY_ID
+                + "\",\"signatures\":{\"ed25519\":\"" + sign("Ed25519", null, ed.getPrivate(), message)
+                + "\",\"mldsa87\":\"" + sign("ML-DSA-87", null, ml.getPrivate(), message)
+                + "\",\"slhdsa192s\":\"" + sign("SLH-DSA-SHA2-192S", bc, slh.getPrivate(), message)
+                + "\"}}\n";
+        return json.getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private static String sign(String jca, Provider provider, PrivateKey key, byte[] message) throws Exception {
+        Signature signature = provider == null ? Signature.getInstance(jca) : Signature.getInstance(jca, provider);
+        signature.initSign(key);
+        signature.update(message);
+        return Base64.getEncoder().encodeToString(signature.sign());
+    }
+
+    /** Flip one bit of a signature field and re-encode it into a copy of the envelope. */
+    private static byte[] flipSignatureBit(byte[] json, String field) {
+        String text = new String(json, StandardCharsets.US_ASCII);
+        String b64 = ReleaseSignatureVerifier.field(text, field);
+        byte[] raw = Base64.getDecoder().decode(b64);
+        raw[0] = (byte) (raw[0] ^ 0x01);
+        String flipped = Base64.getEncoder().encodeToString(raw);
+        String needle = "\"" + field + "\":\"" + b64 + "\"";
+        return text.replace(needle, "\"" + field + "\":\"" + flipped + "\"").getBytes(StandardCharsets.US_ASCII);
     }
 }

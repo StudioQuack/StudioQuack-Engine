@@ -58,7 +58,12 @@ public class SecureEnvelope {
      */
     private String jobKey;
 
-    /** HKDF salt — base64-encoded 16 random bytes. */
+    /**
+     * Epoch millis bound into the v2 AAD. Absent on a v1 envelope.
+     */
+    private Long issuedAtEpochMs;
+
+    /** HKDF salt — base64-encoded random bytes (16 on v1, 32 on v2). */
     private String salt;
 
     /** AES-GCM nonce — base64-encoded 12 random bytes. */

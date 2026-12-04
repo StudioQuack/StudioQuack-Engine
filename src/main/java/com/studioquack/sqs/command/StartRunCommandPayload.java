@@ -18,6 +18,7 @@ import java.util.Map;
  * @param seedVars REF-ONLY start variables (optional)
  * @param seedContext optional node context to seal into the store, yielding the seed ref
  * @param logMode per-run log policy (optional; defaults to {@link RunLogMode#STREAM})
+ * @param runOrigin server-stamped origin. {@code DESIGNER_TEST} selects a live stream.
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record StartRunCommandPayload(
@@ -26,14 +27,21 @@ public record StartRunCommandPayload(
         String processDefinitionId,
         Map<String, Object> seedVars,
         ExecutionContext seedContext,
-        RunLogMode logMode) {
+        RunLogMode logMode,
+        String runOrigin) {
 
     /**
      * Back-compat convenience: a payload with no explicit log mode (defaults to STREAM).
      */
     public StartRunCommandPayload(String workflowExecutionId, String processKey, String processDefinitionId,
                                   Map<String, Object> seedVars, ExecutionContext seedContext) {
-        this(workflowExecutionId, processKey, processDefinitionId, seedVars, seedContext, null);
+        this(workflowExecutionId, processKey, processDefinitionId, seedVars, seedContext, null, null);
+    }
+
+    /** Payload that names a log mode and no origin. */
+    public StartRunCommandPayload(String workflowExecutionId, String processKey, String processDefinitionId,
+                                  Map<String, Object> seedVars, ExecutionContext seedContext, RunLogMode logMode) {
+        this(workflowExecutionId, processKey, processDefinitionId, seedVars, seedContext, logMode, null);
     }
 
     /**
@@ -62,5 +70,21 @@ public record StartRunCommandPayload(
      */
     public RunLogMode logModeOrDefault() {
         return logMode == null ? RunLogMode.STREAM : logMode;
+    }
+
+    /**
+     * Designer tests stream. Any other server origin is metadata-only. A missing origin keeps
+     * the legacy STREAM or BATCH value so an older control plane still parses.
+     */
+    public RunLogMode resolvedMode() {
+        if (runOrigin != null && !runOrigin.isBlank()) {
+            return "DESIGNER_TEST".equalsIgnoreCase(runOrigin.trim())
+                    ? RunLogMode.DESIGNER_STREAM
+                    : RunLogMode.METADATA_ONLY;
+        }
+        if (logMode == null || logMode == RunLogMode.STREAM) {
+            return RunLogMode.STREAM;
+        }
+        return logMode;
     }
 }

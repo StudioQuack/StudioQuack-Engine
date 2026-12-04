@@ -23,6 +23,7 @@ import com.studioquack.sqs.channel.overlay.OverlayPeerListener;
 import com.studioquack.sqs.channel.overlay.OverlayReverseListener;
 import com.studioquack.sqs.channel.wg.MeshPeerSetChangedEvent;
 import com.studioquack.sqs.channel.wg.LinuxOverlayFirewall;
+import com.studioquack.sqs.channel.wg.MacOsOverlayFirewall;
 import com.studioquack.sqs.channel.wg.WindowsOverlayFirewall;
 import com.studioquack.sqs.maintenance.DaemonLifecycleService;
 import com.studioquack.sqs.maintenance.HostServiceUninstaller;
@@ -904,10 +905,31 @@ public class SqsChannelBootstrap {
         if (hubList != null) {
             hubList.replace(result.hubAddresses());
         }
+        pinControlPlaneIps(result.allowedControlPlaneIps());
         String overlayIp = currentOverlayIp();
         notifyEgressUp(overlayIp);
         if (statusWatcher != null && overlayIp != null) {
             statusWatcher.seedIp(overlayIp);
+        }
+    }
+
+    /**
+     * Applies a delivered dispatch-address list to the host filter and the listener.
+     * A missing list leaves the previous pin in place.
+     */
+    private void pinControlPlaneIps(java.util.List<String> ips) {
+        if (ips == null) {
+            return;
+        }
+        int apiPort = props.getNet().getDaemonApiPort();
+        LinuxOverlayFirewall.ensureWithControlPlaneIps(overlayInterfaceName(), apiPort, overlayExecutePort, ips);
+        WindowsOverlayFirewall.ensureWithControlPlaneIps(apiPort, overlayExecutePort, ips);
+        MacOsOverlayFirewall.ensureWithControlPlaneIps(overlayInterfaceName(), apiPort, overlayExecutePort, ips);
+        OverlayReverseListener listener = this.overlayListener;
+        if (listener != null) {
+            listener.setTamperEventReporter(tamperEventReporter);
+            listener.setControlPlaneIpEnforce(true);
+            listener.updateAllowedControlPlaneIps(ips);
         }
     }
 
@@ -1309,8 +1331,12 @@ public class SqsChannelBootstrap {
                     executionHaltGuard.onOverlayContact();
                 }
             });
+            listener.setTamperEventReporter(tamperEventReporter);
             listener.start();
             this.overlayListener = listener;
+            if (lastHandshake != null) {
+                pinControlPlaneIps(lastHandshake.allowedControlPlaneIps());
+            }
             log.info("channel/overlay: reverse listener started bind={} port={} (mTLS, client-cert required)",
                     bindHost, port);
         } catch (Exception ex) {

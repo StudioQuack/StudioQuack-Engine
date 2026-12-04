@@ -12,10 +12,6 @@ public enum KemSchema {
     /** IKM from an X25519 and ML-KEM-768 transcript established at enrolment. */
     HYBRID_X25519_MLKEM768,
 
-    /**
-     * v2 contract — same shape as {@link #HYBRID_X25519_MLKEM768}
-     * but with the larger ML-KEM-1024 parameter set for higher
-     * post-quantum security margin. Reserved.
-     */
+    /** IKM from an X25519 and ML-KEM-1024 transcript established at enrolment. */
     HYBRID_X25519_MLKEM1024;
 }

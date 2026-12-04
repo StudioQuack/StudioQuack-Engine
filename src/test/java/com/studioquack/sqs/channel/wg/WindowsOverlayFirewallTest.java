@@ -24,4 +24,14 @@ class WindowsOverlayFirewallTest {
         assertTrue(toRemove.contains(peerRule));
         assertTrue(toRemove.contains(WindowsOverlayFirewall.LEGACY_RULE_NAME));
     }
+
+    @Test
+    void dispatchRemoteAddressIsAnExactList() {
+        String csv = WindowsOverlayFirewall.remoteAddressList(
+                List.of("100.64.0.10", "100.64.0.11", "0.0.0.0/0", "::/0"));
+        assertEquals("100.64.0.10,100.64.0.11", csv);
+        assertTrue(!csv.contains("100.64.0.0/10"));
+        assertEquals(WindowsOverlayFirewall.DEFAULT_OVERLAY_REMOTE, "100.64.0.0/10");
+        assertEquals(null, WindowsOverlayFirewall.remoteAddressList(List.of("0.0.0.0/0", "::/0")));
+    }
 }

@@ -62,6 +62,17 @@ public class RunLogModeRegistry {
         return modeOf(businessKey) == RunLogMode.BATCH;
     }
 
+    /** True when the run ships metadata and keeps payloads on this host. */
+    public boolean isMetadataOnly(String businessKey) {
+        return modeOf(businessKey) == RunLogMode.METADATA_ONLY;
+    }
+
+    /** True for a live designer mirror, including the legacy {@link RunLogMode#STREAM} value. */
+    public boolean isDesignerStream(String businessKey) {
+        RunLogMode mode = modeOf(businessKey);
+        return mode == RunLogMode.STREAM || mode == RunLogMode.DESIGNER_STREAM;
+    }
+
     /**
      * Used exactly once: a function-port sub-PI child's PROCESS_STARTED can fire on the engine thread
      * BEFORE {@code HelperExecuteService}'s register call returns (both race), and the default BATCH

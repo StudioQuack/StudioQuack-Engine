@@ -64,6 +64,30 @@ class LinuxOverlayFirewallTest {
     }
 
     @Test
+    void controlPlaneIpsPinDispatchAndLeavePeerAndRelayOpen() {
+        List<List<String>> plan = LinuxOverlayFirewall.plan(
+                "iptables", "sqnet0", List.of(8443, 9876, 15432), false,
+                List.of("100.64.0.10", "100.64.0.11"), 9876);
+        String text = joined(plan);
+        assertTrue(text.contains("-s 100.64.0.10/32 -m tcp --dport 9876 -j ACCEPT"));
+        assertTrue(text.contains("-s 100.64.0.11/32 -m tcp --dport 9876 -j ACCEPT"));
+        assertTrue(text.contains("--dport 8443 -j ACCEPT"));
+        assertTrue(text.contains("--dport 15432 -j ACCEPT"));
+        assertTrue(text.contains("--dport 9876 -j DROP"));
+        assertFalse(unscopedDispatchAccept(plan, "9876"));
+        assertTrue(text.contains("ESTABLISHED,RELATED"));
+
+        List<List<String>> v6 = LinuxOverlayFirewall.plan(
+                "ip6tables", "sqnet0", List.of(8443, 9876), false,
+                List.of("100.64.0.10", "fd7a:115c:a1e0::a"), 9876);
+        String v6text = joined(v6);
+        assertTrue(v6text.contains("-s fd7a:115c:a1e0::a/128 -m tcp --dport 9876 -j ACCEPT"));
+        assertFalse(v6text.contains("100.64.0.10"));
+        assertTrue(v6text.contains("--dport 8443 -j ACCEPT"));
+        assertFalse(unscopedDispatchAccept(v6, "9876"));
+    }
+
+    @Test
     void refusesAnInterfaceNameThatIsNotADeviceToken() {
         assertFalse(LinuxOverlayFirewall.validIface("sqnet0; iptables"));
         assertFalse(LinuxOverlayFirewall.validIface("-i"));
@@ -71,6 +95,17 @@ class LinuxOverlayFirewallTest {
         assertTrue(LinuxOverlayFirewall.validIface("sqnet0"));
         LinuxOverlayFirewall.ensure("sqnet0 && rm", 9876, 8443);
         assertEquals(List.of(), LinuxOverlayFirewall.allowedTcpPorts());
+    }
+
+    private static boolean unscopedDispatchAccept(List<List<String>> plan, String port) {
+        String needle = "--dport " + port + " -j ACCEPT";
+        for (List<String> cmd : plan) {
+            String joined = String.join(" ", cmd);
+            if (joined.contains(needle) && !joined.contains("-s ")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean has(List<List<String>> plan, String... expected) {

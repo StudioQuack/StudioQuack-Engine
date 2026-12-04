@@ -87,6 +87,7 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
     private static final int UNTAR_DIAG_CAP_BYTES = 64 * 1024;
     static final Pattern MANIFEST_FILE_PATTERN = Pattern.compile("^[A-Za-z0-9._-]+\\.tar\\.gz$");
     private static final Pattern SHA256_HEX_PATTERN = Pattern.compile("^[0-9a-fA-F]{64}$");
+    private static final Pattern SHA512_HEX_PATTERN = Pattern.compile("^[0-9a-fA-F]{128}$");
     private static final String VERSION_STATE_REL = "config/installed-node-library-version.state";
 
     /** {@code updateState} values in {@link NodeLibrarySnapshot} (wire contract with the BE/FE). */
@@ -116,6 +117,9 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
     private final ReleaseHttpClient releaseHttp;
     /** Pinned-key check on the manifest: the sha256 it carries is only as good as its origin. */
     private final ReleaseSignatureVerifier releaseSignatures;
+    /** Injected true in production. Direct construction keeps the .sig.v2 fallback. */
+    @Value("${sqs.release.signing.require-v3:true}")
+    private boolean requireReleaseV3;
 
     private final boolean enabled;
     private final String backendBaseUrl;
@@ -708,6 +712,9 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
             return false; // reason recorded inside
         }
         verifySha256(tarball, manifest.sha256());
+        if (manifest.sha512() != null) {
+            verifySha512(tarball, manifest.sha512());
+        }
 
         // Reuse a complete extract from a previous attempt that failed at BUILDING —
         // delete+untar is wasted work when the sha256-verified tree is already on disk.
@@ -873,17 +880,17 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
                         url, resp.statusCode());
                 return null;
             }
-            HttpResponse<byte[]> sigResp = releaseHttp.client().send(
-                    releaseHttp.get(URI.create(url + ".sig.v2"), HTTP_READ).build(),
-                    HttpResponse.BodyHandlers.ofByteArray());
-            if (sigResp.statusCode() != 200 && sigResp.statusCode() != 404) {
-                log.info("builtin-lib: automatic update check: manifest signature GET {}.sig.v2 → HTTP {}",
-                        url, sigResp.statusCode());
+            ReleaseSigs sigs;
+            try {
+                sigs = fetchReleaseSignatures(url);
+            } catch (IOException sigError) {
+                log.info("builtin-lib: automatic update check: manifest signature GET {} → {}",
+                        url, sigError.getMessage());
                 return null;
             }
-            byte[] signature = sigResp.statusCode() == 200 ? sigResp.body() : null;
             try {
-                releaseSignatures.verify("node-library manifest", resp.body(), signature);
+                releaseSignatures.verifyBest("node-library manifest", resp.body(),
+                        sigs.v3(), sigs.v2(), requireReleaseV3);
             } catch (ReleaseSignatureException e) {
                 log.error("builtin-lib: automatic update check refused: {}", e.getMessage());
                 return null;
@@ -910,33 +917,36 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
                 HttpResponse<byte[]> resp = releaseHttp.client().send(
                         releaseHttp.get(manifestUri, HTTP_READ).build(),
                         HttpResponse.BodyHandlers.ofByteArray());
-                HttpResponse<byte[]> sigResp = resp.statusCode() != 200 ? null : releaseHttp.client().send(
-                        releaseHttp.get(URI.create(url + ".sig.v2"), HTTP_READ).build(),
-                        HttpResponse.BodyHandlers.ofByteArray());
                 if (resp.statusCode() != 200) {
                     fail("manifest GET " + url + " → HTTP " + resp.statusCode());
                     log.warn("builtin-lib: manifest GET {} → HTTP {} (attempt {}/{})", url,
                             resp.statusCode(), attempt, FETCH_ATTEMPTS);
-                } else if (sigResp.statusCode() != 200 && sigResp.statusCode() != 404) {
-                    fail("manifest signature GET " + url + ".sig.v2 → HTTP " + sigResp.statusCode());
-                    log.warn("builtin-lib: manifest signature GET {}.sig.v2 → HTTP {} (attempt {}/{})", url,
-                            sigResp.statusCode(), attempt, FETCH_ATTEMPTS);
                 } else {
+                    ReleaseSigs sigs = null;
                     try {
-                        releaseSignatures.verify("node-library manifest", resp.body(),
-                                sigResp.statusCode() == 200 ? sigResp.body() : null);
-                    } catch (ReleaseSignatureException e) {
-                        fail(e.getMessage());
-                        log.error("builtin-lib: {} — refusing to download or build", e.getMessage());
-                        return null;
+                        sigs = fetchReleaseSignatures(url);
+                    } catch (IOException sigError) {
+                        fail("manifest signature GET " + url + " → " + sigError.getMessage());
+                        log.warn("builtin-lib: manifest signature GET {} failed: {} (attempt {}/{})", url,
+                                sigError.getMessage(), attempt, FETCH_ATTEMPTS);
                     }
-                    Manifest manifest = manifestFields(resp.body());
-                    if (manifest == null) {
-                        fail("manifest at " + url + " missing/invalid file+sha256");
-                        log.warn("builtin-lib: manifest at {} missing/invalid file+sha256", url);
-                        return null;
+                    if (sigs != null) {
+                        try {
+                            releaseSignatures.verifyBest("node-library manifest", resp.body(),
+                                    sigs.v3(), sigs.v2(), requireReleaseV3);
+                        } catch (ReleaseSignatureException e) {
+                            fail(e.getMessage());
+                            log.error("builtin-lib: {} — refusing to download or build", e.getMessage());
+                            return null;
+                        }
+                        Manifest manifest = manifestFields(resp.body());
+                        if (manifest == null) {
+                            fail("manifest at " + url + " missing/invalid file+sha256");
+                            log.warn("builtin-lib: manifest at {} missing/invalid file+sha256", url);
+                            return null;
+                        }
+                        return manifest;
                     }
-                    return manifest;
                 }
             } catch (IOException e) {
                 fail("manifest GET failed: " + e);
@@ -985,7 +995,12 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
         if (!allowRollback && version != null && !isNodeLibraryVersionAllowed(version, builtAt)) {
             return null;
         }
-        return new Manifest(file, sha.toLowerCase(Locale.ROOT), version, builtAt, size);
+        String sha512 = text(node, "sha512");
+        if (sha512 != null && !SHA512_HEX_PATTERN.matcher(sha512).matches()) {
+            return null;
+        }
+        return new Manifest(file, sha.toLowerCase(Locale.ROOT), version, builtAt, size,
+                sha512 == null ? null : sha512.toLowerCase(Locale.ROOT));
     }
 
     private boolean isNodeLibraryVersionAllowed(String candidateVersion, String candidateBuiltAt) {
@@ -1110,6 +1125,33 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
     /* helpers                                                             */
     /* ------------------------------------------------------------------ */
 
+    /** Fetches .sig.v3, then .sig.v2 only when v3 is absent. Non-200/404 responses fail closed. */
+    private ReleaseSigs fetchReleaseSignatures(String manifestUrl) throws IOException, InterruptedException {
+        byte[] v3 = fetchSignatureFile(manifestUrl + ".sig.v3", 262144);
+        byte[] v2 = v3 == null ? fetchSignatureFile(manifestUrl + ".sig.v2", 4096) : null;
+        return new ReleaseSigs(v3, v2);
+    }
+
+    private byte[] fetchSignatureFile(String url, int maxBytes) throws IOException, InterruptedException {
+        HttpResponse<byte[]> resp = releaseHttp.client().send(
+                releaseHttp.get(URI.create(url), HTTP_READ).build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+        if (resp.statusCode() == 404) {
+            return null;
+        }
+        if (resp.statusCode() != 200) {
+            throw new IOException("HTTP " + resp.statusCode());
+        }
+        byte[] body = resp.body();
+        if (body == null || body.length == 0 || body.length > maxBytes) {
+            throw new IOException("missing or oversized");
+        }
+        return body;
+    }
+
+    private record ReleaseSigs(byte[] v3, byte[] v2) {
+    }
+
     /** Integrity gate: the bytes we build from are exactly what the release pipeline published. */
     private void verifySha256(Path file, String expectedSha256) throws Exception {
         String actual = sha256Hex(file);
@@ -1119,6 +1161,26 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
                     + " (expected " + abbrev(expectedSha256) + ", got " + abbrev(actual)
                     + ") — refusing to build; the cached copy was deleted");
         }
+    }
+
+    private void verifySha512(Path file, String expectedSha512) throws Exception {
+        String actual = sha512Hex(file);
+        if (!expectedSha512.equalsIgnoreCase(actual)) {
+            Files.deleteIfExists(file);
+            throw new IllegalStateException("builtin-lib: sha512 mismatch for " + file.getFileName()
+                    + " — refusing to build; the cached copy was deleted");
+        }
+    }
+
+    private static String sha512Hex(Path file) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-512");
+        try (InputStream in = Files.newInputStream(file)) {
+            byte[] buf = new byte[64 * 1024];
+            for (int n; (n = in.read(buf)) > 0; ) {
+                digest.update(buf, 0, n);
+            }
+        }
+        return HexFormat.of().formatHex(digest.digest());
     }
 
     /**
@@ -1353,9 +1415,9 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
     }
 
     /** The manifest fields the pipeline consumes. */
-    record Manifest(String file, String sha256, String version, String builtAt, long sizeBytes) {
+    record Manifest(String file, String sha256, String version, String builtAt, long sizeBytes, String sha512) {
         Manifest(String file, String sha256) {
-            this(file, sha256, null, null, -1L);
+            this(file, sha256, null, null, -1L, null);
         }
     }
 

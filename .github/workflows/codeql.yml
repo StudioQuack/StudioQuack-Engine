@@ -1,0 +1,63 @@
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 3 * * 1'
+
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: CodeQL java
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: java-kotlin
+          queries: security-extended,security-and-quality
+      - uses: github/codeql-action/autobuild@v3
+      - uses: github/codeql-action/analyze@v3
+        with:
+          category: /language:java-kotlin
+          output: codeql-sarif
+          upload: always
+      - name: Fail on high or critical alerts
+        if: always()
+        run: |
+          python3 - << 'PY'
+          import json, pathlib, sys
+          bad = []
+          for path in pathlib.Path("codeql-sarif").rglob("*.sarif"):
+              data = json.loads(path.read_text())
+              for run in data.get("runs", []):
+                  rules = {r.get("id"): r for r in run.get("tool", {}).get("driver", {}).get("rules", [])}
+                  for result in run.get("results", []):
+                      level = result.get("level", "warning")
+                      rule = rules.get(result.get("ruleId"), {})
+                      score = (rule.get("properties") or {}).get("security-severity", "0")
+                      try:
+                          severity = float(score)
+                      except ValueError:
+                          severity = 0.0
+                      if level == "error" or severity >= 7.0:
+                          text = (result.get("message") or {}).get("text", "")
+                          bad.append(f"{result.get('ruleId')} level={level} score={score} {text[:180]}")
+          if bad:
+              print("\n".join(bad))
+              sys.exit(1)
+          PY

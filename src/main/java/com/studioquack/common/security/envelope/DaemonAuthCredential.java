@@ -18,7 +18,12 @@ public final class DaemonAuthCredential {
     /** Wire prefix. Distinct from the installer bearer. */
     public static final String PREFIX = "sqikm1.";
 
+    /** Wire prefix for the SHA-384 channel credential. */
+    public static final String PREFIX_V2 = "sqikm2.";
+
     private static final String INFO_PREFIX = "studioquack.daemon-auth.v1|";
+
+    private static final String INFO_PREFIX_V2 = "studioquack.daemon-auth.v2|";
 
     private DaemonAuthCredential() {
     }
@@ -43,6 +48,21 @@ public final class DaemonAuthCredential {
         }
         byte[] mac = hmacSha256(kemIkm, (INFO_PREFIX + envId).getBytes(StandardCharsets.UTF_8));
         return PREFIX + Base64.getUrlEncoder().withoutPadding().encodeToString(mac);
+    }
+
+    /**
+     * Derives the SHA-384 channel credential. The wire value starts with {@code sqikm2.}.
+     */
+    public static String fromKemIkmV2(byte[] kemIkm, String envId) {
+        Objects.requireNonNull(kemIkm, "kemIkm");
+        if (kemIkm.length == 0) {
+            throw new IllegalArgumentException("DaemonAuthCredential: empty kemIkm");
+        }
+        if (envId == null || envId.isBlank()) {
+            throw new IllegalArgumentException("DaemonAuthCredential: blank envId");
+        }
+        byte[] mac = hmacSha384(kemIkm, (INFO_PREFIX_V2 + envId).getBytes(StandardCharsets.UTF_8));
+        return PREFIX_V2 + Base64.getUrlEncoder().withoutPadding().encodeToString(mac);
     }
 
     /**
@@ -80,6 +100,34 @@ public final class DaemonAuthCredential {
                 presented.getBytes(StandardCharsets.UTF_8));
     }
 
+    /**
+     * Accepts {@code sqikm1.} and {@code sqikm2.} for the same kemIkm and environment.
+     */
+    public static boolean matchesAny(String presented, String kemIkmB64, String envId) {
+        if (presented == null || presented.isBlank()) {
+            return false;
+        }
+        byte[] ikm = decodeIkm(kemIkmB64);
+        if (ikm == null || envId == null || envId.isBlank()) {
+            return false;
+        }
+        try {
+            String expected;
+            if (presented.startsWith(PREFIX_V2)) {
+                expected = fromKemIkmV2(ikm, envId);
+            } else if (presented.startsWith(PREFIX)) {
+                expected = fromKemIkm(ikm, envId);
+            } else {
+                return false;
+            }
+            return MessageDigest.isEqual(
+                    expected.getBytes(StandardCharsets.UTF_8),
+                    presented.getBytes(StandardCharsets.UTF_8));
+        } finally {
+            zero(ikm);
+        }
+    }
+
     private static byte[] decodeIkm(String kemIkmB64) {
         if (kemIkmB64 == null || kemIkmB64.isBlank()) {
             return null;
@@ -93,12 +141,20 @@ public final class DaemonAuthCredential {
     }
 
     private static byte[] hmacSha256(byte[] key, byte[] message) {
+        return hmac("HmacSHA256", key, message);
+    }
+
+    private static byte[] hmacSha384(byte[] key, byte[] message) {
+        return hmac("HmacSHA384", key, message);
+    }
+
+    private static byte[] hmac(String algorithm, byte[] key, byte[] message) {
         try {
-            Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(key, "HmacSHA256"));
+            Mac mac = Mac.getInstance(algorithm);
+            mac.init(new SecretKeySpec(key, algorithm));
             return mac.doFinal(message);
         } catch (GeneralSecurityException ex) {
-            throw new IllegalStateException("HmacSHA256 unavailable", ex);
+            throw new IllegalStateException(algorithm + " unavailable", ex);
         }
     }
 

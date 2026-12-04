@@ -358,7 +358,7 @@ class RunStatusEventBridgeTest {
 
         listener.onEvent(new ActivitiEntityEventImpl(execution, ActivitiEventType.PROCESS_STARTED));
 
-        assertThat(registry.isBatch("wf-local")).isTrue();
+        assertThat(registry.isMetadataOnly("wf-local")).isTrue();
         verify(callback).report(eq("wf-local"), eq(RunStatusCallback.Status.RUNNING),
                 eq("engine event PROCESS_STARTED"), eq("wfAbc"), eq(true), nullable(String.class));
     }
@@ -500,7 +500,7 @@ class RunStatusEventBridgeTest {
         listener.onEvent(new ActivitiEntityEventImpl(
                 executionWithBusinessKey("wf-local", null), ActivitiEventType.PROCESS_STARTED));
 
-        assertThat(registry.isBatch("wf-local")).isTrue();
+        assertThat(registry.isMetadataOnly("wf-local")).isTrue();
         verify(callback).report(eq("wf-local"), eq(RunStatusCallback.Status.RUNNING),
                 eq("engine event PROCESS_STARTED"), nullable(String.class), eq(true), nullable(String.class));
     }

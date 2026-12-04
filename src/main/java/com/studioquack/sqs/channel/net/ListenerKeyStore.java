@@ -10,6 +10,8 @@ import org.bouncycastle.asn1.x509.Extension;
 import org.bouncycastle.asn1.x509.ExtensionsGenerator;
 import org.bouncycastle.asn1.x509.GeneralName;
 import org.bouncycastle.asn1.x509.GeneralNames;
+import org.bouncycastle.jcajce.interfaces.MLDSAPrivateKey;
+import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.bouncycastle.operator.ContentSigner;
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.bouncycastle.pkcs.PKCS10CertificationRequest;
@@ -18,11 +20,14 @@ import org.bouncycastle.pkcs.jcajce.JcaPKCS10CertificationRequestBuilder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.PrivateKey;
+import java.security.PublicKey;
 import java.security.SecureRandom;
+import java.security.Security;
 import java.security.cert.X509Certificate;
 import java.security.spec.ECGenParameterSpec;
 import java.security.spec.PKCS8EncodedKeySpec;
@@ -79,7 +84,8 @@ public final class ListenerKeyStore {
         if (pair == null) {
             pair = generate();
             persist(keyPath, dir.resolve(PUB_FILE), sealed, pair, requireCustody);
-            log.info("channel/net: generated listener EC P-256 identity at {}", keyPath);
+            log.info("channel/net: generated listener {} identity at {}",
+                    pair.getPublic().getAlgorithm(), keyPath);
         }
         return new ListenerKeyStore(pair);
     }
@@ -109,15 +115,47 @@ public final class ListenerKeyStore {
         extGen.addExtension(Extension.subjectAlternativeName, false,
                 new GeneralNames(new GeneralName(GeneralName.dNSName, cn)));
         builder.addAttribute(PKCSObjectIdentifiers.pkcs_9_at_extensionRequest, extGen.generate());
-        ContentSigner signer = new JcaContentSignerBuilder("SHA256withECDSA").build(privateKey);
+        String sigAlg = csrSignatureAlgorithm();
+        JcaContentSignerBuilder signerBuilder = new JcaContentSignerBuilder(sigAlg);
+        if (sigAlg.startsWith("ML-DSA")) {
+            signerBuilder.setProvider(BouncyCastleProvider.PROVIDER_NAME);
+        }
+        ContentSigner signer = signerBuilder.build(privateKey);
         PKCS10CertificationRequest csr = builder.build(signer);
         return pemWrap("CERTIFICATE REQUEST", csr.getEncoded());
     }
 
     private static KeyPair generate() throws Exception {
+        if (Boolean.getBoolean("sqs.pki.pq-enabled")) {
+            return generateMlDsa();
+        }
         KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
         kpg.initialize(new ECGenParameterSpec("secp256r1"), new SecureRandom());
         return kpg.generateKeyPair();
+    }
+
+    private static KeyPair generateMlDsa() throws Exception {
+        ensureBc();
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("ML-DSA-65", BouncyCastleProvider.PROVIDER_NAME);
+        return kpg.generateKeyPair();
+    }
+
+    private String csrSignatureAlgorithm() {
+        String alg = privateKey.getAlgorithm() == null ? "" : privateKey.getAlgorithm().toUpperCase();
+        if (alg.contains("ML-DSA") || alg.contains("MLDSA")) {
+            ensureBc();
+            return "ML-DSA-65";
+        }
+        if (alg.contains("RSA")) {
+            return "SHA256withRSA";
+        }
+        return "SHA256withECDSA";
+    }
+
+    private static void ensureBc() {
+        if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+            Security.addProvider(new BouncyCastleProvider());
+        }
     }
 
     private static KeyPair load(Path keyPath, Path pubPath, DaemonBoundSealedStore sealed,
@@ -143,11 +181,8 @@ public final class ListenerKeyStore {
             if (pkcs8 == null || pkcs8.length == 0 || !Files.isRegularFile(pubPath)) {
                 return null;
             }
-            KeyFactory kf = KeyFactory.getInstance("EC");
-            PrivateKey priv = kf.generatePrivate(new PKCS8EncodedKeySpec(pkcs8));
             byte[] spki = decodePemOrDer(Files.readAllBytes(pubPath));
-            java.security.PublicKey pub = kf.generatePublic(new java.security.spec.X509EncodedKeySpec(spki));
-            return new KeyPair(pub, priv);
+            return keysFromPkcs8(pkcs8, spki);
         } catch (SecretStoreUnavailableException | SecurityException ex) {
             throw ex;
         } catch (Exception ex) {
@@ -196,6 +231,28 @@ public final class ListenerKeyStore {
         }
         Path marker = keyPath.resolveSibling(keyPath.getFileName().toString() + ".sealed");
         return Files.exists(marker);
+    }
+
+    private static KeyPair keysFromPkcs8(byte[] pkcs8, byte[] spki) throws Exception {
+        PKCS8EncodedKeySpec privateSpec = new PKCS8EncodedKeySpec(pkcs8);
+        java.security.spec.X509EncodedKeySpec publicSpec = new java.security.spec.X509EncodedKeySpec(spki);
+        for (String alg : new String[]{"EC", "RSA"}) {
+            try {
+                KeyFactory kf = KeyFactory.getInstance(alg);
+                PrivateKey priv = kf.generatePrivate(privateSpec);
+                PublicKey pub = kf.generatePublic(publicSpec);
+                return new KeyPair(pub, priv);
+            } catch (GeneralSecurityException ignored) {
+                // Try the next algorithm. An EC keystore must keep loading after ML-DSA support lands.
+            }
+        }
+        ensureBc();
+        KeyFactory kf = KeyFactory.getInstance("ML-DSA-65", BouncyCastleProvider.PROVIDER_NAME);
+        PrivateKey priv = kf.generatePrivate(privateSpec);
+        PublicKey pub = priv instanceof MLDSAPrivateKey mldsa && mldsa.getPublicKey() != null
+                ? mldsa.getPublicKey()
+                : kf.generatePublic(publicSpec);
+        return new KeyPair(pub, priv);
     }
 
     static String pemWrap(String type, byte[] der) {

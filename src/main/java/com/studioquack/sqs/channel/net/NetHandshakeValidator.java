@@ -68,6 +68,50 @@ public final class NetHandshakeValidator {
         requireNoControlChars("meshVerificationKey", r.meshVerificationKey());
         requirePemOrBlank("meshCaCertPem", r.meshCaCertPem());
         requirePemOrBlank("listenerCertPem", r.listenerCertPem());
+        requireAllowedControlPlaneIps(r.allowedControlPlaneIps());
+    }
+
+    /**
+     * Accepts a missing list. A present list must be host addresses in the overlay range or a private range,
+     * with no wildcard and no prefix.
+     */
+    public static void requireAllowedControlPlaneIps(List<String> ips) {
+        if (ips == null) {
+            return;
+        }
+        if (ips.isEmpty() || ips.size() > 64) {
+            throw malformed("allowedControlPlaneIps is empty or too long");
+        }
+        for (String raw : ips) {
+            if (raw == null) {
+                throw malformed("allowedControlPlaneIps entry is null");
+            }
+            requireNoControlChars("allowedControlPlaneIps", raw);
+            String s = raw.trim();
+            if (s.isEmpty() || s.indexOf('/') >= 0 || s.indexOf('*') >= 0 || s.indexOf(' ') >= 0
+                    || "0.0.0.0".equals(s) || "::".equals(s)) {
+                throw malformed("allowedControlPlaneIps rejects wildcards and prefixes");
+            }
+            if (!OverlayAddresses.isOverlayAddress(s) && !isPrivateHost(s)) {
+                throw malformed("allowedControlPlaneIps entry is not an overlay or private address");
+            }
+        }
+    }
+
+    private static boolean isPrivateHost(String ip) {
+        if (!OverlayAddresses.isIpv4Literal(ip)) {
+            return false;
+        }
+        String[] p = ip.split("\\.");
+        int a = Integer.parseInt(p[0]);
+        int b = Integer.parseInt(p[1]);
+        if (a == 10) {
+            return true;
+        }
+        if (a == 192 && b == 168) {
+            return true;
+        }
+        return a == 172 && b >= 16 && b <= 31;
     }
 
     /**

@@ -2,11 +2,19 @@ package com.studioquack.sqs.channel.wg.mesh;
 
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
 import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters;
+import org.bouncycastle.crypto.params.MLDSAParameters;
+import org.bouncycastle.crypto.params.MLDSAPrivateKeyParameters;
+import org.bouncycastle.crypto.params.ParametersWithRandom;
 import org.bouncycastle.crypto.signers.Ed25519Signer;
+import org.bouncycastle.crypto.signers.MLDSASigner;
+import org.bouncycastle.crypto.util.SubjectPublicKeyInfoFactory;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.Base64;
 import java.util.Optional;
 
@@ -211,5 +219,56 @@ class MeshTokenVerifierTest {
         String jwtTyp = sign(signingKey, "{\"alg\":\"EdDSA\",\"typ\":\"JWT\"}",
                 payload("sq-backend", "env-caller-1", exp));
         assertEquals(MeshTokenVerifier.Failure.MALFORMED, verifier.verifyDetailed(jwtTyp).failure());
+    }
+
+    @Test
+    void sqmt2_requiresBothSignatures_andClassicalTokenStaysAcceptedUntilRequired() throws Exception {
+        MLDSAPrivateKeyParameters pq = new MLDSAPrivateKeyParameters(
+                MLDSAParameters.ml_dsa_65, new byte[32]);
+        String pqSpki = Base64.getEncoder().encodeToString(
+                SubjectPublicKeyInfoFactory.createSubjectPublicKeyInfo(pq.getPublicKeyParameters()).getEncoded());
+        MeshIdentity identity = new MeshIdentity();
+        identity.update(null, Base64.getEncoder().encodeToString(verificationKey.getEncoded()), pqSpki, "self");
+        long exp = System.currentTimeMillis() / 1000L + 2100;
+        String token = signV2(signingKey, pq, payload("sq-backend", "env-caller-1", exp), "thumb384");
+        MeshTokenVerifier verifier = new MeshTokenVerifier(identity);
+        MeshTokenVerifier.Verification ok = verifier.verifyDetailed(token);
+        assertTrue(ok.ok());
+        assertEquals("env-caller-1", ok.callerEnvId());
+        assertEquals("thumb384", ok.certThumbprintSha384());
+
+        String[] parts = token.split("\\.");
+        byte[] flipped = Base64.getUrlDecoder().decode(parts[3]);
+        flipped[10] ^= 0x01;
+        parts[3] = Base64.getUrlEncoder().withoutPadding().encodeToString(flipped);
+        assertEquals(MeshTokenVerifier.Failure.BAD_SIGNATURE,
+                verifier.verifyDetailed(String.join(".", parts)).failure());
+
+        String classical = sign(signingKey, HEADER, payload("sq-backend", "env-caller-1", exp));
+        assertTrue(verifier.verify(classical).isPresent());
+        MeshTokenVerifier strict = new MeshTokenVerifier(identity, Clock.fixed(Instant.now(), ZoneOffset.UTC), true);
+        assertEquals(MeshTokenVerifier.Failure.CLASSICAL_TOKEN, strict.verifyDetailed(classical).failure());
+        assertTrue(strict.verify(token).isPresent());
+    }
+
+    private static String signV2(Ed25519PrivateKeyParameters ed, MLDSAPrivateKeyParameters pq,
+                                 String payloadJson, String sha384) throws Exception {
+        String headerJson = "{\"alg\":\"Ed25519+ML-DSA-65\",\"typ\":\"SQMT2\"}";
+        String payload = payloadJson.substring(0, payloadJson.length() - 1)
+                + ",\"cnf\":{\"x5t#S384\":\"" + sha384 + "\"}}";
+        String h = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(headerJson.getBytes(StandardCharsets.UTF_8));
+        String p = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(payload.getBytes(StandardCharsets.UTF_8));
+        byte[] message = (h + "." + p).getBytes(StandardCharsets.US_ASCII);
+        Ed25519Signer edSigner = new Ed25519Signer();
+        edSigner.init(true, ed);
+        edSigner.update(message, 0, message.length);
+        MLDSASigner pqSigner = new MLDSASigner();
+        pqSigner.init(true, new ParametersWithRandom(pq, new SecureRandom()));
+        pqSigner.update(message, 0, message.length);
+        return h + "." + p + "."
+                + Base64.getUrlEncoder().withoutPadding().encodeToString(edSigner.generateSignature())
+                + "." + Base64.getUrlEncoder().withoutPadding().encodeToString(pqSigner.generateSignature());
     }
 }

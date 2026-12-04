@@ -4,6 +4,8 @@ import com.studioquack.sqs.secrets.OwnerOnlyFiles;
 import com.studioquack.sqs.secrets.os.SecretStoreUnavailableException;
 import lombok.extern.slf4j.Slf4j;
 import org.bouncycastle.asn1.x500.X500Name;
+import org.bouncycastle.jcajce.interfaces.MLDSAPrivateKey;
+import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.bouncycastle.operator.ContentSigner;
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.bouncycastle.pkcs.PKCS10CertificationRequest;
@@ -16,9 +18,11 @@ import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.Security;
 import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.PublicKey;
@@ -155,15 +159,20 @@ public final class MtlsIdentity {
                                                    com.studioquack.sqs.secrets.DaemonBoundSealedStore sealed,
                                                    boolean requireCustody)
             throws Exception {
-        log.info("channel/mtls: generating RSA-{} identity keypair (first boot; a 4096-bit prime "
-                + "search can take a while on a slow host)", RSA_KEY_SIZE);
+        boolean pq = Boolean.getBoolean("sqs.pki.pq-enabled");
+        if (pq) {
+            log.info("channel/mtls: generating ML-DSA-65 identity keypair");
+        } else {
+            log.info("channel/mtls: generating RSA-{} identity keypair (first boot; a 4096-bit prime "
+                    + "search can take a while on a slow host)", RSA_KEY_SIZE);
+        }
         long startNanos = System.nanoTime();
-        KeyPair fresh = generateRsaKeyPair();
+        KeyPair fresh = pq ? generateMlDsaKeyPair() : generateRsaKeyPair();
         persistPrivateKey(keyPath, fresh.getPrivate(), sealed, requireCustody);
 
         writeAtomic(dir.resolve(PUB_FILE), spkiPem(fresh.getPublic()).getBytes(StandardCharsets.UTF_8));
-        log.info("channel/mtls: generated RSA-{} identity keypair at {} in {} ms",
-                RSA_KEY_SIZE, keyPath, (System.nanoTime() - startNanos) / 1_000_000L);
+        log.info("channel/mtls: generated {} identity keypair at {} in {} ms",
+                fresh.getPublic().getAlgorithm(), keyPath, (System.nanoTime() - startNanos) / 1_000_000L);
         return fresh;
     }
 
@@ -184,7 +193,13 @@ public final class MtlsIdentity {
         X500Name subject = new X500Name("CN=sqvm-daemon-" + (envId == null ? "" : envId));
         JcaPKCS10CertificationRequestBuilder builder =
                 new JcaPKCS10CertificationRequestBuilder(subject, publicKey());
-        ContentSigner signer = new JcaContentSignerBuilder("SHA256withRSA").build(privateKey());
+        String sigAlg = isMlDsa(privateKey()) ? "ML-DSA-65" : "SHA256withRSA";
+        JcaContentSignerBuilder signerBuilder = new JcaContentSignerBuilder(sigAlg);
+        if (sigAlg.startsWith("ML-DSA")) {
+            ensureBc();
+            signerBuilder.setProvider(BouncyCastleProvider.PROVIDER_NAME);
+        }
+        ContentSigner signer = signerBuilder.build(privateKey());
         PKCS10CertificationRequest csr = builder.build(signer);
         return pemWrap("CERTIFICATE REQUEST", csr.getEncoded());
     }
@@ -355,6 +370,23 @@ public final class MtlsIdentity {
         return gen.generateKeyPair();
     }
 
+    private static KeyPair generateMlDsaKeyPair() throws Exception {
+        ensureBc();
+        KeyPairGenerator gen = KeyPairGenerator.getInstance("ML-DSA-65", BouncyCastleProvider.PROVIDER_NAME);
+        return gen.generateKeyPair();
+    }
+
+    private static void ensureBc() {
+        if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+            Security.addProvider(new BouncyCastleProvider());
+        }
+    }
+
+    private static boolean isMlDsa(PrivateKey key) {
+        String alg = key == null || key.getAlgorithm() == null ? "" : key.getAlgorithm().toUpperCase();
+        return alg.contains("ML-DSA") || alg.contains("MLDSA");
+    }
+
     private static KeyPair loadKeyPair(Path keyPath,
                                        com.studioquack.sqs.secrets.DaemonBoundSealedStore sealed,
                                        boolean requireCustody)
@@ -380,12 +412,23 @@ public final class MtlsIdentity {
         }
         String pem = new String(raw, StandardCharsets.UTF_8);
         byte[] der = Base64.getMimeDecoder().decode(stripPem(pem));
-        PrivateKey priv = KeyFactory.getInstance("RSA").generatePrivate(new PKCS8EncodedKeySpec(der));
-        // Recover the public key from the private key's modulus/exponent.
-        java.security.interfaces.RSAPrivateCrtKey crt = (java.security.interfaces.RSAPrivateCrtKey) priv;
-        PublicKey pub = KeyFactory.getInstance("RSA").generatePublic(
-                new java.security.spec.RSAPublicKeySpec(crt.getModulus(), crt.getPublicExponent()));
-        return new KeyPair(pub, priv);
+        PKCS8EncodedKeySpec spec = new PKCS8EncodedKeySpec(der);
+        try {
+            PrivateKey priv = KeyFactory.getInstance("RSA").generatePrivate(spec);
+            java.security.interfaces.RSAPrivateCrtKey crt = (java.security.interfaces.RSAPrivateCrtKey) priv;
+            PublicKey pub = KeyFactory.getInstance("RSA").generatePublic(
+                    new java.security.spec.RSAPublicKeySpec(crt.getModulus(), crt.getPublicExponent()));
+            return new KeyPair(pub, priv);
+        } catch (GeneralSecurityException | ClassCastException notRsa) {
+            ensureBc();
+            PrivateKey priv = KeyFactory.getInstance("ML-DSA-65", BouncyCastleProvider.PROVIDER_NAME)
+                    .generatePrivate(spec);
+            PublicKey pub = priv instanceof MLDSAPrivateKey mldsa ? mldsa.getPublicKey() : null;
+            if (pub == null) {
+                throw new IllegalStateException("channel/mtls: ML-DSA identity key has no public half");
+            }
+            return new KeyPair(pub, priv);
+        }
     }
 
     /**

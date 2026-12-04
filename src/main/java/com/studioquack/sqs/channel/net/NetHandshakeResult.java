@@ -29,7 +29,11 @@ public record NetHandshakeResult(
          * Who may call THIS engine, the same wholesale set {@code reload-config} carries. {@code null} when the
          * backend predates the field — the inbound store is then left exactly as it was.
          */
-        List<com.studioquack.sqs.entitlement.CrossEnvInboundGrant> crossEnvInbound) {
+        List<com.studioquack.sqs.entitlement.CrossEnvInboundGrant> crossEnvInbound,
+        /**
+         * Dispatch-listener source addresses. Null when the control plane did not send the field.
+         */
+        List<String> allowedControlPlaneIps) {
 
     public NetHandshakeResult {
         hubAddresses = hubAddresses == null ? List.of() : List.copyOf(hubAddresses);
@@ -37,6 +41,7 @@ public record NetHandshakeResult(
         networkRules = networkRules == null ? List.of() : List.copyOf(networkRules);
         outboundNetworkRules = outboundNetworkRules == null ? List.of() : List.copyOf(outboundNetworkRules);
         crossEnvInbound = crossEnvInbound == null ? null : List.copyOf(crossEnvInbound);
+        allowedControlPlaneIps = allowedControlPlaneIps == null ? null : List.copyOf(allowedControlPlaneIps);
     }
 
     /**
@@ -50,7 +55,19 @@ public record NetHandshakeResult(
                               List<NetworkRuleStore.OutboundRule> outboundNetworkRules) {
         this(cellId, controlUrl, authKey, hostname, hubAddresses, keyExpiresAt, meshToken,
                 meshVerificationKey, meshPeers, meshCaCertPem, listenerCertPem, envName,
-                networkRules, outboundNetworkRules, null);
+                networkRules, outboundNetworkRules, null, null);
+    }
+
+    public NetHandshakeResult(String cellId, String controlUrl, String authKey, String hostname,
+                              List<HubAddress> hubAddresses, Instant keyExpiresAt, String meshToken,
+                              String meshVerificationKey, List<GrantedPeerDirectory.GrantedPeer> meshPeers,
+                              String meshCaCertPem, String listenerCertPem, String envName,
+                              List<NetworkRuleStore.Rule> networkRules,
+                              List<NetworkRuleStore.OutboundRule> outboundNetworkRules,
+                              List<com.studioquack.sqs.entitlement.CrossEnvInboundGrant> crossEnvInbound) {
+        this(cellId, controlUrl, authKey, hostname, hubAddresses, keyExpiresAt, meshToken,
+                meshVerificationKey, meshPeers, meshCaCertPem, listenerCertPem, envName,
+                networkRules, outboundNetworkRules, crossEnvInbound, null);
     }
 
     public boolean hasAuthKey() {

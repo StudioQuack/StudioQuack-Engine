@@ -1,7 +1,11 @@
 package com.studioquack.sqs.status.log;
 
+import com.studioquack.sqs.persistence.SqencV2Converter;
+import com.studioquack.sqs.persistence.SqencV2EntityListener;
 import jakarta.persistence.Column;
+import jakarta.persistence.Convert;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EntityListeners;
 import jakarta.persistence.Id;
 import jakarta.persistence.Index;
 import jakarta.persistence.Table;
@@ -18,6 +22,7 @@ import java.time.OffsetDateTime;
  * before it is saved.
  */
 @Entity
+@EntityListeners(SqencV2EntityListener.class)
 @Table(name = "sandbox_log", indexes = {
         // Retention candidate selection: distinct runs with any row older than the cutoff.
         @Index(name = "idx_sandbox_log_run_cdate", columnList = "workflow_execution_id, cdate"),
@@ -65,22 +70,27 @@ public class SandboxLogEntity {
     private String containerId;
 
     /** Redacted, stream-capped node stdout. Null for boundary/system records. */
+    @Convert(converter = SqencV2Converter.SandboxStdout.class)
     @Column(name = "stdout", columnDefinition = "text")
     private String stdout;
 
     /** Redacted, stream-capped node stderr. */
+    @Convert(converter = SqencV2Converter.SandboxStderr.class)
     @Column(name = "stderr", columnDefinition = "text")
     private String stderr;
 
     /** Redacted, coarse failure diagnostic (never a raw stack trace). */
+    @Convert(converter = SqencV2Converter.SandboxError.class)
     @Column(name = "error_message", columnDefinition = "text")
     private String errorMessage;
 
     /** Node input list serialised as JSON ({@code sq-file:} handles, never hydrated file bytes). */
+    @Convert(converter = SqencV2Converter.SandboxInput.class)
     @Column(name = "input_json", columnDefinition = "text")
     private String inputJson;
 
     /** Node output list serialised as JSON (handles, not bytes — same rule as {@link #inputJson}). */
+    @Convert(converter = SqencV2Converter.SandboxOutput.class)
     @Column(name = "output_json", columnDefinition = "text")
     private String outputJson;
 

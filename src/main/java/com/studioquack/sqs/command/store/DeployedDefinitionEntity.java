@@ -112,6 +112,26 @@ public class DeployedDefinitionEntity {
     @Column(name = "workflow_short_code", length = 64)
     private String workflowShortCode;
 
+    /** Retention mode name. Null on a row written before retention columns existed. */
+    @Column(name = "retention_mode", length = 32)
+    private String retentionMode;
+
+    /** Hours or days for {@code HOURS} / {@code DAYS}. Null for the other modes. */
+    @Column(name = "retention_value")
+    private Integer retentionValue;
+
+    @Column(name = "purge_on_deploy")
+    private Boolean purgeOnDeploy;
+
+    @Column(name = "legal_hold_active")
+    private Boolean legalHoldActive;
+
+    @Column(name = "include_activiti_history")
+    private Boolean includeActivitiHistory;
+
+    @Column(name = "retention_updated_at")
+    private OffsetDateTime retentionUpdatedAt;
+
     @Column(name = "cdate")
     private OffsetDateTime cdate;
 

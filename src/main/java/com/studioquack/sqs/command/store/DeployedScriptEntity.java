@@ -1,7 +1,11 @@
 package com.studioquack.sqs.command.store;
 
+import com.studioquack.sqs.persistence.SqencV2Converter;
+import com.studioquack.sqs.persistence.SqencV2EntityListener;
 import jakarta.persistence.Column;
+import jakarta.persistence.Convert;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EntityListeners;
 import jakarta.persistence.Id;
 import jakarta.persistence.Index;
 import jakarta.persistence.Table;
@@ -21,6 +25,7 @@ import java.time.OffsetDateTime;
  * warm-pool planning.
  */
 @Entity
+@EntityListeners(SqencV2EntityListener.class)
 @Table(name = "deployed_script", indexes = {
         @Index(name = "idx_deployed_script_wf", columnList = "workflowId, workflowVersion"),
         @Index(name = "idx_deployed_script_tpl", columnList = "templateId"),
@@ -75,6 +80,7 @@ public class DeployedScriptEntity {
      * {@code @Lob}: Postgres maps {@code @Lob} to {@code oid}, and every access then needs the Large Object API
      * inside an explicit transaction ("Unable to access lob stream").
      */
+    @Convert(converter = SqencV2Converter.DeployedScriptBody.class)
     @Column(name = "script", columnDefinition = "text")
     private String script;
 

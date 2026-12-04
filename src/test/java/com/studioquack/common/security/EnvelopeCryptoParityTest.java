@@ -1,19 +1,30 @@
 package com.studioquack.common.security;
 
+import com.studioquack.common.security.envelope.DaemonAuthCredential;
 import com.studioquack.common.security.envelope.Direction;
 import com.studioquack.common.security.envelope.EnvelopeCrypto;
+import com.studioquack.common.security.envelope.HybridKemEnrolment;
+import com.studioquack.common.security.envelope.HybridKemPrimitive;
+import com.studioquack.common.security.envelope.KemEncapsulation;
+import com.studioquack.common.security.envelope.KemKeypair;
 import com.studioquack.common.security.envelope.KemSchema;
+import com.studioquack.common.security.envelope.MlKem1024Primitive;
 import com.studioquack.common.security.envelope.SecureEnvelope;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
+import java.util.ArrayList;
+import java.util.Base64;
 import java.util.HexFormat;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Proves the vendored {@link EnvelopeCrypto} is wire-compatible with the unchanged peer copy */
 class EnvelopeCryptoParityTest {
@@ -52,6 +63,8 @@ class EnvelopeCryptoParityTest {
     void enum_ordinals_are_pinned() {
         // The AAD pins ordinals directly — a reorder would silently break the wire.
         assertEquals(0, KemSchema.PRESHARED_HASH.ordinal());
+        assertEquals(1, KemSchema.HYBRID_X25519_MLKEM768.ordinal());
+        assertEquals(2, KemSchema.HYBRID_X25519_MLKEM1024.ordinal());
         assertEquals(0, Direction.BE_TO_AGENT.ordinal());
         assertEquals(1, Direction.AGENT_TO_BE.ordinal());
     }
@@ -98,6 +111,68 @@ class EnvelopeCryptoParityTest {
                 () -> EnvelopeCrypto.open(ikm, env, Direction.BE_TO_AGENT, "env-OTHER", "9"));
         assertThrows(GeneralSecurityException.class,
                 () -> EnvelopeCrypto.open(ikm, env, Direction.BE_TO_AGENT, "env-1", "999"));
+    }
+
+    @Test
+    void seal_v2_roundtrip_and_stale_replay_rejected() throws Exception {
+        byte[] ikm = ikm();
+        byte[] plaintext = "stage-bytes".getBytes(StandardCharsets.UTF_8);
+        long issued = 1_700_000_000_000L;
+        SecureEnvelope env = EnvelopeCrypto.sealV2(
+                ikm, Direction.BE_TO_AGENT, "env-1", "oci-build-stage-file", plaintext, issued);
+        assertEquals(EnvelopeCrypto.WIRE_VERSION_V2, env.getV());
+        assertEquals(EnvelopeCrypto.ALG_AES256GCM_HKDF_SHA384, env.getAlg());
+        assertEquals(issued, env.getIssuedAtEpochMs());
+        byte[] opened = EnvelopeCrypto.open(
+                ikm, env, Direction.BE_TO_AGENT, "env-1", "oci-build-stage-file", 60_000L, issued + 1_000L);
+        assertArrayEquals(plaintext, opened);
+        assertThrows(GeneralSecurityException.class, () -> EnvelopeCrypto.open(
+                ikm, env, Direction.BE_TO_AGENT, "env-1", "oci-build-stage-file", 60_000L, issued + 60_001L));
+        assertThrows(GeneralSecurityException.class, () -> EnvelopeCrypto.open(
+                ikm, env, Direction.BE_TO_AGENT, "env-1", "other-aad", 60_000L, issued + 1_000L));
+    }
+
+    @Test
+    void sqikm2_matches_and_sqikm1_still_matches() {
+        byte[] ikm = ikm();
+        String b64 = Base64.getUrlEncoder().withoutPadding().encodeToString(ikm);
+        String v1 = DaemonAuthCredential.fromKemIkm(ikm, "env-1");
+        String v2 = DaemonAuthCredential.fromKemIkmV2(ikm, "env-1");
+        assertTrue(v1.startsWith("sqikm1."));
+        assertTrue(v2.startsWith("sqikm2."));
+        assertTrue(DaemonAuthCredential.matchesAny(v1, b64, "env-1"));
+        assertTrue(DaemonAuthCredential.matchesAny(v2, b64, "env-1"));
+        assertFalse(DaemonAuthCredential.matchesAny(v2, b64, "env-2"));
+    }
+
+    @Test
+    void mlkem1024_round_trip_derives_matching_ikm() {
+        List<HybridKemPrimitive> primitives =
+                HybridKemEnrolment.primitivesFor(KemSchema.HYBRID_X25519_MLKEM1024);
+        assertEquals(MlKem1024Primitive.NAME, primitives.get(1).name());
+        assertEquals(1568, primitives.get(1).publicKeyLength());
+        assertEquals(1568, primitives.get(1).ciphertextLength());
+        List<KemKeypair> keys = new ArrayList<>();
+        for (HybridKemPrimitive primitive : primitives) {
+            keys.add(primitive.generateKeypair());
+        }
+        List<KemEncapsulation> encapsulated = new ArrayList<>();
+        List<KemEncapsulation> decapsulated = new ArrayList<>();
+        for (int i = 0; i < primitives.size(); i++) {
+            KemEncapsulation enc = primitives.get(i).encapsulate(keys.get(i).getPublicKey());
+            encapsulated.add(enc);
+            byte[] secret = primitives.get(i).decapsulate(enc.getCiphertext(), keys.get(i).getPrivateKey());
+            decapsulated.add(KemEncapsulation.builder()
+                    .ciphertext(enc.getCiphertext())
+                    .sharedSecret(secret)
+                    .build());
+        }
+        byte[] left = HybridKemEnrolment.combineToIkm(
+                KemSchema.HYBRID_X25519_MLKEM1024, encapsulated, primitives, "env-1024");
+        byte[] right = HybridKemEnrolment.combineToIkm(
+                KemSchema.HYBRID_X25519_MLKEM1024, decapsulated, primitives, "env-1024");
+        assertEquals(32, left.length);
+        assertArrayEquals(left, right);
     }
 
     @Test

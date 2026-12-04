@@ -28,6 +28,14 @@ public interface ExecutionHistoryRetentionRepository extends Repository<Executio
     List<String> findDistinctWorkflowExecutionIdsCreatedBefore(@Param("cutoff") OffsetDateTime cutoff);
 
     /**
+     * Distinct run ids that belong to one workflow. Callers still require a terminated instance
+     * before any row is deleted.
+     */
+    @Query("select distinct e.workflowExecutionId from ExecutionContextEntity e "
+            + "where e.workflowId = :workflowId and e.workflowExecutionId is not null")
+    List<String> findDistinctWorkflowExecutionIdsByWorkflowId(@Param("workflowId") String workflowId);
+
+    /**
      * Hard-delete every {@code execution_context} row belonging to the given runs. Callers pass ONLY
      * run ids the engine has confirmed terminated-and-aged, so this never touches a live run's rows.
      *

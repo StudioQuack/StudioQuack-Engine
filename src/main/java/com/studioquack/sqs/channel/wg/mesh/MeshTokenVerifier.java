@@ -3,7 +3,9 @@ package com.studioquack.sqs.channel.wg.mesh;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters;
+import org.bouncycastle.crypto.params.MLDSAPublicKeyParameters;
 import org.bouncycastle.crypto.signers.Ed25519Signer;
+import org.bouncycastle.crypto.signers.MLDSASigner;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
@@ -30,6 +32,14 @@ public class MeshTokenVerifier {
      * Required JOSE header token type distinguishing mesh tokens from any other signed JWT.
      */
     public static final String TOKEN_TYPE = "SQMT";
+    /**
+     * Hybrid algorithm. Both signatures are required.
+     */
+    public static final String ALGORITHM_V2 = "Ed25519+ML-DSA-65";
+    /**
+     * Hybrid mesh token. Four segments: header, payload, Ed25519 signature, ML-DSA-65 signature.
+     */
+    public static final String TOKEN_TYPE_V2 = "SQMT2";
     /**
      * Clock-skew leeway applied to {@code exp} (seconds).
      */
@@ -63,34 +73,47 @@ public class MeshTokenVerifier {
         /**
          * {@code exp} (plus leeway) is in the past.
          */
-        EXPIRED
+        EXPIRED,
+        /**
+         * A classical three-segment token was presented while hybrid tokens are required.
+         */
+        CLASSICAL_TOKEN
     }
 
     /**
      * The verification outcome. {@link #callerEnvId()} is set only when {@link #ok()}.
      */
     public record Verification(String callerEnvId, Failure failure, Long expiresAtEpochSeconds,
-                               String ownerId, String certThumbprint) {
+                               String ownerId, String certThumbprint, String certThumbprintSha384) {
         public boolean ok() {
             return failure == Failure.NONE && callerEnvId != null;
         }
 
         static Verification rejected(Failure failure, Long exp) {
-            return new Verification(null, failure, exp, null, null);
+            return new Verification(null, failure, exp, null, null, null);
         }
     }
 
     private final MeshIdentity identity;
     private final Clock clock;
+    private final boolean requirePqToken;
     private final ObjectMapper mapper = new ObjectMapper();
 
     public MeshTokenVerifier(MeshIdentity identity) {
-        this(identity, Clock.systemUTC());
+        this(identity, Clock.systemUTC(), false);
     }
 
     public MeshTokenVerifier(MeshIdentity identity, Clock clock) {
+        this(identity, clock, false);
+    }
+
+    /**
+     * @param requirePqToken when true, a three-segment classical token is rejected
+     */
+    public MeshTokenVerifier(MeshIdentity identity, Clock clock, boolean requirePqToken) {
         this.identity = identity;
         this.clock = clock;
+        this.requirePqToken = requirePqToken;
     }
 
     /**
@@ -110,18 +133,34 @@ public class MeshTokenVerifier {
             return Verification.rejected(Failure.MALFORMED, null);
         }
         String[] seg = bearerToken.trim().split("\\.", -1);
-        if (seg.length != 3 || seg[0].isEmpty() || seg[1].isEmpty() || seg[2].isEmpty()) {
+        boolean hybrid = seg.length == 4;
+        boolean classical = seg.length == 3;
+        if ((!hybrid && !classical) || emptySegment(seg)) {
             return Verification.rejected(Failure.MALFORMED, null);
         }
         JsonNode header = parseJsonSegment(seg[0]);
         if (header == null) {
             return Verification.rejected(Failure.MALFORMED, null);
         }
-        if (!ALGORITHM.equals(header.path("alg").asText(null))) {
-            return Verification.rejected(Failure.WRONG_ALGORITHM, null);
-        }
-        if (!TOKEN_TYPE.equals(header.path("typ").asText(null))) {
-            return Verification.rejected(Failure.MALFORMED, null);
+        String alg = header.path("alg").asText(null);
+        String typ = header.path("typ").asText(null);
+        if (hybrid) {
+            if (!ALGORITHM_V2.equals(alg)) {
+                return Verification.rejected(Failure.WRONG_ALGORITHM, null);
+            }
+            if (!TOKEN_TYPE_V2.equals(typ)) {
+                return Verification.rejected(Failure.MALFORMED, null);
+            }
+        } else {
+            if (!ALGORITHM.equals(alg)) {
+                return Verification.rejected(Failure.WRONG_ALGORITHM, null);
+            }
+            if (!TOKEN_TYPE.equals(typ)) {
+                return Verification.rejected(Failure.MALFORMED, null);
+            }
+            if (requirePqToken) {
+                return Verification.rejected(Failure.CLASSICAL_TOKEN, null);
+            }
         }
         JsonNode payload = parseJsonSegment(seg[1]);
         if (payload == null) {
@@ -141,8 +180,11 @@ public class MeshTokenVerifier {
             return Verification.rejected(Failure.MALFORMED, exp);
         }
         String certThumbprint;
+        String certThumbprintSha384;
         try {
-            certThumbprint = thumbprintClaim(payload);
+            String[] thumbs = thumbprintClaims(payload, hybrid);
+            certThumbprint = thumbs[0];
+            certThumbprintSha384 = thumbs[1];
         } catch (IllegalArgumentException malformed) {
             return Verification.rejected(Failure.MALFORMED, exp);
         }
@@ -150,14 +192,33 @@ public class MeshTokenVerifier {
         if (key == null) {
             return Verification.rejected(Failure.NO_VERIFICATION_KEY, exp);
         }
-        if (!signatureValid(key, seg[0] + "." + seg[1], seg[2])) {
+        String signed = seg[0] + "." + seg[1];
+        if (!signatureValid(key, signed, seg[2])) {
             return Verification.rejected(Failure.BAD_SIGNATURE, exp);
+        }
+        if (hybrid) {
+            MLDSAPublicKeyParameters pq = identity.verificationKeyPq().orElse(null);
+            if (pq == null) {
+                return Verification.rejected(Failure.NO_VERIFICATION_KEY, exp);
+            }
+            if (!mlDsaValid(pq, signed, seg[3])) {
+                return Verification.rejected(Failure.BAD_SIGNATURE, exp);
+            }
         }
         long now = clock.instant().getEpochSecond();
         if (now > exp + EXPIRY_LEEWAY_SECONDS) {
             return Verification.rejected(Failure.EXPIRED, exp);
         }
-        return new Verification(sub, Failure.NONE, exp, ownerId, certThumbprint);
+        return new Verification(sub, Failure.NONE, exp, ownerId, certThumbprint, certThumbprintSha384);
+    }
+
+    private static boolean emptySegment(String[] seg) {
+        for (String part : seg) {
+            if (part == null || part.isEmpty()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -184,19 +245,37 @@ public class MeshTokenVerifier {
      * {@code cnf.x5t#S256} when {@code cnf} is present. Absent {@code cnf} yields null. A present
      * {@code cnf} without a non-blank thumbprint string is malformed.
      */
-    private static String thumbprintClaim(JsonNode payload) {
+    /**
+     * Returns {@code [sha256, sha384]}. A classical token requires {@code x5t#S256} when {@code cnf}
+     * is present. A hybrid token requires {@code x5t#S384} when {@code cnf} is present.
+     */
+    private static String[] thumbprintClaims(JsonNode payload, boolean hybrid) {
         if (payload == null || !payload.has("cnf") || payload.get("cnf").isNull()) {
-            return null;
+            return new String[]{null, null};
         }
         JsonNode cnf = payload.get("cnf");
         if (!cnf.isObject()) {
             throw new IllegalArgumentException("cnf");
         }
-        JsonNode x5t = cnf.get("x5t#S256");
-        if (x5t == null || !x5t.isTextual() || x5t.asText().isBlank()) {
+        String sha256 = textual(cnf.get("x5t#S256"));
+        String sha384 = textual(cnf.get("x5t#S384"));
+        if (!hybrid && (sha256 == null)) {
             throw new IllegalArgumentException("cnf");
         }
-        return x5t.asText().trim();
+        if (hybrid && sha384 == null) {
+            throw new IllegalArgumentException("cnf");
+        }
+        return new String[]{sha256, sha384};
+    }
+
+    private static String textual(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        if (!node.isTextual() || node.asText().isBlank()) {
+            throw new IllegalArgumentException("cnf");
+        }
+        return node.asText().trim();
     }
 
     /**
@@ -218,6 +297,23 @@ public class MeshTokenVerifier {
         try {
             byte[] signature = Base64.getUrlDecoder().decode(signatureSegment);
             Ed25519Signer verifier = new Ed25519Signer();
+            verifier.init(false, key);
+            byte[] message = signedContent.getBytes(StandardCharsets.US_ASCII);
+            verifier.update(message, 0, message.length);
+            return verifier.verifySignature(signature);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * ML-DSA-65 over the same ASCII signing input as the Ed25519 signature. Either failure rejects.
+     */
+    private static boolean mlDsaValid(MLDSAPublicKeyParameters key, String signedContent,
+                                      String signatureSegment) {
+        try {
+            byte[] signature = Base64.getUrlDecoder().decode(signatureSegment);
+            MLDSASigner verifier = new MLDSASigner();
             verifier.init(false, key);
             byte[] message = signedContent.getBytes(StandardCharsets.US_ASCII);
             verifier.update(message, 0, message.length);

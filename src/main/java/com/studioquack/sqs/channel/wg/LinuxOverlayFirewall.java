@@ -38,8 +38,11 @@ public final class LinuxOverlayFirewall {
     private static final Set<Integer> LISTENER_PORTS = ConcurrentHashMap.newKeySet();
     private static final Set<Integer> RELAY_PORTS = ConcurrentHashMap.newKeySet();
     private static final Set<String> LOGGED = ConcurrentHashMap.newKeySet();
+    private static final TreeSet<String> CONTROL_PLANE_IPS = new TreeSet<>();
     private static volatile String activeIface;
     private static volatile boolean installed;
+    private static volatile boolean controlPlanePin;
+    private static volatile int pinnedDaemonPort = 9876;
 
     private LinuxOverlayFirewall() {
     }
@@ -55,6 +58,41 @@ public final class LinuxOverlayFirewall {
             addPort(LISTENER_PORTS, daemonApiPort);
             addPort(LISTENER_PORTS, peerPort);
             applyLocked();
+        }
+    }
+
+    /**
+     * Pins the dispatch port to {@code controlPlaneIps} and leaves the peer port open.
+     */
+    public static void ensureWithControlPlaneIps(String iface, int daemonApiPort, int peerPort,
+                                                  Collection<String> controlPlaneIps) {
+        synchronized (LOCK) {
+            if (!rememberIface(iface)) {
+                return;
+            }
+            addPort(LISTENER_PORTS, daemonApiPort);
+            addPort(LISTENER_PORTS, peerPort);
+            replaceControlPlaneLocked(controlPlaneIps, daemonApiPort);
+            controlPlanePin = true;
+            applyLocked();
+        }
+    }
+
+    /**
+     * Replaces the dispatch-port source list. A null collection clears the pin.
+     */
+    public static void syncControlPlaneIps(Collection<String> controlPlaneIps) {
+        synchronized (LOCK) {
+            if (controlPlaneIps == null) {
+                CONTROL_PLANE_IPS.clear();
+                controlPlanePin = false;
+            } else {
+                replaceControlPlaneLocked(controlPlaneIps, pinnedDaemonPort);
+                controlPlanePin = true;
+            }
+            if (installed || !LISTENER_PORTS.isEmpty()) {
+                applyLocked();
+            }
         }
     }
 
@@ -135,8 +173,11 @@ public final class LinuxOverlayFirewall {
             LISTENER_PORTS.clear();
             RELAY_PORTS.clear();
             LOGGED.clear();
+            CONTROL_PLANE_IPS.clear();
             activeIface = null;
             installed = false;
+            controlPlanePin = false;
+            pinnedDaemonPort = 9876;
         }
     }
 
@@ -145,11 +186,16 @@ public final class LinuxOverlayFirewall {
      * chain that is renamed back to {@link #CHAIN}.
      */
     static List<List<String>> plan(String tool, String iface, List<Integer> ports, boolean replacing) {
+        return plan(tool, iface, ports, replacing, null, -1);
+    }
+
+    static List<List<String>> plan(String tool, String iface, List<Integer> ports, boolean replacing,
+                                    Collection<String> controlPlaneIps, int daemonApiPort) {
         String next = replacing ? STAGING : CHAIN;
         List<List<String>> out = new ArrayList<>();
         out.add(List.of(tool, "-N", next));
         out.add(List.of(tool, "-F", next));
-        out.addAll(ruleCommands(tool, next, ports));
+        out.addAll(ruleCommands(tool, next, ports, controlPlaneIps, daemonApiPort));
         out.add(List.of(tool, "-I", "INPUT", "1", "-i", iface, "-j", next));
         if (replacing) {
             out.add(List.of(tool, "-D", "INPUT", "-i", iface, "-j", CHAIN));
@@ -161,6 +207,11 @@ public final class LinuxOverlayFirewall {
     }
 
     static List<List<String>> ruleCommands(String tool, String chain, List<Integer> ports) {
+        return ruleCommands(tool, chain, ports, null, -1);
+    }
+
+    static List<List<String>> ruleCommands(String tool, String chain, List<Integer> ports,
+                                            Collection<String> controlPlaneIps, int daemonApiPort) {
         List<List<String>> out = new ArrayList<>();
         out.add(List.of(tool, "-A", chain, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"));
         if ("ip6tables".equals(tool)) {
@@ -174,9 +225,22 @@ public final class LinuxOverlayFirewall {
                         "--icmp-type", type, "-j", "ACCEPT"));
             }
         }
+        boolean pin = controlPlaneIps != null && daemonApiPort >= 1 && daemonApiPort <= 65535;
+        List<String> sources = pin ? sourcesFor(tool, controlPlaneIps) : List.of();
+        String prefix = "ip6tables".equals(tool) ? "/128" : "/32";
         if (ports != null) {
             for (int port : ports) {
-                if (port >= 1 && port <= 65535) {
+                if (port < 1 || port > 65535) {
+                    continue;
+                }
+                if (pin && port == daemonApiPort) {
+                    for (String ip : sources) {
+                        out.add(List.of(tool, "-A", chain, "-p", "tcp", "-s", ip + prefix, "-m", "tcp",
+                                "--dport", Integer.toString(port), "-j", "ACCEPT"));
+                    }
+                    out.add(List.of(tool, "-A", chain, "-p", "tcp", "-m", "tcp",
+                            "--dport", Integer.toString(port), "-j", "DROP"));
+                } else {
                     out.add(List.of(tool, "-A", chain, "-p", "tcp", "-m", "tcp",
                             "--dport", Integer.toString(port), "-j", "ACCEPT"));
                 }
@@ -197,15 +261,17 @@ public final class LinuxOverlayFirewall {
             return;
         }
         List<Integer> ports = List.copyOf(mergedPorts());
+        Collection<String> controlIps = controlPlanePin ? List.copyOf(CONTROL_PLANE_IPS) : null;
+        int daemonPort = controlPlanePin ? pinnedDaemonPort : -1;
         boolean v4 = false;
         boolean v6 = false;
         if (commandPresent("iptables")) {
-            v4 = applyTool("iptables", iface, ports);
+            v4 = applyTool("iptables", iface, ports, controlIps, daemonPort);
         } else {
             warnOnce("iptables-missing", "channel/overlay: iptables absent — inbound filter not installed");
         }
         if (commandPresent("ip6tables")) {
-            v6 = applyTool("ip6tables", iface, ports);
+            v6 = applyTool("ip6tables", iface, ports, controlIps, daemonPort);
         } else {
             warnOnce("ip6tables-missing", "channel/overlay: ip6tables absent — ipv6 inbound filter not installed");
         }
@@ -217,12 +283,13 @@ public final class LinuxOverlayFirewall {
         }
     }
 
-    private static boolean applyTool(String tool, String iface, List<Integer> ports) {
+    private static boolean applyTool(String tool, String iface, List<Integer> ports,
+                                      Collection<String> controlPlaneIps, int daemonApiPort) {
         boolean liveCanonical = jumpPresent(tool, iface, CHAIN);
         boolean liveStaging = jumpPresent(tool, iface, STAGING);
         String live = liveCanonical ? CHAIN : liveStaging ? STAGING : null;
         String next = CHAIN.equals(live) ? STAGING : CHAIN;
-        if (!buildChain(tool, next, ports)) {
+        if (!buildChain(tool, next, ports, controlPlaneIps, daemonApiPort)) {
             destroyChain(tool, next);
             warnOnce(tool + "-build", "channel/overlay: " + tool + " inbound filter not installed");
             return false;
@@ -248,7 +315,8 @@ public final class LinuxOverlayFirewall {
         return true;
     }
 
-    private static boolean buildChain(String tool, String chain, List<Integer> ports) {
+    private static boolean buildChain(String tool, String chain, List<Integer> ports,
+                                       Collection<String> controlPlaneIps, int daemonApiPort) {
         CliRunner.Result created = run(List.of(tool, "-N", chain));
         if (!created.ok() && !text(created).contains("already exists")) {
             return false;
@@ -256,7 +324,7 @@ public final class LinuxOverlayFirewall {
         if (!run(List.of(tool, "-F", chain)).ok()) {
             return false;
         }
-        for (List<String> cmd : ruleCommands(tool, chain, ports)) {
+        for (List<String> cmd : ruleCommands(tool, chain, ports, controlPlaneIps, daemonApiPort)) {
             if (!run(cmd).ok()) {
                 return false;
             }
@@ -280,6 +348,79 @@ public final class LinuxOverlayFirewall {
     private static void destroyChain(String tool, String chain) {
         run(List.of(tool, "-F", chain));
         run(List.of(tool, "-X", chain));
+    }
+
+    private static void replaceControlPlaneLocked(Collection<String> controlPlaneIps, int daemonPort) {
+        CONTROL_PLANE_IPS.clear();
+        if (controlPlaneIps != null) {
+            for (String raw : controlPlaneIps) {
+                String ip = normalizeControlPlaneIp(raw);
+                if (ip != null) {
+                    CONTROL_PLANE_IPS.add(ip);
+                }
+            }
+        }
+        if (daemonPort >= 1 && daemonPort <= 65535) {
+            pinnedDaemonPort = daemonPort;
+        }
+    }
+
+    static String normalizeControlPlaneIp(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String ip = raw.trim();
+        if (ip.isEmpty() || ip.indexOf('/') >= 0 || ip.indexOf('*') >= 0 || ip.indexOf(' ') >= 0) {
+            return null;
+        }
+        if ("0.0.0.0".equals(ip) || "::".equals(ip)) {
+            return null;
+        }
+        boolean v6 = ip.indexOf(':') >= 0;
+        if (v6) {
+            for (int i = 0; i < ip.length(); i++) {
+                char c = ip.charAt(i);
+                boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':';
+                if (!hex) {
+                    return null;
+                }
+            }
+            return ip.toLowerCase(Locale.ROOT);
+        }
+        String[] parts = ip.split("\\.", -1);
+        if (parts.length != 4) {
+            return null;
+        }
+        for (String part : parts) {
+            if (part.isEmpty() || (part.length() > 1 && part.charAt(0) == '0')) {
+                return null;
+            }
+            try {
+                int n = Integer.parseInt(part);
+                if (n < 0 || n > 255) {
+                    return null;
+                }
+            } catch (NumberFormatException ex) {
+                return null;
+            }
+        }
+        return ip;
+    }
+
+    private static List<String> sourcesFor(String tool, Collection<String> controlPlaneIps) {
+        boolean v6tool = "ip6tables".equals(tool);
+        List<String> out = new ArrayList<>();
+        for (String raw : controlPlaneIps) {
+            String ip = normalizeControlPlaneIp(raw);
+            if (ip == null) {
+                continue;
+            }
+            boolean v6 = ip.indexOf(':') >= 0;
+            if (v6 == v6tool) {
+                out.add(ip);
+            }
+        }
+        return List.copyOf(out);
     }
 
     private static boolean rememberIface(String iface) {

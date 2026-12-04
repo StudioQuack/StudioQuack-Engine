@@ -86,6 +86,7 @@ public class DaemonUpdateService {
     static final Pattern ARTIFACT_PATH_PATTERN = Pattern.compile(
             "^(sqs|sqs-pro)/(linux|macos|darwin|windows)(/[A-Za-z0-9._-]+)?/[A-Za-z0-9._-]+\\.jar$");
     private static final Pattern SHA256_HEX_PATTERN = Pattern.compile("^[0-9a-fA-F]{64}$");
+    private static final Pattern SHA512_HEX_PATTERN = Pattern.compile("^[0-9a-fA-F]{128}$");
     private static final int MAX_MANIFEST_BYTES = 1_048_576;
     private static final long HANDOVER_GRACE_MS = 3_000L;
     private static final Duration HTTP_TIMEOUT = Duration.ofMinutes(5);
@@ -99,6 +100,9 @@ public class DaemonUpdateService {
     private final ObjectMapper objectMapper;
     private final ReleaseSignatureVerifier releaseSignatures;
     private final String backendBaseUrl;
+    /** Injected true in production. Direct construction leaves the .sig.v2 fallback available. */
+    @Value("${sqs.release.signing.require-v3:true}")
+    private boolean requireReleaseV3;
     private final DaemonLifecycleService lifecycle;
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "sqs-daemon-update");
@@ -409,7 +413,7 @@ public class DaemonUpdateService {
         if (manifestBody == null || manifestBody.length == 0 || manifestBody.length > MAX_MANIFEST_BYTES) {
             throw new IOException("manifest is empty or exceeds size cap");
         }
-        releaseSignatures.verify("client release manifest", manifestBody, signatureBeside(manifestUrl));
+        verifyManifestSignature(manifestUrl, manifestBody);
         JsonNode root = objectMapper.readTree(manifestBody);
         JsonNode artifacts = root.path("artifacts");
         JsonNode match = null;
@@ -433,12 +437,16 @@ public class DaemonUpdateService {
         verifyManifestFreshnessAndAntiRollback(root, match, stateFile);
 
         String sha = match.path("sha256").asText("").trim();
+        String sha512 = match.path("sha512").asText("").trim();
         String path = match.path("path").asText("").trim();
         if (sha.isBlank() || path.isBlank()) {
             throw new IllegalStateException("release artifact is missing sha256 or path");
         }
         if (!SHA256_HEX_PATTERN.matcher(sha).matches()) {
             throw new IllegalStateException("release artifact has malformed sha256");
+        }
+        if (!sha512.isBlank() && !SHA512_HEX_PATTERN.matcher(sha512).matches()) {
+            throw new IllegalStateException("release artifact has malformed sha512");
         }
         if (!isValidArtifactPath(product, path)) {
             throw new SecurityException("release artifact path failed validation: " + path);
@@ -468,6 +476,9 @@ public class DaemonUpdateService {
             String got = streamBoundedWithSha256(jarResp.body(), part, byteCap);
             if (!sha.equalsIgnoreCase(got)) {
                 throw new IOException("bootjar sha256 mismatch");
+            }
+            if (!sha512.isBlank() && !sha512.equalsIgnoreCase(sha512Hex(part))) {
+                throw new IOException("bootjar sha512 mismatch");
             }
             try {
                 Files.move(part, staged, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
@@ -740,12 +751,18 @@ public class DaemonUpdateService {
     }
 
     /**
-     * {@code <manifest>.sig.v2} — the current key. {@code null} when the origin serves
-     * none (the verifier then refuses, because signing is required). The legacy
-     * {@code .sig} file is never requested.
+     * Fetches {@code .sig.v3} first. A missing v3 file falls back to {@code .sig.v2}
+     * only when {@code sqs.release.signing.require-v3} is false.
      */
-    private byte[] signatureBeside(String manifestUrl) throws Exception {
-        HttpRequest req = releaseHttp.get(URI.create(manifestUrl + ".sig.v2"), HTTP_TIMEOUT).build();
+    private void verifyManifestSignature(String manifestUrl, byte[] manifestBody) throws Exception {
+        byte[] v3 = signatureAt(manifestUrl + ".sig.v3", 262144);
+        byte[] v2 = v3 == null ? signatureAt(manifestUrl + ".sig.v2", 4096) : null;
+        releaseSignatures.verifyBest("client release manifest", manifestBody, v3, v2, requireReleaseV3);
+    }
+
+    /** {@code null} when the origin answers 404. The legacy {@code .sig} file is never requested. */
+    private byte[] signatureAt(String url, int maxBytes) throws Exception {
+        HttpRequest req = releaseHttp.get(URI.create(url), HTTP_TIMEOUT).build();
         HttpResponse<byte[]> resp =
                 releaseHttp.client().send(req, HttpResponse.BodyHandlers.ofByteArray());
         if (resp.statusCode() == 404) {
@@ -755,10 +772,24 @@ public class DaemonUpdateService {
             throw new IOException("manifest signature HTTP " + resp.statusCode());
         }
         byte[] body = resp.body();
-        if (body == null || body.length == 0 || body.length > 4096) {
+        if (body == null || body.length == 0 || body.length > maxBytes) {
             throw new IOException("manifest signature is missing or oversized");
         }
         return body;
+    }
+
+    private static String sha512Hex(Path file) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-512");
+        try (InputStream in = Files.newInputStream(file)) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) {
+                    digest.update(buf, 0, n);
+                }
+            }
+        }
+        return HexFormat.of().formatHex(digest.digest());
     }
 
     public static Path runningJar() {

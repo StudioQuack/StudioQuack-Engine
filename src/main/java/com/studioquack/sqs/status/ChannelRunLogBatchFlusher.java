@@ -98,10 +98,19 @@ public class ChannelRunLogBatchFlusher implements RunLogBatchFlusher {
         this.executionHaltGuard = executionHaltGuard;
     }
 
+    @Autowired(required = false)
+    private RunLogModeRegistry runLogModeRegistry;
+
+    @Autowired(required = false)
+    private ChannelNodeMetadataDispatcher metadataDispatcher;
+
     @Override
     public boolean flush(String workflowExecutionId) {
         if (workflowExecutionId == null || workflowExecutionId.isBlank()) {
             return true;
+        }
+        if (runLogModeRegistry != null && runLogModeRegistry.isMetadataOnly(workflowExecutionId)) {
+            return metadataDispatcher == null || metadataDispatcher.flush(workflowExecutionId);
         }
         if (backendBaseUrl == null || backendBaseUrl.isBlank()) {
             log.debug("run-log-batch[channel]: no sqs.backend.base-url — skipping flush for {}",

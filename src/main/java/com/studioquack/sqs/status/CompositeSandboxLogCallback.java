@@ -20,6 +20,8 @@ public class CompositeSandboxLogCallback implements SandboxLogCallback {
     private final ObjectProvider<SandboxLogCallback> callbacks;
     private final SandboxLogStore localStore;
     private final RunLogModeRegistry runLogModeRegistry;
+    /** Optional. Production runs hand metadata here instead of the full-log mirror. */
+    private ChannelNodeMetadataDispatcher metadataDispatcher;
 
     /** The channel/logging impl, resolved once (lazily) so bean construction can never cycle. */
     private volatile SandboxLogCallback backendMirror;
@@ -32,6 +34,11 @@ public class CompositeSandboxLogCallback implements SandboxLogCallback {
         this.runLogModeRegistry = runLogModeRegistry;
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setMetadataDispatcher(ChannelNodeMetadataDispatcher metadataDispatcher) {
+        this.metadataDispatcher = metadataDispatcher;
+    }
+
     @Override
     public void report(SandboxLogRecord record) {
         if (record == null) {
@@ -42,6 +49,10 @@ public class CompositeSandboxLogCallback implements SandboxLogCallback {
             logId = localStore.save(record);
         } catch (Exception e) {
             log.debug("sandbox-log[composite]: local store fault ({})", e.toString());
+        }
+        if (isMetadataOnly(record.workflowExecutionId())) {
+            offerMetadata(logId == null ? record : record.withLogId(logId));
+            return;
         }
         if (isBatchRun(record.workflowExecutionId())) {
             // BATCH run (event/webhook/timer/Duckbot/API): the row is kept locally and flushed in one
@@ -71,6 +82,12 @@ public class CompositeSandboxLogCallback implements SandboxLogCallback {
         } catch (Exception e) {
             log.debug("sandbox-log[composite]: local STARTED store fault ({})", e.toString());
         }
+        if (isMetadataOnly(record.workflowExecutionId())) {
+            if (metadataDispatcher != null) {
+                metadataDispatcher.offerStarted(logId == null ? record : record.withLogId(logId));
+            }
+            return;
+        }
         if (isBatchRun(record.workflowExecutionId())) {
             // BATCH run: STARTED markers are buffered locally too — no live per-node control-plane hop.
             return;
@@ -88,6 +105,25 @@ public class CompositeSandboxLogCallback implements SandboxLogCallback {
      * child id, daemon restart) resolves to {@link RunLogMode#STREAM}, so the live mirror keeps its
      * historical behaviour.
      */
+    private void offerMetadata(SandboxLogRecord record) {
+        if (metadataDispatcher == null || record == null) {
+            return;
+        }
+        try {
+            metadataDispatcher.offer(record);
+        } catch (RuntimeException e) {
+            log.debug("sandbox-log[composite]: metadata offer failed ({})", e.toString());
+        }
+    }
+
+    private boolean isMetadataOnly(String workflowExecutionId) {
+        try {
+            return runLogModeRegistry != null && runLogModeRegistry.isMetadataOnly(workflowExecutionId);
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
     private boolean isBatchRun(String workflowExecutionId) {
         try {
             return runLogModeRegistry != null && runLogModeRegistry.isBatch(workflowExecutionId);

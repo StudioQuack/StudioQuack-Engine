@@ -5,6 +5,7 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -41,6 +42,58 @@ public final class WindowsOverlayFirewall {
 
     public static void ensureInboundAllow(int localPort) {
         ensureInboundAllow(localPort, DEFAULT_OVERLAY_REMOTE);
+    }
+
+    /**
+     * Pins the dispatch port to the exact remote-address list. The peer port keeps the overlay range.
+     */
+    public static void ensureWithControlPlaneIps(int daemonApiPort, int peerPort, Collection<String> controlPlaneIps) {
+        String csv = remoteAddressList(controlPlaneIps);
+        if (csv != null) {
+            ensureInboundAllow(daemonApiPort, csv);
+        }
+        ensureInboundAllow(peerPort);
+    }
+
+    /**
+     * Comma-separated RemoteAddress value. Wildcards and prefixes are dropped.
+     * Returns null when no host remains, so the dispatch rule is not widened to the overlay range.
+     */
+    public static String remoteAddressList(Collection<String> controlPlaneIps) {
+        if (controlPlaneIps == null || controlPlaneIps.isEmpty()) {
+            return null;
+        }
+        LinkedHashSet<String> hosts = new LinkedHashSet<>();
+        for (String raw : controlPlaneIps) {
+            if (raw == null) {
+                continue;
+            }
+            String ip = raw.trim();
+            if (ip.isEmpty() || ip.indexOf('/') >= 0 || ip.indexOf('*') >= 0 || ip.indexOf(' ') >= 0
+                    || ip.indexOf(',') >= 0) {
+                continue;
+            }
+            if ("0.0.0.0".equals(ip) || "::".equals(ip)) {
+                continue;
+            }
+            boolean ok = true;
+            for (int i = 0; i < ip.length(); i++) {
+                char c = ip.charAt(i);
+                boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+                        || c == ':' || c == '.';
+                if (!hex) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && (ip.indexOf(':') >= 0 || ip.indexOf('.') >= 0)) {
+                hosts.add(ip.indexOf(':') >= 0 ? ip.toLowerCase(Locale.ROOT) : ip);
+            }
+        }
+        if (hosts.isEmpty()) {
+            return null;
+        }
+        return String.join(",", hosts);
     }
 
     public static void ensureInboundAllow(int localPort, String remoteCidr) {

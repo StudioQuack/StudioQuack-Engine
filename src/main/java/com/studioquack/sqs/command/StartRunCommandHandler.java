@@ -135,7 +135,7 @@ public class StartRunCommandHandler implements DaemonCommandHandler {
         // Classify the run's log policy BEFORE the engine starts, so the first PROCESS_STARTED /
         // node dispatch (and any startup-failure sandbox log) already sees it.
         // The BE-stamped mode (Designer ⇒ STREAM, every other trigger ⇒ BATCH) takes precedence.
-        runLogModeRegistry.registerIfAbsent(workflowExecutionId, payload.logModeOrDefault());
+        runLogModeRegistry.registerIfAbsent(workflowExecutionId, payload.resolvedMode());
         try {
             if (!awaitDeployedDefinition(payload)) {
                 String err = "start-run: workflow " + payload.processKey()

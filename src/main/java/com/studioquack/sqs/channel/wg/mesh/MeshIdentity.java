@@ -1,7 +1,10 @@
 package com.studioquack.sqs.channel.wg.mesh;
 
 import lombok.extern.slf4j.Slf4j;
+import org.bouncycastle.crypto.params.AsymmetricKeyParameter;
 import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters;
+import org.bouncycastle.crypto.params.MLDSAPublicKeyParameters;
+import org.bouncycastle.crypto.util.PublicKeyFactory;
 import org.springframework.stereotype.Component;
 
 import java.util.Base64;
@@ -28,6 +31,10 @@ public class MeshIdentity {
      */
     private volatile Ed25519PublicKeyParameters verificationKey;
     /**
+     * ML-DSA-65 verification key for hybrid tokens. Absent until a handshake delivers one.
+     */
+    private volatile MLDSAPublicKeyParameters verificationKeyPq;
+    /**
      * This environment's own name as the backend knows it.
      */
     private volatile String ownEnvName;
@@ -38,8 +45,18 @@ public class MeshIdentity {
      * serve) cross-env calls.
      */
     public synchronized void update(String token, String verificationKeyBase64, String envName) {
+        update(token, verificationKeyBase64, null, envName);
+    }
+
+    /**
+     * As {@link #update(String, String, String)} and installs the ML-DSA-65 SubjectPublicKeyInfo.
+     * A blank PQ key clears the previous one.
+     */
+    public synchronized void update(String token, String verificationKeyBase64,
+                                    String verificationKeyPqBase64, String envName) {
         this.meshToken = blank(token) ? null : token.trim();
         this.verificationKey = decodeKey(verificationKeyBase64);
+        this.verificationKeyPq = decodePqKey(verificationKeyPqBase64);
         this.ownEnvName = blank(envName) ? null : envName.trim();
         // Presence booleans only — the token is a bearer credential and must never hit the logs.
         log.info("channel/mesh: identity refreshed (tokenHeld={} verificationKeyHeld={} ownEnvName='{}')",
@@ -52,6 +69,7 @@ public class MeshIdentity {
     public synchronized void clear() {
         this.meshToken = null;
         this.verificationKey = null;
+        this.verificationKeyPq = null;
         this.ownEnvName = null;
     }
 
@@ -67,6 +85,13 @@ public class MeshIdentity {
      */
     public Optional<Ed25519PublicKeyParameters> verificationKey() {
         return Optional.ofNullable(verificationKey);
+    }
+
+    /**
+     * ML-DSA-65 public key for hybrid tokens. Empty when the handshake did not deliver one.
+     */
+    public Optional<MLDSAPublicKeyParameters> verificationKeyPq() {
+        return Optional.ofNullable(verificationKeyPq);
     }
 
     /**
@@ -91,9 +116,30 @@ public class MeshIdentity {
                 return null;
             }
             return new Ed25519PublicKeyParameters(raw, 0);
-        } catch (IllegalArgumentException badBase64) {
+        } catch (RuntimeException badBase64) {
             log.warn("channel/mesh: mesh verification key is not valid Base64 — ignored "
                     + "(cross-env identity unavailable)");
+            return null;
+        }
+    }
+
+    /**
+     * Standard Base64 of an ML-DSA-65 SubjectPublicKeyInfo. Any defect clears the key.
+     */
+    private static MLDSAPublicKeyParameters decodePqKey(String base64) {
+        if (blank(base64)) {
+            return null;
+        }
+        try {
+            byte[] spki = Base64.getDecoder().decode(base64.trim());
+            AsymmetricKeyParameter key = PublicKeyFactory.createKey(spki);
+            if (key instanceof MLDSAPublicKeyParameters mldsa) {
+                return mldsa;
+            }
+            log.warn("channel/mesh: mesh PQ verification key is not ML-DSA-65 — ignored");
+            return null;
+        } catch (Exception bad) {
+            log.warn("channel/mesh: mesh PQ verification key is not a usable SubjectPublicKeyInfo — ignored");
             return null;
         }
     }

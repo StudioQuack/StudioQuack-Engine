@@ -252,7 +252,8 @@ class OverlayReverseListenerTest {
         OciImageBlobIngestService ingest = new OciImageBlobIngestService(null, null, null, null) {
             @Override
             public Result ingest(String ref, String envId, String displayName,
-                                 InputStream body, String presentedBearer, String expectedSha256) {
+                                 InputStream body, String presentedBearer, String expectedSha256,
+                                 String expectedSha512) {
                 seenRef.set(ref);
                 seenEnv.set(envId);
                 seenBearer.set(presentedBearer);
@@ -336,7 +337,8 @@ class OverlayReverseListenerTest {
         OciImageBlobIngestService ingest = new OciImageBlobIngestService(null, null, null, null) {
             @Override
             public Result ingest(String ref, String envId, String displayName,
-                                 InputStream body, String presentedBearer, String expectedSha256) {
+                                 InputStream body, String presentedBearer, String expectedSha256,
+                                 String expectedSha512) {
                 return new Result(200, Map.of("ref", ref));
             }
         };

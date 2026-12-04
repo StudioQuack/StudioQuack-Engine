@@ -1,0 +1,46 @@
+rules:
+  - id: sq-constant-time-compare
+    languages: [java]
+    severity: ERROR
+    message: Compare signature and digest bytes with MessageDigest.isEqual.
+    metadata:
+      category: security
+    paths:
+      include:
+        - src/main/java/com/studioquack/sqs/release
+    patterns:
+      - pattern-either:
+          - pattern: $A.equals($B)
+          - pattern: Arrays.equals($A, $B)
+      - metavariable-regex:
+          metavariable: $A
+          regex: (?i).*(sig|digest|hash).*
+
+  - id: sq-fail-closed-empty-catch
+    languages: [java]
+    severity: ERROR
+    message: An empty catch in a security or channel type fails open. Handle the error or rethrow.
+    metadata:
+      category: security
+    paths:
+      include:
+        - src/main/java/com/studioquack/sqs/release
+        - src/main/java/com/studioquack/sqs/security
+    pattern-either:
+      - pattern: |
+          catch (Exception $E) {}
+      - pattern: |
+          catch (Throwable $E) {}
+
+  - id: sq-bounded-http-body
+    languages: [java]
+    severity: ERROR
+    message: Read an HTTP body through a bounded reader. readAllBytes() on the request stream is refused.
+    metadata:
+      category: security
+    paths:
+      include:
+        - src/main/java/com/studioquack/sqs/channel/overlay
+    pattern-either:
+      - pattern: $EX.getRequestBody().readAllBytes()
+      - pattern: $EX.getRequestBody().readAllBytes($N)

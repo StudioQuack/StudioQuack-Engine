@@ -3,7 +3,14 @@
 ## Reporting a vulnerability
 
 Public GitHub issues are disabled for this repository — do **not** report
-security vulnerabilities publicly. Email **security@studioquack.com** with:
+security vulnerabilities publicly. Use one of these private channels:
+
+- GitHub Private Vulnerability Reporting, from this repository's Security tab.
+- Email **security@studioquack.com**. You may encrypt the message to the
+  ML-DSA-87 release public key published with the current Official Build.
+  Include no live secrets and no data that belongs to anyone other than you.
+
+Include:
 
 - a description of the issue and the affected release or commit;
 - steps to reproduce, or a proof of impact that contains no live secrets and no
@@ -11,12 +18,14 @@ security vulnerabilities publicly. Email **security@studioquack.com** with:
 - the expected impact (sandbox escape, secret exfiltration, cross-environment
   or cross-customer access, control-plane impersonation, denial of service).
 
-StudioQuack acknowledges receipt within **3 business days**, sends a status
-update at least every **7 days**, and aims to ship a fix within **90 days** of
-a confirmed report. Sandbox-escape, secret-exfiltration, and cross-tenant
-issues are treated as urgent. Please keep the issue confidential until a fix is
-released or a disclosure date has been agreed with you. Reporters who wish to
-be named are credited in the advisory.
+StudioQuack acknowledges receipt within **48 hours**, completes an initial
+triage within **5 business days**, sends a status update at least every
+**7 days**, and aims to ship a fix or coordinated advisory within **90 days**
+of a confirmed report. A critical remote-code-execution or authentication-bypass
+issue is patched as soon as a verified Official Build is ready. Sandbox-escape,
+secret-exfiltration, and cross-tenant issues are treated as urgent. Please keep
+the issue confidential until a fix is released or a disclosure date has been
+agreed with you. Reporters who wish to be named are credited in the advisory.
 
 ## Supported versions
 
@@ -25,6 +34,11 @@ StudioQuack through the installer or the in-product update mechanism — is
 supported. Self-compiled or modified builds are Unofficial Builds: they are
 unsupported and must never be connected to the StudioQuack Platform
 (LICENSE §5).
+
+Each Official Build manifest is published with a `.sig.v3` envelope. A manifest
+is installed only when its SHA-512 matches and the Ed25519, ML-DSA-87, and
+SLH-DSA-SHA2-192s signatures all verify against the public keys compiled into
+the engine. A failure of any one check aborts the install.
 
 ## Safe harbor for security research
 
@@ -40,8 +54,8 @@ against it when you:
    load testing, spam, social engineering, or physical attacks);
 4. keep any Unofficial Build you produce for research isolated from the
    Platform (LICENSE §2(b), §5); and
-5. report the finding to security@studioquack.com and keep it confidential as
-   described above.
+5. report the finding privately, as described above, and keep it confidential
+   until a fix is released or a disclosure date has been agreed.
 
 Testing the shared Platform beyond your own account requires prior written
 authorization from security@studioquack.com.

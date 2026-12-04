@@ -99,6 +99,7 @@ public class ExecutionContextCrypto {
             if (requireCustody) {
                 throw new IllegalStateException("execution context custody is required and no key is available");
             }
+            com.studioquack.sqs.persistence.SqencV2Seal.install(null);
             log.warn("execution_context at-rest encryption DISABLED (key source={}) — node "
                     + "payloads persist as PLAINTEXT. Wire up the OS secret-manager "
                     + "ContextKeyProvider. Plaintext rows remain "
@@ -117,6 +118,7 @@ public class ExecutionContextCrypto {
                     + ") must decode to 16/24/32 bytes, got " + raw.length);
         }
         this.key = new SecretKeySpec(raw, "AES");
+        com.studioquack.sqs.persistence.SqencV2Seal.install(raw);
         log.info("execution_context at-rest encryption ENABLED (AES-{}-GCM, key source={})",
                 raw.length * 8, source);
     }

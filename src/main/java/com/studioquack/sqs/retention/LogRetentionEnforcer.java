@@ -94,6 +94,12 @@ public class LogRetentionEnforcer {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private PlatformTransactionManager transactionManager;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private WorkflowRetentionPurge workflowRetentionPurge;
+
+    @org.springframework.beans.factory.annotation.Value("${sqs.log-retention.reported.auto-wipe:false}")
+    private boolean reportedAutoWipe = false;
+
     public LogRetentionEnforcer(ExecutionHistoryRetentionRepository retentionRepository,
                                 EntitlementsHolder entitlementsHolder,
                                 SqsEngine sqsEngine,
@@ -184,10 +190,46 @@ public class LogRetentionEnforcer {
     @Scheduled(fixedDelayString = "${sqs.log-retention.reported.interval-ms:300000}",
             initialDelayString = "${sqs.log-retention.reported.interval-ms:300000}")
     public void enforceReportedScheduled() {
-        if (!enabled || reportedRegistry == null) {
+        if (!enabled || !reportedAutoWipe || reportedRegistry == null) {
             return;
         }
         enforceReportedPurge();
+    }
+
+    /**
+     * Applies each deployed workflow's own retention window.
+     */
+    @Scheduled(fixedDelayString = "${sqs.log-retention.policy.interval-ms:300000}",
+            initialDelayString = "${sqs.log-retention.policy.interval-ms:300000}")
+    public void enforceWorkflowPoliciesScheduled() {
+        if (!enabled || workflowRetentionPurge == null) {
+            return;
+        }
+        workflowRetentionPurge.sweep();
+    }
+
+    /**
+     * Deletes finished runs of {@code workflowId} that are older than that workflow's policy.
+     * Returns the number of execution-context rows removed.
+     */
+    public int purgeForWorkflow(String workflowId, String trigger) {
+        if (workflowRetentionPurge == null) {
+            return 0;
+        }
+        return workflowRetentionPurge.purge(workflowId, trigger);
+    }
+
+    /**
+     * Starts {@link #purgeForWorkflow} on a virtual thread so a deploy acknowledgement does not wait.
+     */
+    public void purgeForWorkflowAsync(String workflowId, String trigger) {
+        Thread.ofVirtual().name("retention-" + trigger).start(() -> {
+            try {
+                purgeForWorkflow(workflowId, trigger);
+            } catch (RuntimeException e) {
+                log.warn("log-retention[{}]: async purge failed workflow={}: {}", trigger, workflowId, e.toString());
+            }
+        });
     }
 
     /**

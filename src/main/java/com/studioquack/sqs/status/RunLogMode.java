@@ -11,5 +11,11 @@ public enum RunLogMode {
     STREAM,
 
     /** Per-node logs are buffered locally and flushed once at the terminal boundary. */
-    BATCH
+    BATCH,
+
+    /** Designer Run: live mirror plus a local sealed row. */
+    DESIGNER_STREAM,
+
+    /** Production run: local sealed row, metadata JSON on the wire. */
+    METADATA_ONLY
 }

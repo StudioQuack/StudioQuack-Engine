@@ -53,6 +53,14 @@ public class DeployCommandHandler implements DaemonCommandHandler {
         this.streamEdgeRouter = streamEdgeRouter;
     }
 
+    /** Null when a slice test constructs the handler without the retention bean. */
+    private com.studioquack.sqs.retention.LogRetentionEnforcer logRetentionEnforcer;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setLogRetentionEnforcer(com.studioquack.sqs.retention.LogRetentionEnforcer logRetentionEnforcer) {
+        this.logRetentionEnforcer = logRetentionEnforcer;
+    }
+
     @Override
     public String type() {
         return TYPE;
@@ -136,6 +144,8 @@ public class DeployCommandHandler implements DaemonCommandHandler {
                             payload.workflowId(), deployedGraph.namespaceSuffix(),
                             info.getProcessDefinitionId(), payload.nodes());
                 }
+                artifactStore.saveRetention(payload.workflowId(), payload.retentionPolicy(), payload.legalHoldActiveFlag());
+                scheduleRetentionPurge(payload);
             }
 
             DeployResult result = new DeployResult(
@@ -152,6 +162,22 @@ public class DeployCommandHandler implements DaemonCommandHandler {
         } catch (Exception ex) {
             log.warn("deploy.failed workflowId={}: {}", payload.workflowId(), ex.toString());
             return DaemonCommandOutcome.failed("deploy failed: " + message(ex));
+        }
+    }
+
+    private void scheduleRetentionPurge(DeployCommandPayload payload) {
+        if (logRetentionEnforcer == null) {
+            return;
+        }
+        boolean hold = payload.legalHoldActiveFlag();
+        boolean purgeOnDeploy = payload.retentionPolicy() == null || payload.retentionPolicy().purgeOnDeployEnabled();
+        if (!hold && !purgeOnDeploy) {
+            return;
+        }
+        try {
+            logRetentionEnforcer.purgeForWorkflowAsync(payload.workflowId(), "POST_DEPLOY");
+        } catch (RuntimeException e) {
+            log.warn("deploy.retention workflowId={} schedule failed: {}", payload.workflowId(), e.toString());
         }
     }
 

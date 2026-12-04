@@ -10,6 +10,7 @@ import com.studioquack.common.security.envelope.HybridKemEnrolment;
 import com.studioquack.common.security.envelope.HybridKemPrimitive;
 import com.studioquack.common.security.envelope.KemEncapsulation;
 import com.studioquack.common.security.envelope.KemSchema;
+import com.studioquack.common.security.envelope.MlKem1024Primitive;
 import com.studioquack.common.security.envelope.MlKem768Primitive;
 import com.studioquack.common.security.envelope.X25519KemPrimitive;
 import lombok.extern.slf4j.Slf4j;
@@ -136,8 +137,30 @@ public class EnrollmentClient {
      * the returned ciphertexts, and combines them into the 32-byte IKM.
      */
     public byte[] enrolHybrid() throws Exception {
+        if (KemSchema.HYBRID_X25519_MLKEM1024 == preferredKemSchema()) {
+            try {
+                return enrolHybrid(KemSchema.HYBRID_X25519_MLKEM1024);
+            } catch (EnrollmentException ex) {
+                if (ex.statusCode() != 400) {
+                    throw ex;
+                }
+                log.info("channel/enroll: ML-KEM-1024 refused; retrying ML-KEM-768 env={}", envId);
+            }
+        }
+        return enrolHybrid(KemSchema.HYBRID_X25519_MLKEM768);
+    }
+
+    /**
+     * Enrols with one hybrid schema. ML-KEM-768 remains the default.
+     */
+    public byte[] enrolHybrid(KemSchema schema) throws Exception {
+        if (schema != KemSchema.HYBRID_X25519_MLKEM768 && schema != KemSchema.HYBRID_X25519_MLKEM1024) {
+            throw new EnrollmentException("enrol-hybrid: unsupported schema " + schema);
+        }
         X25519KemPrimitive x25519 = new X25519KemPrimitive();
-        MlKem768Primitive mlkem = new MlKem768Primitive();
+        HybridKemPrimitive mlkem = schema == KemSchema.HYBRID_X25519_MLKEM1024
+                ? new MlKem1024Primitive()
+                : new MlKem768Primitive();
         var xKeys = x25519.generateKeypair();
         var mKeys = mlkem.generateKeypair();
         byte[] xPriv = xKeys.getPrivateKey();
@@ -147,11 +170,11 @@ public class EnrollmentClient {
         try {
             Map<String, String> publicKeys = new LinkedHashMap<>();
             publicKeys.put(X25519KemPrimitive.NAME, b64(xKeys.getPublicKey()));
-            publicKeys.put(MlKem768Primitive.NAME, b64(mKeys.getPublicKey()));
+            publicKeys.put(mlkem.name(), b64(mKeys.getPublicKey()));
 
             HybridEnrolmentRequest req = HybridEnrolmentRequest.builder()
                     .envId(envId)
-                    .kemSchema(KemSchema.HYBRID_X25519_MLKEM768.name())
+                    .kemSchema(schema.name())
                     .presentedBearer(bearer)
                     .publicKeys(publicKeys)
                     .build();
@@ -168,12 +191,12 @@ public class EnrollmentClient {
             Map<String, String> ciphertexts = parsed.getCiphertexts();
             if (ciphertexts == null
                     || !ciphertexts.containsKey(X25519KemPrimitive.NAME)
-                    || !ciphertexts.containsKey(MlKem768Primitive.NAME)) {
+                    || !ciphertexts.containsKey(mlkem.name())) {
                 throw new EnrollmentException("enrol-hybrid: response missing ciphertexts");
             }
 
             byte[] xCipher = Base64.getDecoder().decode(ciphertexts.get(X25519KemPrimitive.NAME));
-            byte[] mCipher = Base64.getDecoder().decode(ciphertexts.get(MlKem768Primitive.NAME));
+            byte[] mCipher = Base64.getDecoder().decode(ciphertexts.get(mlkem.name()));
             xSecret = x25519.decapsulate(xCipher, xPriv);
             mSecret = mlkem.decapsulate(mCipher, mPriv);
 
@@ -181,7 +204,7 @@ public class EnrollmentClient {
             List<KemEncapsulation> encapsulations = List.of(
                     KemEncapsulation.builder().ciphertext(xCipher).sharedSecret(xSecret).build(),
                     KemEncapsulation.builder().ciphertext(mCipher).sharedSecret(mSecret).build());
-            List<HybridKemPrimitive> primitives = HybridKemEnrolment.primitivesFor(KemSchema.HYBRID_X25519_MLKEM768);
+            List<HybridKemPrimitive> primitives = HybridKemEnrolment.primitivesFor(schema);
             return HybridKemEnrolment.combineToIkm(encapsulations, primitives, envId);
         } finally {
             zeroize(xPriv);
@@ -219,6 +242,14 @@ public class EnrollmentClient {
         httpClients.refresh();
         log.info("channel/enroll: mTLS enrolled env={} (leaf + env CA pinned)", envId);
         return true;
+    }
+
+    private static KemSchema preferredKemSchema() {
+        String raw = System.getProperty("sqs.enrol.kem-schema", "").trim();
+        if (KemSchema.HYBRID_X25519_MLKEM1024.name().equals(raw)) {
+            return KemSchema.HYBRID_X25519_MLKEM1024;
+        }
+        return KemSchema.HYBRID_X25519_MLKEM768;
     }
 
     private static String b64(byte[] bytes) {

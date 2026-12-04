@@ -54,10 +54,13 @@ public class RunStatusEventBridge {
                                                          RunLogModeRegistry runLogModeRegistry,
                                                          RunLogBatchFlusher runLogBatchFlusher,
                                                          @Lazy SubProcessCompletionRegistry subProcessCompletionRegistry,
-                                                         ObjectProvider<SqsEngine> engines) {
-        return new RunStatusEventListener(runStatusCallback, cancelledRunGuard, asyncSandboxLogDispatcher,
-                runLogModeRegistry, runLogBatchFlusher, subProcessCompletionRegistry,
+                                                         ObjectProvider<SqsEngine> engines,
+                                                         ObjectProvider<ChannelNodeMetadataDispatcher> metadataDispatchers) {
+        RunStatusEventListener listener = new RunStatusEventListener(runStatusCallback, cancelledRunGuard,
+                asyncSandboxLogDispatcher, runLogModeRegistry, runLogBatchFlusher, subProcessCompletionRegistry,
                 engines, Executors.newVirtualThreadPerTaskExecutor());
+        listener.setMetadataFlusher(metadataDispatchers.getIfAvailable());
+        return listener;
     }
 
     /**
@@ -92,6 +95,8 @@ public class RunStatusEventBridge {
         private final RunLogModeRegistry runLogModeRegistry;
         /** Nullable so the minimal unit-test constructors stay valid; null = skip BATCH flush. */
         private final RunLogBatchFlusher runLogBatchFlusher;
+        /** Nullable. Set after construction so existing test constructors stay valid. */
+        private ChannelNodeMetadataDispatcher metadataFlusher;
         /** Nullable so the 2/3/5-arg test constructors stay valid; null = not a sub-PI child. */
         private final SubProcessCompletionRegistry subProcessRegistry;
         /**
@@ -152,6 +157,10 @@ public class RunStatusEventBridge {
             this.workflowIdLookup = workflowIdLookup;
         }
 
+        void setMetadataFlusher(ChannelNodeMetadataDispatcher metadataFlusher) {
+            this.metadataFlusher = metadataFlusher;
+        }
+
         @Override
         public void onEvent(ActivitiEvent event) {
             // PROCESS_STARTED: classify + surface a daemon-local start. A run started via start-run
@@ -206,7 +215,7 @@ public class RunStatusEventBridge {
                 if (businessKey == null || businessKey.isBlank()) {
                     return;
                 }
-                RunLogMode mode = RunLogMode.BATCH;
+                RunLogMode mode = RunLogMode.METADATA_ONLY;
                 if (subProcessRegistry != null && subProcessRegistry.isSubPiChild(businessKey)) {
                     String parent = subProcessRegistry.resolveReportableRunId(businessKey);
                     if (parent != null && !parent.equals(businessKey)) {
@@ -251,6 +260,17 @@ public class RunStatusEventBridge {
          */
         @Override
         public boolean handOffLogs(String businessKey) {
+            if (runLogModeRegistry != null && runLogModeRegistry.isMetadataOnly(businessKey)) {
+                if (metadataFlusher != null) {
+                    try {
+                        return metadataFlusher.flush(businessKey);
+                    } catch (RuntimeException ex) {
+                        log.warn("run-status bridge: metadata flush failed (businessKey={})", businessKey);
+                        return false;
+                    }
+                }
+                return true;
+            }
             if (runLogModeRegistry != null && runLogModeRegistry.isBatch(businessKey)) {
                 return flushBatchLogs(businessKey);
             }
