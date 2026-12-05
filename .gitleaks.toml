@@ -49,6 +49,8 @@ regexes = [
   '''MCowBQYDK2VwAyEA(?:FlcGLgDzkqL9aaiBi6FZw1T3UdswnliXSZqZK9ytp4s|xFt556xIA9ImPY0X/T0bzFd6JrcmdZtdOcY\+OPjowHA)=''',
   # Java type names in method signatures (e.g. `X509Certificate`) that the generic rule mistakes for values.
   '''\bX509Certificate\b''',
+  # Synthetic runtime-generated test PEM framing in MtlsIdentityPqTest (no real key material in source).
+  '''-----BEGIN PRIVATE KEY-----\\n"\s*\+\s*Base64\.getMimeEncoder\(64, new byte\[\]\{'\\n'\}\)\.encodeToString\(kp\.getPrivate\(\)\.getEncoded\(\)\)\s*\+\s*"\\n-----END PRIVATE KEY-----''',
 ]
 paths = [
   # Build output is git-ignored and never distributed as source.

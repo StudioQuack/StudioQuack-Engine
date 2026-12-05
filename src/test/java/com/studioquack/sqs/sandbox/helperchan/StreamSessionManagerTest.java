@@ -159,7 +159,7 @@ class StreamSessionManagerTest {
         // close line, and 262k frames cannot drain inside the test budget. The behaviour under
         // test — drop-oldest keeps the session alive and the close line still lands — does not
         // depend on the cap's magnitude, so the test runs it at a small cap.
-        sessions.queueCapForTests = 1024;
+        sessions.queueCapForTests = 128;
         library.pauseAfterOpen = new CountDownLatch(1);
         HelperJob job = job(graph(false));
         assertTrue(router.route(job, "thoughts", "thinking", "first"));
