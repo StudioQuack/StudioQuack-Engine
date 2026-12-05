@@ -1,0 +1,4 @@
+# Spring Framework 7.0.9-only advisories for unused view features (review on Spring Boot 4 upgrade, exp:2027-03-01).
+GHSA-549f-4rpc-3rw9 exp:2027-03-01
+GHSA-j9f9-w8pj-32f8 exp:2027-03-01
+GHSA-pc63-qcmh-9cmg exp:2027-03-01
