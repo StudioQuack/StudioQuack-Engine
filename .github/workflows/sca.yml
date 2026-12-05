@@ -30,13 +30,12 @@ jobs:
         uses: google/osv-scanner-action/osv-scanner-action@v2.7.1
         with:
           scan-args: |-
-            --recursive
-            .
-      - name: Trivy filesystem scan
+            --sbom=target/bom.json
+      - name: Trivy SBOM vulnerability scan
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          scan-type: fs
-          scan-ref: .
+          scan-type: sbom
+          scan-ref: target/bom.json
           severity: HIGH,CRITICAL
           exit-code: '1'
           ignore-unfixed: true
