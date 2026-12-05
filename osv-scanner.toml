@@ -4,15 +4,15 @@
 
 [[IgnoredVulns]]
 id = "GHSA-549f-4rpc-3rw9"
-ignoreUntil = 2027-03-01
+effectiveUntil = 2027-03-01
 reason = "Spring Framework 7.0.9 fix only; EscapedErrors HTML/JSP view helper is not used by this daemon."
 
 [[IgnoredVulns]]
 id = "GHSA-j9f9-w8pj-32f8"
-ignoreUntil = 2027-03-01
+effectiveUntil = 2027-03-01
 reason = "Spring Framework 7.0.9 fix only; Spring MVC fragment-rendering SSE views are not used by this daemon."
 
 [[IgnoredVulns]]
 id = "GHSA-pc63-qcmh-9cmg"
-ignoreUntil = 2027-03-01
+effectiveUntil = 2027-03-01
 reason = "Spring Framework 7.0.9 fix only; XsltView is not used by this daemon."

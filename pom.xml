@@ -61,11 +61,28 @@
 
     <dependencyManagement>
         <dependencies>
-            <!-- Pin patched libraries ahead of the embedded engine BOM so older transitive pins cannot downgrade them. -->
+            <!-- Pin patched Jackson and Log4j BOMs ahead of Spring Boot / Activiti BOMs. -->
             <dependency>
                 <groupId>com.fasterxml.jackson</groupId>
                 <artifactId>jackson-bom</artifactId>
                 <version>${jackson-bom.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.logging.log4j</groupId>
+                <artifactId>log4j-bom</artifactId>
+                <version>${log4j2.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <!-- Import Spring Boot BOM BEFORE Activiti BOM so child dependencyManagement does not
+                 let Activiti's older transitive pins downgrade Spring Framework, Spring Security,
+                 Spring Data, Micrometer, Tomcat, or Logback. -->
+            <dependency>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-dependencies</artifactId>
+                <version>3.5.16</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
