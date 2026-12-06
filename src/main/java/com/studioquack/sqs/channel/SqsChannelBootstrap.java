@@ -361,28 +361,19 @@ public class SqsChannelBootstrap {
         }
 
         EnrollmentClient.Result result;
-        try {
+        if (persistedIkm != null) {
+            // A restart of an enrolled engine must not repeat installer enrolment. That call
+            // sends the expired install token, and a rejection used to delete the persisted key,
+            // so the engine could not sign in again after an update rolled back.
+            log.info("channel: persisted kemIkm present — installer enrolment is not repeated env={}",
+                    props.getEnvId());
+            result = new EnrollmentClient.Result("ALREADY_ENROLLED", persistedIkm.clone(), true,
+                    identity != null && identity.isEnrolled());
+        } else {
             EnrollmentClient enrollment = new EnrollmentClient(
                     environmentBase, props.getEnvId(), props.getBearer(), identity, httpClients, mapper);
             result = enrollment.enroll(
-                    new EnrollmentClient.Params(null, null, null), props.getAgentVersion(), persistedIkm);
-        } catch (EnrollmentClient.EnrollmentException ex) {
-            String installerBearer = props.getInstallerBearer();
-            if (persistedIkm != null && ex.statusCode() == 401
-                    && installerBearer != null && !installerBearer.isBlank()) {
-                log.info("channel: persisted kemIkm rejected by control plane (HTTP 401) — discarding "
-                        + "deactivated identity and re-enrolling with installer bearer env={}",
-                        props.getEnvId());
-                kemStore.clear();
-                persistedIkm = null;
-                props.installChannelCredential(null);
-                EnrollmentClient freshEnrollment = new EnrollmentClient(
-                        environmentBase, props.getEnvId(), installerBearer, identity, httpClients, mapper);
-                result = freshEnrollment.enroll(
-                        new EnrollmentClient.Params(null, null, null), props.getAgentVersion(), null);
-            } else {
-                throw ex;
-            }
+                    new EnrollmentClient.Params(null, null, null), props.getAgentVersion(), null);
         }
         log.info("channel: enrolled status={} hybridIkm={} mtls={}",
                 result.status(), result.hybridIkm(), result.mtlsEnrolled());
