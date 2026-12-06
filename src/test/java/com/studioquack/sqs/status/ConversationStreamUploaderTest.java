@@ -50,6 +50,7 @@ class ConversationStreamUploaderTest {
         private final List<String> faults = new CopyOnWriteArrayList<>();
         private final AtomicInteger requests = new AtomicInteger();
         private final CountDownLatch firstLine = new CountDownLatch(1);
+        private final CountDownLatch deltaLine = new CountDownLatch(1);
         private final CountDownLatch endLine = new CountDownLatch(1);
         private final int status;
 
@@ -66,6 +67,10 @@ class ConversationStreamUploaderTest {
                     while ((line = reader.readLine()) != null) {
                         lines.add(line);
                         firstLine.countDown();
+                        // stream-start opens the latch; the delta is a later read on the same body.
+                        if (line.contains("stream-delta")) {
+                            deltaLine.countDown();
+                        }
                         if (line.contains("stream-end")) {
                             endLine.countDown();
                         }
@@ -126,7 +131,12 @@ class ConversationStreamUploaderTest {
                 .as("first frame reaches the BE before the turn ends (requests=%s lines=%s faults=%s)",
                         endpoint.requests.get(), endpoint.lines, endpoint.faults)
                 .isTrue();
-        assertThat(endpoint.lines).anySatisfy(line -> assertThat(line).contains("token-1"));
+        // firstLine fires on stream-start. Wait for the delta read before asserting it.
+        assertThat(endpoint.deltaLine.await(5, TimeUnit.SECONDS))
+                .as("delta reaches the BE before stream-end is offered (lines=%s faults=%s)",
+                        endpoint.lines, endpoint.faults)
+                .isTrue();
+        assertThat(endpoint.lines).anyMatch(line -> line.contains("token-1"));
         assertThat(fallback).isEmpty();
 
         uploader.offer("node-1", frame("stream-end", "answer", null, 2));

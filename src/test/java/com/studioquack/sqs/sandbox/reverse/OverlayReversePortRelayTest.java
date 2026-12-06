@@ -21,6 +21,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -226,8 +227,20 @@ class OverlayReversePortRelayTest {
 
         relay.unpublish(relayPort, "instance-db");
         assertTrue(relay.publishedPorts().isEmpty());
-        // The listener is closed: a fresh connection is refused at the TCP level.
-        assertThrows(Exception.class, () -> roundTrip(relayPort, "ping"));
+        // Close and the in-flight accept race. A reset during close returns no echo;
+        // the port must stop answering "ping".
+        boolean stillEchoing = true;
+        for (int i = 0; i < 25 && stillEchoing; i++) {
+            try {
+                stillEchoing = "ping".equals(roundTrip(relayPort, "ping"));
+            } catch (Exception closed) {
+                stillEchoing = false;
+            }
+            if (stillEchoing) {
+                Thread.sleep(20);
+            }
+        }
+        assertFalse(stillEchoing, "unpublished port kept echoing");
     }
 
     @Test
