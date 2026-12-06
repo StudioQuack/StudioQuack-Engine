@@ -215,11 +215,11 @@ public final class OverlayReverseListener {
 
     /**
      * True when this source must be refused before a request body is read.
-     * An allowlist that has not been delivered does not refuse loopback.
+     * Fails closed whenever enforcement is active, including before the first allowlist arrives.
      */
     public boolean rejectsControlPlaneSource(InetAddress remote) {
         ControlPlaneGate gate = this.controlPlaneGate;
-        boolean active = !gate.allowed().isEmpty() || (gate.enforce() && gate.delivered());
+        boolean active = gate.enforce() || !gate.allowed().isEmpty();
         if (!active) {
             return false;
         }
@@ -270,8 +270,11 @@ public final class OverlayReverseListener {
                 new javax.net.ssl.KeyManager[]{new com.studioquack.common.security.tls.RotatingKeyManager(
                         identity::leafCert, identity::identityPrivateKey)},
                 new TrustManager[]{new RotatingMtlsTrustManager(identity)});
-        return new OverlayReverseListener(bindHost, port, ctx, true, dispatchExecutor, ociIngest,
+        OverlayReverseListener listener = new OverlayReverseListener(bindHost, port, ctx, true, dispatchExecutor, ociIngest,
                 commandRegistry, mapper);
+        // Fail closed before bind until the control plane delivers allowed dispatch addresses.
+        listener.setControlPlaneIpEnforce(true);
+        return listener;
     }
 
     /**
@@ -405,7 +408,9 @@ public final class OverlayReverseListener {
             s.setHttpsConfigurator(new HttpsConfigurator(sslContext) {
                 @Override
                 public void configure(HttpsParameters params) {
-                    SSLParameters sp = HybridTls.hybridParameters(getSSLContext(), false);
+                    SSLParameters sp = requireClientAuth
+                            ? HybridTls.strictPqParameters(getSSLContext())
+                            : HybridTls.hybridParameters(getSSLContext(), false);
                     // Client-cert REQUIRED for the production (mTLS) posture; relaxed only via the
                     // test seam.
                     sp.setNeedClientAuth(requireClientAuth);
@@ -646,7 +651,7 @@ public final class OverlayReverseListener {
                 || mac == null || mac.isBlank()) {
             return false;
         }
-        if (!EnvelopeCrypto.verifyCommandMac(ikm, holder.envId(), commandId, "jobs", issuedAt, requestJson, mac)) {
+        if (!EnvelopeCrypto.verifyCommandMacAny(ikm, holder.envId(), commandId, "jobs", issuedAt, requestJson, mac)) {
             return false;
         }
         try {

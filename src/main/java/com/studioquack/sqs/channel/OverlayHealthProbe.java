@@ -61,7 +61,7 @@ public final class OverlayHealthProbe {
                     .createSocket()) {
                 socket.setSoTimeout(effectiveTimeout);
                 javax.net.ssl.SSLParameters sp =
-                        com.studioquack.common.security.tls.HybridTls.hybridParameters(ctx, true);
+                        com.studioquack.common.security.tls.HybridTls.strictPqParameters(ctx);
                 socket.setSSLParameters(sp);
                 socket.connect(new InetSocketAddress(host, port), effectiveTimeout);
                 socket.startHandshake();

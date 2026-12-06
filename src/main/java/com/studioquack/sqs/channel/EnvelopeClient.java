@@ -65,18 +65,24 @@ public final class EnvelopeClient {
     }
 
     /**
-     * Seals raw plaintext agent→BE, binding {@code jobKey} into the AAD.
+     * Seals raw plaintext agent→BE (v2 HKDF-SHA384), binding {@code jobKey} and issue time into the AAD.
      */
     public SecureEnvelope seal(String jobKey, byte[] plaintext) throws GeneralSecurityException {
-        return EnvelopeCrypto.seal(ikm, Direction.AGENT_TO_BE, envId, jobKey, plaintext);
+        return EnvelopeCrypto.sealV2(
+                ikm, Direction.AGENT_TO_BE, envId, jobKey, plaintext, System.currentTimeMillis());
     }
 
     /**
-     * Seals a JSON-serialisable object agent→BE.
+     * Seals a JSON-serialisable object agent→BE (v2 HKDF-SHA384).
      */
     public SecureEnvelope sealJson(String jobKey, Object payload)
             throws GeneralSecurityException, IOException {
-        return EnvelopeCrypto.sealJson(ikm, Direction.AGENT_TO_BE, envId, jobKey, payload, mapper);
+        byte[] body = mapper.writeValueAsBytes(payload);
+        try {
+            return seal(jobKey, body);
+        } finally {
+            java.util.Arrays.fill(body, (byte) 0);
+        }
     }
 
     /**

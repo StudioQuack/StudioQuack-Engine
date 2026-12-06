@@ -125,7 +125,7 @@ public final class MeshPeerHttp {
             KeyManager[] managers = keys == null ? null : new KeyManager[]{
                     new RotatingKeyManager(keys::leaf, keys::privateKey)};
             SSLContext ctx = MeshTls.peerClientContext(caPem, expectedHostname, managers);
-            SSLParameters params = com.studioquack.common.security.tls.HybridTls.hybridParameters(ctx, true);
+            SSLParameters params = com.studioquack.common.security.tls.HybridTls.strictPqParameters(ctx);
             params.setEndpointIdentificationAlgorithm(null);
             return HttpClient.newBuilder()
                     .connectTimeout(Duration.ofSeconds(5))

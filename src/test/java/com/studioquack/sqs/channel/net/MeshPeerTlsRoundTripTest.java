@@ -417,6 +417,18 @@ class MeshPeerTlsRoundTripTest {
             HttpResponse<String> ok = callerHttp.clientFor("peer1").send(post, HttpResponse.BodyHandlers.ofString());
             assertEquals(200, ok.statusCode(), "matching mTLS client cert + cnf must succeed: " + ok.body());
 
+            // 1b. Allow path: valid mesh-CA client cert + matching CN + matching SHA-384 cnf thumbprint -> 200.
+            authAnswer.set(com.studioquack.sqs.channel.overlay.PeerCallAuthenticator.AuthResult
+                    .allow("caller1", "own1", null, MeshTls.sha384Thumbprint(callerLeaf)));
+            HttpResponse<String> ok384 = callerHttp.clientFor("peer1").send(post, HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, ok384.statusCode(), "matching SHA-384 cnf must succeed: " + ok384.body());
+
+            // 1c. Deny path: mismatched SHA-384 cnf thumbprint -> 403 Error_Forbidden.
+            authAnswer.set(com.studioquack.sqs.channel.overlay.PeerCallAuthenticator.AuthResult
+                    .allow("caller1", "own1", null, "wrong-sha384-thumbprint"));
+            HttpResponse<String> bad384 = callerHttp.clientFor("peer1").send(post, HttpResponse.BodyHandlers.ofString());
+            assertEquals(403, bad384.statusCode());
+
             // 2. Deny path: mismatched cnf thumbprint -> 403 Error_Forbidden.
             authAnswer.set(com.studioquack.sqs.channel.overlay.PeerCallAuthenticator.AuthResult
                     .allow("caller1", "own1", "wrong-thumbprint"));
@@ -434,13 +446,14 @@ class MeshPeerTlsRoundTripTest {
             HttpResponse<String> badCn = otherHttp.clientFor("peer1").send(post, HttpResponse.BodyHandlers.ofString());
             assertEquals(403, badCn.statusCode());
 
-            // 4. Deny path: no client cert presented with cnf-bound token -> 403 Error_Forbidden.
+            // 4. Deny path: no client cert presented is refused at the TLS handshake (setNeedClientAuth).
             authAnswer.set(com.studioquack.sqs.channel.overlay.PeerCallAuthenticator.AuthResult
                     .allow("caller1", "own1", callerThumb));
             MeshPeerHttp noCertHttp = new MeshPeerHttp();
             noCertHttp.installMeshCa(serverPki.caPem());
-            HttpResponse<String> noCert = noCertHttp.clientFor("peer1").send(post, HttpResponse.BodyHandlers.ofString());
-            assertEquals(403, noCert.statusCode());
+            assertThrows(Exception.class,
+                    () -> noCertHttp.clientFor("peer1").send(post, HttpResponse.BodyHandlers.ofString()),
+                    "peer connection without a client certificate must fail TLS handshake");
 
             // 5. Deny path: client cert signed by a rogue CA is refused at the TLS handshake.
             ListenerKeyStore rogueKeys = ListenerKeyStore.of(roguePki.leafKp());

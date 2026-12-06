@@ -126,7 +126,7 @@ public final class ListenerKeyStore {
     }
 
     private static KeyPair generate() throws Exception {
-        if (Boolean.getBoolean("sqs.pki.pq-enabled")) {
+        if (!Boolean.parseBoolean(System.getProperty("sqs.pki.ec-legacy", "false"))) {
             return generateMlDsa();
         }
         KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");

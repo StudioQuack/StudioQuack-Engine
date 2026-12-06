@@ -102,7 +102,7 @@ public class EnrollmentClient {
 
         boolean mtls = false;
         try {
-            mtls = enrolMtls(hybrid ? DaemonAuthCredential.fromKemIkm(ikm, envId) : bearer);
+            mtls = enrolMtls(hybrid ? DaemonAuthCredential.fromKemIkmV2(ikm, envId) : bearer);
         } catch (Exception ex) {
             log.info("channel/enroll: mTLS enrol unavailable ({}); continuing without mTLS env={}",
                     ex.getMessage(), envId);

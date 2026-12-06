@@ -145,7 +145,7 @@ public class NetHandshakeClient {
         List<HubAddress> hubs = hr.hubAddresses() == null ? List.of() : hr.hubAddresses();
         NetHandshakeResult result = new NetHandshakeResult(
                 hr.cellId(), hr.controlUrl(), hr.authKey(), hn, hubs, expires,
-                hr.meshToken(), hr.meshVerificationKey(),
+                hr.meshToken(), hr.meshVerificationKey(), hr.meshVerificationKeyPq(),
                 hr.meshPeers() == null ? List.of() : hr.meshPeers(),
                 firstNonBlank(hr.meshCaCertPem(), hr.meshCaCert()),
                 firstNonBlank(hr.listenerCertPem(), hr.listenerCert()),
@@ -221,7 +221,7 @@ public class NetHandshakeClient {
         }
         try {
             String[] parts = token.trim().split("\\.");
-            if (parts.length != 3) {
+            if (parts.length != 3 && parts.length != 4) {
                 return null;
             }
             JsonNode payload = mapper.readTree(
@@ -249,7 +249,11 @@ public class NetHandshakeClient {
             }
         }
         if (meshIdentity != null) {
-            meshIdentity.update(result.meshToken(), result.meshVerificationKey(), result.envName());
+            meshIdentity.update(
+                    result.meshToken(),
+                    result.meshVerificationKey(),
+                    result.meshVerificationKeyPq(),
+                    result.envName());
         }
         if (grantedPeerDirectory != null) {
             grantedPeerDirectory.replace(grantedPeerDirectory.primaryKey(), result.meshPeers());
@@ -387,6 +391,7 @@ public class NetHandshakeClient {
             String keyExpiresAt,
             String meshToken,
             String meshVerificationKey,
+            String meshVerificationKeyPq,
             List<GrantedPeerDirectory.GrantedPeer> meshPeers,
             String meshCaCertPem,
             String meshCaCert,

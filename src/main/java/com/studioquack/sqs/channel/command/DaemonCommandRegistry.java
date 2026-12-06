@@ -471,7 +471,7 @@ public class DaemonCommandRegistry {
                     command.commandId(), command.type());
             return false;
         }
-        boolean ok = EnvelopeCrypto.verifyCommandMac(
+        boolean ok = EnvelopeCrypto.verifyCommandMacAny(
                 ikm, channelKemIkm.envId(), command.commandId(), command.type(),
                 command.issuedAt(), command.payload(), command.mac());
         if (!ok) {

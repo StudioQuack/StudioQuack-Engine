@@ -65,18 +65,28 @@ public interface PeerCallAuthenticator {
      * under the slice-1 allow-all posture
      */
     record AuthResult(boolean allowed, int httpStatus, String errorCode, String callerEnvId,
-                      String message, String ownerId, String certThumbprint) {
+                      String message, String ownerId, String certThumbprint, String certThumbprintSha384) {
+
+        public AuthResult(boolean allowed, int httpStatus, String errorCode, String callerEnvId,
+                          String message, String ownerId, String certThumbprint) {
+            this(allowed, httpStatus, errorCode, callerEnvId, message, ownerId, certThumbprint, null);
+        }
 
         public static AuthResult allow(String callerEnvId) {
-            return allow(callerEnvId, null, null);
+            return allow(callerEnvId, null, null, null);
         }
 
         public static AuthResult allow(String callerEnvId, String ownerId, String certThumbprint) {
-            return new AuthResult(true, 200, null, callerEnvId, null, ownerId, certThumbprint);
+            return allow(callerEnvId, ownerId, certThumbprint, null);
+        }
+
+        public static AuthResult allow(String callerEnvId, String ownerId,
+                                       String certThumbprint, String certThumbprintSha384) {
+            return new AuthResult(true, 200, null, callerEnvId, null, ownerId, certThumbprint, certThumbprintSha384);
         }
 
         public static AuthResult deny(int httpStatus, String errorCode, String message) {
-            return new AuthResult(false, httpStatus, errorCode, null, message, null, null);
+            return new AuthResult(false, httpStatus, errorCode, null, message, null, null, null);
         }
     }
 }

@@ -351,7 +351,7 @@ public class SqsChannelBootstrap {
         byte[] persistedIkm = kemStore.load().orElse(null);
         if (persistedIkm != null) {
             props.installChannelCredential(
-                    DaemonAuthCredential.fromKemIkm(persistedIkm, props.getEnvId()));
+                    DaemonAuthCredential.fromKemIkmV2(persistedIkm, props.getEnvId()));
             log.info("channel: loaded persisted kemIkm; channel auth=kemIkm-proof env={}",
                     props.getEnvId());
         }
@@ -393,7 +393,7 @@ public class SqsChannelBootstrap {
                 log.info("channel: persisted kemIkm under {} env={}", kemStore.path(), props.getEnvId());
             }
             props.installChannelCredential(
-                    DaemonAuthCredential.fromKemIkm(result.ikm(), props.getEnvId()));
+                    DaemonAuthCredential.fromKemIkmV2(result.ikm(), props.getEnvId()));
         }
 
         this.envelopeClient = EnvelopeClient.withIkm(props.getEnvId(), result.ikm(), mapper);
@@ -1332,11 +1332,12 @@ public class SqsChannelBootstrap {
                 }
             });
             listener.setTamperEventReporter(tamperEventReporter);
-            listener.start();
+            listener.setControlPlaneIpEnforce(true);
             this.overlayListener = listener;
             if (lastHandshake != null) {
                 pinControlPlaneIps(lastHandshake.allowedControlPlaneIps());
             }
+            listener.start();
             log.info("channel/overlay: reverse listener started bind={} port={} (mTLS, client-cert required)",
                     bindHost, port);
         } catch (Exception ex) {
@@ -1467,7 +1468,8 @@ public class SqsChannelBootstrap {
                                     + "calls (fail closed)");
         }
         return new com.studioquack.sqs.channel.overlay.MeshPeerAuthenticator(
-                new com.studioquack.sqs.channel.wg.mesh.MeshTokenVerifier(meshIdentity),
+                new com.studioquack.sqs.channel.wg.mesh.MeshTokenVerifier(
+                        meshIdentity, java.time.Clock.systemUTC(), true),
                 crossEnvGrantStore, authzClient, props.getEnvId());
     }
 

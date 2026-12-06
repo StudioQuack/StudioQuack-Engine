@@ -82,6 +82,21 @@ class OverlayReverseListenerControlIpTest {
     }
 
     @Test
+    void enforcedListenerBeforeDeliveryFailsClosed() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        OverlayReverseListener listener = listener(calls);
+        listener.setControlPlaneIpEnforce(true);
+        assertTrue(listener.rejectsControlPlaneSource(InetAddress.getByName("127.0.0.1")));
+        listener.start();
+        try {
+            assertEquals(403, post(listener.boundPort()).statusCode());
+            assertEquals(0, calls.get());
+        } finally {
+            listener.stop();
+        }
+    }
+
+    @Test
     void emptyDeliveredAllowlistFailsClosed() throws Exception {
         AtomicInteger calls = new AtomicInteger();
         OverlayReverseListener listener = listener(calls);

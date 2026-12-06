@@ -49,15 +49,18 @@ class OverlayPeerListenerTlsTest {
     @Test
     void tlsClient_withMatchingHostname_reachesExecuteRoute() throws Exception {
         MeshIdentity id = mintCaAndLeaf(PEER_HOST);
-        SSLContext serverSsl = MeshTls.serverContext(id.leafKey.getPrivate(), id.leaf, null);
+        SSLContext serverSsl = MeshTls.serverContext(id.leafKey.getPrivate(), id.leaf, MeshTls.meshClientTrust(id.caPem));
         com.studioquack.sqs.sandbox.helperchan.HelperExecuteService svc =
                 mock(com.studioquack.sqs.sandbox.helperchan.HelperExecuteService.class);
         when(svc.executeForPeer(any(), any(), any(), any(), any())).thenReturn(Map.of("ok", true));
+        PeerCallAuthenticator auth = (hdr, scope) -> PeerCallAuthenticator.AuthResult.allow("peer-a");
         OverlayPeerListener listener = new OverlayPeerListener(
-                "127.0.0.1", 0, svc, PeerCallAuthenticator.allowAll(), null, MAPPER, serverSsl);
+                "127.0.0.1", 0, svc, auth, null, MAPPER, serverSsl);
         listener.start();
         try {
-            SSLContext clientSsl = MeshTls.peerClientContext(id.caPem, PEER_HOST);
+            javax.net.ssl.KeyManager[] clientKm = new javax.net.ssl.KeyManager[]{
+                    new com.studioquack.common.security.tls.RotatingKeyManager(() -> id.leaf, id.leafKey::getPrivate)};
+            SSLContext clientSsl = MeshTls.peerClientContext(id.caPem, PEER_HOST, clientKm);
             HttpResponse<String> resp = post(listener.boundPort(), clientSsl,
                     OverlayPeerListener.EXECUTE_PATH,
                     "{\"executionContext\":{\"envId\":\"env-peer-a\"},\"targetNodeId\":\"n1\"}");
@@ -72,13 +75,15 @@ class OverlayPeerListenerTlsTest {
     @Test
     void tlsClient_withWrongHostname_failsHandshake() throws Exception {
         MeshIdentity id = mintCaAndLeaf(PEER_HOST);
-        SSLContext serverSsl = MeshTls.serverContext(id.leafKey.getPrivate(), id.leaf, null);
+        SSLContext serverSsl = MeshTls.serverContext(id.leafKey.getPrivate(), id.leaf, MeshTls.meshClientTrust(id.caPem));
         OverlayPeerListener listener = new OverlayPeerListener(
                 "127.0.0.1", 0, mock(com.studioquack.sqs.sandbox.helperchan.HelperExecuteService.class),
                 PeerCallAuthenticator.allowAll(), null, MAPPER, serverSsl);
         listener.start();
         try {
-            SSLContext wrong = MeshTls.peerClientContext(id.caPem, "env-peer-wrong");
+            javax.net.ssl.KeyManager[] clientKm = new javax.net.ssl.KeyManager[]{
+                    new com.studioquack.common.security.tls.RotatingKeyManager(() -> id.leaf, id.leafKey::getPrivate)};
+            SSLContext wrong = MeshTls.peerClientContext(id.caPem, "env-peer-wrong", clientKm);
             assertThrows(Exception.class, () -> post(listener.boundPort(), wrong,
                     OverlayPeerListener.EXECUTE_PATH,
                     "{\"executionContext\":{\"envId\":\"x\"}}"));
@@ -93,9 +98,12 @@ class OverlayPeerListenerTlsTest {
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build();
+        javax.net.ssl.SSLParameters sp = com.studioquack.common.security.tls.HybridTls.strictPqParameters(ssl);
+        sp.setEndpointIdentificationAlgorithm(null);
         return HttpClient.newBuilder()
                 .version(HttpClient.Version.HTTP_1_1)
                 .sslContext(ssl)
+                .sslParameters(sp)
                 .build()
                 .send(req, HttpResponse.BodyHandlers.ofString());
     }

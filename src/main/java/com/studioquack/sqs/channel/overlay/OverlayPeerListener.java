@@ -263,9 +263,9 @@ public final class OverlayPeerListener {
             hs.setHttpsConfigurator(new HttpsConfigurator(sslContext) {
                 @Override
                 public void configure(HttpsParameters params) {
-                    SSLParameters sp = HybridTls.hybridParameters(getSSLContext(), false);
-                    // Request a client certificate. Peers that have not yet presented one still connect.
-                    sp.setWantClientAuth(true);
+                    SSLParameters sp = HybridTls.strictPqParameters(getSSLContext());
+                    // Require a mesh-CA client certificate on every peer connection.
+                    sp.setNeedClientAuth(true);
                     params.setSSLParameters(sp);
                     // A refused peer handshake (handshake_failure / certificate_unknown) is
                     // otherwise silent on this side: the caller gets 502 and the run fails with
@@ -858,28 +858,37 @@ public final class OverlayPeerListener {
     }
 
     private static String certificateRefusal(HttpExchange ex, PeerCallAuthenticator.AuthResult auth) {
-        String thumb = auth.certThumbprint();
-        boolean thumbRequired = thumb != null && !thumb.isBlank();
+        String thumb256 = auth.certThumbprint();
+        String thumb384 = auth.certThumbprintSha384();
+        boolean has256 = thumb256 != null && !thumb256.isBlank();
+        boolean has384 = thumb384 != null && !thumb384.isBlank();
+        boolean thumbRequired = has256 || has384;
         X509Certificate peer = peerCertificate(ex);
         if (!(ex instanceof com.sun.net.httpserver.HttpsExchange)) {
             return thumbRequired ? "non_tls_with_cnf" : null;
         }
-        if (peer != null) {
-            String caller = auth.callerEnvId();
-            String cn = MeshTls.commonName(peer);
-            String want = PeerAddressResolver.hostnameFor(caller);
-            if (want.isEmpty() || cn == null || !cn.equalsIgnoreCase(want)) {
-                return "cn_mismatch";
-            }
-        }
-        if (!thumbRequired) {
-            return null;
-        }
         if (peer == null) {
             return "missing_peer_cert";
         }
-        String actual = MeshTls.sha256Thumbprint(peer);
-        return (actual != null && thumb.equals(actual)) ? null : "thumbprint_mismatch";
+        String caller = auth.callerEnvId();
+        String cn = MeshTls.commonName(peer);
+        String want = PeerAddressResolver.hostnameFor(caller);
+        if (want.isEmpty() || cn == null || !cn.equalsIgnoreCase(want)) {
+            return "cn_mismatch";
+        }
+        if (has384) {
+            String actual384 = MeshTls.sha384Thumbprint(peer);
+            if (actual384 == null || !thumb384.equals(actual384)) {
+                return "thumbprint_sha384_mismatch";
+            }
+        }
+        if (has256) {
+            String actual256 = MeshTls.sha256Thumbprint(peer);
+            if (actual256 == null || !thumb256.equals(actual256)) {
+                return "thumbprint_mismatch";
+            }
+        }
+        return null;
     }
 
     private static X509Certificate peerCertificate(HttpExchange ex) {

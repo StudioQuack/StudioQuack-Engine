@@ -113,7 +113,7 @@ public class ChannelHttpClients {
         try {
             SSLContext ctx = ChannelTls.build(identity, backendAliasHosts);
             this.sslContext = ctx;
-            SSLParameters params = com.studioquack.common.security.tls.HybridTls.hybridParameters(ctx, true);
+            SSLParameters params = com.studioquack.common.security.tls.HybridTls.strictPqParameters(ctx);
             // HttpClient forces dialed-host endpoint identification, which rejects the public
             // certificate on the overlay hub (dialed by IP). Name matching stays in
             // BackendIdentityTrustManager: dialed host OR the configured public backend host.

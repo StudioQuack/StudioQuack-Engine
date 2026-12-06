@@ -110,7 +110,7 @@ class EnrollmentClientTest {
             // The server burns the installer bearer at hybrid enrol: enrol-mtls in the same run
             // must present the kemIkm proof, or the first boot would come up without mTLS.
             assertEquals("Bearer " + com.studioquack.common.security.envelope.DaemonAuthCredential
-                            .fromKemIkm(result.ikm(), ENV_ID),
+                            .fromKemIkmV2(result.ikm(), ENV_ID),
                     be.firstMatching("/enrol-mtls").headers().get("authorization"));
 
             // The daemon sent both public keys at the right sizes.

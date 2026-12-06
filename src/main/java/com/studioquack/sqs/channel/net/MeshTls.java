@@ -165,7 +165,8 @@ public final class MeshTls {
         if (pem == null || pem.isBlank()) {
             throw new IllegalArgumentException("mesh-tls: empty PEM");
         }
-        CertificateFactory cf = CertificateFactory.getInstance("X.509");
+        // Use BouncyCastle so ML-DSA-65 certificates parse without SunX509 OID failures.
+        CertificateFactory cf = CertificateFactory.getInstance("X.509", new BouncyCastleProvider());
         Collection<? extends Certificate> loaded =
                 cf.generateCertificates(new ByteArrayInputStream(pem.getBytes(StandardCharsets.US_ASCII)));
         List<X509Certificate> out = new ArrayList<>();

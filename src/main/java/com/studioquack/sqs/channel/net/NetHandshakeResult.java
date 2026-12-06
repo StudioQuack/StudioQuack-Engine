@@ -19,6 +19,7 @@ public record NetHandshakeResult(
         Instant keyExpiresAt,
         String meshToken,
         String meshVerificationKey,
+        String meshVerificationKeyPq,
         List<GrantedPeerDirectory.GrantedPeer> meshPeers,
         String meshCaCertPem,
         String listenerCertPem,
@@ -54,7 +55,7 @@ public record NetHandshakeResult(
                               List<NetworkRuleStore.Rule> networkRules,
                               List<NetworkRuleStore.OutboundRule> outboundNetworkRules) {
         this(cellId, controlUrl, authKey, hostname, hubAddresses, keyExpiresAt, meshToken,
-                meshVerificationKey, meshPeers, meshCaCertPem, listenerCertPem, envName,
+                meshVerificationKey, null, meshPeers, meshCaCertPem, listenerCertPem, envName,
                 networkRules, outboundNetworkRules, null, null);
     }
 
@@ -66,8 +67,21 @@ public record NetHandshakeResult(
                               List<NetworkRuleStore.OutboundRule> outboundNetworkRules,
                               List<com.studioquack.sqs.entitlement.CrossEnvInboundGrant> crossEnvInbound) {
         this(cellId, controlUrl, authKey, hostname, hubAddresses, keyExpiresAt, meshToken,
-                meshVerificationKey, meshPeers, meshCaCertPem, listenerCertPem, envName,
+                meshVerificationKey, null, meshPeers, meshCaCertPem, listenerCertPem, envName,
                 networkRules, outboundNetworkRules, crossEnvInbound, null);
+    }
+
+    public NetHandshakeResult(String cellId, String controlUrl, String authKey, String hostname,
+                              List<HubAddress> hubAddresses, Instant keyExpiresAt, String meshToken,
+                              String meshVerificationKey, List<GrantedPeerDirectory.GrantedPeer> meshPeers,
+                              String meshCaCertPem, String listenerCertPem, String envName,
+                              List<NetworkRuleStore.Rule> networkRules,
+                              List<NetworkRuleStore.OutboundRule> outboundNetworkRules,
+                              List<com.studioquack.sqs.entitlement.CrossEnvInboundGrant> crossEnvInbound,
+                              List<String> allowedControlPlaneIps) {
+        this(cellId, controlUrl, authKey, hostname, hubAddresses, keyExpiresAt, meshToken,
+                meshVerificationKey, null, meshPeers, meshCaCertPem, listenerCertPem, envName,
+                networkRules, outboundNetworkRules, crossEnvInbound, allowedControlPlaneIps);
     }
 
     public boolean hasAuthKey() {

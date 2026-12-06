@@ -121,12 +121,14 @@ public class MeshPeerAuthenticator implements PeerCallAuthenticator {
     private AuthResult authorize(MeshTokenVerifier.Verification verification, String scope) {
         String callerEnvId = verification.callerEnvId();
         if (grantStore.check(callerEnvId, scope)) {
-            return AuthResult.allow(callerEnvId, verification.ownerId(), verification.certThumbprint());
+            return AuthResult.allow(callerEnvId, verification.ownerId(),
+                    verification.certThumbprint(), verification.certThumbprintSha384());
         }
         CrossEnvAuthorizationClient.Outcome outcome =
                 authorizationClient.authorize(selfEnvId, callerEnvId, scope);
         return switch (outcome) {
-            case ALLOWED -> AuthResult.allow(callerEnvId, verification.ownerId(), verification.certThumbprint());
+            case ALLOWED -> AuthResult.allow(callerEnvId, verification.ownerId(),
+                    verification.certThumbprint(), verification.certThumbprintSha384());
             case DENIED -> AuthResult.deny(403, ERROR_NOT_GRANTED,
                     "cross-env call not granted: caller env '" + callerEnvId + "' has no '" + scope
                             + "' grant on target env '" + selfEnvId + "' — grant it on the target "
