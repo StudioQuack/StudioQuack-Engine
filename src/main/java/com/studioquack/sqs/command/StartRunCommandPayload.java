@@ -65,26 +65,20 @@ public record StartRunCommandPayload(
         return StringUtils.isNotBlank(workflowExecutionId) && (hasPinnedDefinition() || hasProcessKey());
     }
 
-    /**
-     * The run's log policy, defaulting to {@link RunLogMode#STREAM} when the BE omitted the field.
-     */
     public RunLogMode logModeOrDefault() {
-        return logMode == null ? RunLogMode.STREAM : logMode;
+        return logMode == null ? RunLogMode.METADATA_ONLY : logMode;
     }
 
-    /**
-     * Designer tests stream. Any other server origin is metadata-only. A missing origin keeps
-     * the legacy STREAM or BATCH value so an older control plane still parses.
-     */
+    // Only DESIGNER_TEST (or an explicit legacy STREAM mode when runOrigin is absent) streams payloads.
     public RunLogMode resolvedMode() {
         if (runOrigin != null && !runOrigin.isBlank()) {
             return "DESIGNER_TEST".equalsIgnoreCase(runOrigin.trim())
                     ? RunLogMode.DESIGNER_STREAM
                     : RunLogMode.METADATA_ONLY;
         }
-        if (logMode == null || logMode == RunLogMode.STREAM) {
-            return RunLogMode.STREAM;
+        if (logMode == RunLogMode.STREAM || logMode == RunLogMode.DESIGNER_STREAM) {
+            return RunLogMode.DESIGNER_STREAM;
         }
-        return logMode;
+        return RunLogMode.METADATA_ONLY;
     }
 }

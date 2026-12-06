@@ -420,7 +420,7 @@ class RunStatusEventBridgeTest {
         order.verify(callback).report(eq("wf-batch"), eq(RunStatusCallback.Status.COMPLETED),
                 eq("engine event PROCESS_COMPLETED"), nullable(String.class), eq(true));
         verify(dispatcher, never()).awaitRun(any(), any());
-        assertThat(registry.modeOf("wf-batch")).isEqualTo(RunLogMode.STREAM);
+        assertThat(registry.modeOf("wf-batch")).isEqualTo(RunLogMode.METADATA_ONLY);
     }
 
     @Test
@@ -444,7 +444,7 @@ class RunStatusEventBridgeTest {
         order.verify(flusher).flush("wf-batch-401");
         order.verify(callback).report(eq("wf-batch-401"), eq(RunStatusCallback.Status.COMPLETED),
                 eq("engine event PROCESS_COMPLETED"), nullable(String.class), eq(false));
-        assertThat(registry.modeOf("wf-batch-401")).isEqualTo(RunLogMode.STREAM);
+        assertThat(registry.modeOf("wf-batch-401")).isEqualTo(RunLogMode.METADATA_ONLY);
     }
 
     @Test

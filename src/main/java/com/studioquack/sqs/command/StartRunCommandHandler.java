@@ -260,7 +260,9 @@ public class StartRunCommandHandler implements DaemonCommandHandler {
                         failureKind,
                         null));
             }
-            if (runLogModeRegistry != null && runLogModeRegistry.isBatch(workflowExecutionId)
+            if (runLogModeRegistry != null
+                    && (runLogModeRegistry.isBatch(workflowExecutionId)
+                            || runLogModeRegistry.isMetadataOnly(workflowExecutionId))
                     && runLogBatchFlusher != null) {
                 runLogBatchFlusher.flush(workflowExecutionId);
             }

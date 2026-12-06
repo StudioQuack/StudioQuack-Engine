@@ -64,14 +64,31 @@ class CompositeSandboxLogCallbackTest {
     void liveRunFansOutToLocalStoreAndBackend() {
         RecordingMirror mirror = new RecordingMirror();
         SandboxLogRepository repository = mock(SandboxLogRepository.class);
+        RunLogModeRegistry registry = new RunLogModeRegistry();
+        registry.registerIfAbsent("run-1", RunLogMode.DESIGNER_STREAM);
         CompositeSandboxLogCallback composite = new CompositeSandboxLogCallback(
-                providerOf(mirror), realStore(repository), new RunLogModeRegistry());
+                providerOf(mirror), realStore(repository), registry);
 
         composite.report(RECORD);
         composite.reportStarted(new SandboxLogCallback.SandboxStartRecord("run-1", "node-1", "Step", "python"));
 
         assertThat(mirror.reports).hasSize(1);
         assertThat(mirror.started).hasSize(1);
+        org.mockito.Mockito.verify(repository, org.mockito.Mockito.times(2)).save(any());
+    }
+
+    @Test
+    void unregisteredRunFailsClosedToMetadataOnlyAndSkipsFullMirror() {
+        RecordingMirror mirror = new RecordingMirror();
+        SandboxLogRepository repository = mock(SandboxLogRepository.class);
+        CompositeSandboxLogCallback composite = new CompositeSandboxLogCallback(
+                providerOf(mirror), realStore(repository), new RunLogModeRegistry());
+
+        composite.report(RECORD);
+        composite.reportStarted(new SandboxLogCallback.SandboxStartRecord("run-1", "node-1", "Step", "python"));
+
+        assertThat(mirror.reports).isEmpty();
+        assertThat(mirror.started).isEmpty();
         org.mockito.Mockito.verify(repository, org.mockito.Mockito.times(2)).save(any());
     }
 

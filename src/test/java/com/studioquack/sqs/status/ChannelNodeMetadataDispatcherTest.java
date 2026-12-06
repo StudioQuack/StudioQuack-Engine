@@ -70,6 +70,7 @@ class ChannelNodeMetadataDispatcherTest {
                 assertThat(wire).doesNotContain("\"input\"");
                 assertThat(wire).doesNotContain("\"stderr\"");
                 assertThat(wire).doesNotContain("\"output\"");
+                assertThat(wire).contains("\"completedAt\"");
                 assertThat(mirror.reports).isEmpty();
             } finally {
                 dispatcher.shutdown();

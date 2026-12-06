@@ -46,6 +46,9 @@ public class ChannelNodeMetadataDispatcher {
     @Autowired(required = false)
     private com.studioquack.sqs.engine.halt.ExecutionHaltGuard executionHaltGuard;
 
+    @Autowired(required = false)
+    private org.springframework.beans.factory.ObjectProvider<com.studioquack.sqs.runtime.SubProcessCompletionRegistry> subProcessRegistry;
+
     public ChannelNodeMetadataDispatcher(SqsChannelProperties props,
                                          @Value("${sqs.backend.base-url:}") String backendBaseUrl,
                                          ChannelHttpClients httpClients,
@@ -130,8 +133,9 @@ public class ChannelNodeMetadataDispatcher {
 
     private boolean post(String workflowExecutionId, List<MetadataItem> rows) {
         try {
+            String reportRunId = resolveReportRunId(workflowExecutionId);
             String url = outboundBaseHolder.currentEnvironmentBase(props.environmentBase(backendBaseUrl))
-                    + "/runs/" + URLEncoder.encode(workflowExecutionId, StandardCharsets.UTF_8)
+                    + "/runs/" + URLEncoder.encode(reportRunId, StandardCharsets.UTF_8)
                     + "/node-metadata/batch";
             String body = mapper.writeValueAsString(rows);
             HttpResponse<String> resp = ChannelHttp.postJson(
@@ -140,7 +144,7 @@ public class ChannelNodeMetadataDispatcher {
                 if (executionHaltGuard != null) {
                     executionHaltGuard.observeLogRefusal(resp.statusCode(), resp.body());
                 }
-                log.warn("node-metadata: control plane {} for run={}", resp.statusCode(), workflowExecutionId);
+                log.warn("node-metadata: control plane {} for run={}", resp.statusCode(), reportRunId);
                 return false;
             }
             return true;
@@ -148,6 +152,19 @@ public class ChannelNodeMetadataDispatcher {
             log.warn("node-metadata: post failed for run={}: {}", workflowExecutionId, ex.toString());
             return false;
         }
+    }
+
+    private String resolveReportRunId(String workflowExecutionId) {
+        try {
+            if (subProcessRegistry != null) {
+                var reg = subProcessRegistry.getIfAvailable();
+                if (reg != null) {
+                    return reg.resolveReportableRunId(workflowExecutionId);
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return workflowExecutionId;
     }
 
     /** Wire row. Jackson emits only these fields. */
@@ -163,7 +180,9 @@ public class ChannelNodeMetadataDispatcher {
             Integer exitCode,
             String failureKind,
             Boolean isRetry,
-            boolean countable) {
+            boolean countable,
+            String startedAt,
+            String completedAt) {
 
         static MetadataItem from(SandboxLogCallback.SandboxLogRecord record) {
             boolean terminal = record.status() != null && (
@@ -173,13 +192,13 @@ public class ChannelNodeMetadataDispatcher {
             return new MetadataItem(
                     record.logId(), record.nodeId(), record.nodeName(), null, record.language(),
                     record.status(), record.durationMs(), record.exitCode(), record.failureKind(),
-                    record.retry(), terminal);
+                    record.retry(), terminal, null, java.time.Instant.now().toString());
         }
 
         static MetadataItem started(SandboxLogCallback.SandboxStartRecord record) {
             return new MetadataItem(
                     record.logId(), record.nodeId(), record.nodeName(), null, record.language(),
-                    "STARTED", null, null, null, null, false);
+                    "STARTED", null, null, null, null, false, java.time.Instant.now().toString(), null);
         }
     }
 }

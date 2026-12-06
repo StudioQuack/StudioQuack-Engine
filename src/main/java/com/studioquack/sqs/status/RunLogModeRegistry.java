@@ -45,16 +45,13 @@ public class RunLogModeRegistry {
         return created;
     }
 
-    /**
-     * The mode registered for {@code businessKey}, or {@link RunLogMode#STREAM} when none is (a
-     * fail-open default preserving the historical live-mirror behaviour). Never throws.
-     */
+    // Unknown or unregistered runs fail closed to METADATA_ONLY so payloads stay on this host.
     public RunLogMode modeOf(String businessKey) {
         if (businessKey == null || businessKey.isBlank()) {
-            return RunLogMode.STREAM;
+            return RunLogMode.METADATA_ONLY;
         }
         Entry entry = modes.get(businessKey);
-        return entry == null ? RunLogMode.STREAM : entry.mode();
+        return entry == null ? RunLogMode.METADATA_ONLY : entry.mode();
     }
 
     /** True when the run is explicitly registered {@link RunLogMode#BATCH}. */

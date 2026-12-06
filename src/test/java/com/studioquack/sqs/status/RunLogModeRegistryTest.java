@@ -18,9 +18,11 @@ class RunLogModeRegistryTest {
     }
 
     @Test
-    void unknownRun_failsOpenToStream() {
+    void unknownRun_failsClosedToMetadataOnly() {
         RunLogModeRegistry registry = new RunLogModeRegistry();
-        assertThat(registry.modeOf("missing")).isEqualTo(RunLogMode.STREAM);
+        assertThat(registry.modeOf("missing")).isEqualTo(RunLogMode.METADATA_ONLY);
+        assertThat(registry.isMetadataOnly("missing")).isTrue();
+        assertThat(registry.isDesignerStream("missing")).isFalse();
         assertThat(registry.isBatch("missing")).isFalse();
         assertThat(registry.isBatch(null)).isFalse();
         assertThat(registry.isBatch("")).isFalse();
