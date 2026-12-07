@@ -130,13 +130,12 @@ public final class WindowsOverlayFirewall {
                 log.info("channel/overlay: Windows firewall allow ok (TCP {} from {})", localPort, remote);
             } else {
                 log.warn("channel/overlay: Windows firewall allow failed (exit {}); "
-                                + "overlay commands may fall back to heartbeat until an elevated rule exists "
-                                + "for TCP {} from {}",
+                                + "inbound TCP {} from {} stays blocked until an elevated rule exists",
                         code, localPort, remote);
             }
         } catch (Exception ex) {
             log.warn("channel/overlay: Windows firewall ensure failed ({}); "
-                            + "overlay commands may fall back to heartbeat",
+                            + "inbound overlay TCP stays blocked until an elevated rule exists",
                     ex.toString());
         }
     }

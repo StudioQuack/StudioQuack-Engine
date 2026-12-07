@@ -41,6 +41,7 @@ public class NetHandshakeClient {
     private volatile com.studioquack.sqs.channel.wg.mesh.CrossEnvGrantStore crossEnvGrantStore;
     private volatile com.studioquack.sqs.channel.wg.mesh.CrossEnvAuthorizationClient crossEnvAuthorizationClient;
     private volatile Runnable onListenerCertRotated;
+    private volatile Runnable beforeFreshAuthKeyUp;
     private final Duration timeout = Duration.ofSeconds(20);
 
     private volatile NetHandshakeResult last;
@@ -204,6 +205,11 @@ public class NetHandshakeClient {
         this.onListenerCertRotated = callback;
     }
 
+    /** Runs immediately before {@code sq-net up} when the handshake issued a fresh auth key. */
+    public void setBeforeFreshAuthKeyUp(Runnable callback) {
+        this.beforeFreshAuthKeyUp = callback;
+    }
+
     /**
      * {@code true} when a re-handshake should run now: never handshook, the mesh token is at 80 % of its signed
      * life (the common case — minutes), or 80 % of the node-key life has elapsed (days).
@@ -325,6 +331,16 @@ public class NetHandshakeClient {
                         + "handshake re-asks with agentSessionUp=false",
                         st == null ? "unknown" : st.backendState());
                 return;
+            }
+        }
+        if (result.hasAuthKey()) {
+            Runnable clearStaleIp = this.beforeFreshAuthKeyUp;
+            if (clearStaleIp != null) {
+                try {
+                    clearStaleIp.run();
+                } catch (RuntimeException ex) {
+                    log.warn("channel/net: stale overlay address clear failed ({})", ex.toString());
+                }
             }
         }
         agent.up(result.controlUrl(), result.authKey(), hostname);

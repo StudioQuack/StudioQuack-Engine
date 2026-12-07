@@ -162,6 +162,16 @@ public final class CliNetAgentClient implements NetAgentClient {
             }
             argv.add("--timeout=60s");
             CliRunner.Result r = exec(argv, UP_TIMEOUT);
+            if (r.exitCode() != 0 && tailnetLockRejected(r.stderr())) {
+                // A previous environment's lock rejects the first login. Drop it and retry once.
+                log.warn("channel/net: sq-net up rejected by tailnet lock; logging out and retrying once");
+                try {
+                    exec(cmd("logout"), SHORT_TIMEOUT);
+                } catch (Exception ex) {
+                    log.warn("channel/net: sq-net logout before retry failed ({})", ex.toString());
+                }
+                r = exec(argv, UP_TIMEOUT);
+            }
             if (r.exitCode() != 0) {
                 throw new IllegalStateException("sq-net up failed (exit " + r.exitCode() + "): "
                         + trim(r.stdout() + r.stderr()));
@@ -180,6 +190,10 @@ public final class CliNetAgentClient implements NetAgentClient {
     /**
      * {@code --unattended} is a Windows-only flag of {@code sq-net up}.
      */
+    private static boolean tailnetLockRejected(String stderr) {
+        return stderr != null && stderr.toLowerCase(Locale.ROOT).contains("tailnet lock");
+    }
+
     static boolean needsUnattended(String osName) {
         return osName != null && osName.toLowerCase(java.util.Locale.ROOT).startsWith("windows");
     }

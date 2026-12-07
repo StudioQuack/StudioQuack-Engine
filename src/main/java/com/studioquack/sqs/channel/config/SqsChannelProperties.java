@@ -177,9 +177,9 @@ public class SqsChannelProperties {
     @Setter
     public static class ExecChannel {
         /**
-         * Start the exec-channel loop when the channel is enabled.
+         * The exec-channel loop stays off unless this is set.
          */
-        private boolean enabled = true;
+        private boolean enabled = false;
         /**
          * SSE idle window before dropping to the poll tiers (ms).
          */

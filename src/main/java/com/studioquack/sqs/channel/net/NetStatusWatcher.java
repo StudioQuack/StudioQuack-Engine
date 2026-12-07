@@ -95,4 +95,9 @@ public class NetStatusWatcher {
     public void seedIp(String ip) {
         this.lastIp = ip;
     }
+
+    /** Drops a cached overlay address so a new login cannot reuse it. */
+    public void clearCachedIp() {
+        this.lastIp = null;
+    }
 }

@@ -794,6 +794,9 @@ public class SqsChannelBootstrap {
             if (meshPeerHttp != null) {
                 hs.setOnListenerCertRotated(meshPeerHttp::invalidateAll);
             }
+            if (statusWatcher != null) {
+                hs.setBeforeFreshAuthKeyUp(statusWatcher::clearCachedIp);
+            }
             hs.setWgPskStore(WgPskStore.open(
                     custody,
                     channelKemIkm == null ? null : channelKemIkm.getIfAvailable(),
@@ -904,6 +907,10 @@ public class SqsChannelBootstrap {
             hubList.replace(result.hubAddresses());
         }
         pinControlPlaneIps(result.allowedControlPlaneIps());
+        if (result.hasAuthKey() && statusWatcher != null) {
+            // Drop a previous environment's address before this read.
+            statusWatcher.clearCachedIp();
+        }
         String overlayIp = currentOverlayIp();
         notifyEgressUp(overlayIp);
         if (statusWatcher != null && overlayIp != null) {

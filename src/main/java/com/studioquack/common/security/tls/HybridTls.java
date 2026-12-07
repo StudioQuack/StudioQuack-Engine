@@ -148,6 +148,13 @@ public final class HybridTls {
     }
 
     /**
+     * BC crypto provider this JSSE is bound to, or null when construction failed.
+     */
+    public static Provider cryptoProvider() {
+        return CRYPTO;
+    }
+
+    /**
      * Key managers for a BCJSSE context, from BCJSSE's OWN {@code KeyManagerFactory}.
      *
      * <p>Never hand BCJSSE a SunJSSE ({@code KeyManagerFactory.getDefaultAlgorithm()})

@@ -13,7 +13,6 @@ import org.bouncycastle.pkcs.jcajce.JcaPKCS10CertificationRequestBuilder;
 
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.TrustManager;
-import javax.net.ssl.TrustManagerFactory;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -295,7 +294,8 @@ public final class MtlsIdentity {
         if (b == null || b.leafCert() == null || b.caPem() == null) {
             return null;
         }
-        KeyStore ks = KeyStore.getInstance("PKCS12");
+        // Require BC PKCS12 so an ML-DSA private key stays signable.
+        KeyStore ks = KeyStore.getInstance("PKCS12", bcCrypto());
         ks.load(null, null);
         char[] empty = new char[0];
         ks.setKeyEntry("leaf", privateKey(), empty, b.chain());
@@ -314,12 +314,11 @@ public final class MtlsIdentity {
             return null;
         }
         X509Certificate ca = b.caCert() != null ? b.caCert() : decodeCert(b.caPem());
-        KeyStore ts = KeyStore.getInstance("PKCS12");
+        // Require BC PKIX so an ML-DSA certificate passes path validation.
+        KeyStore ts = KeyStore.getInstance("PKCS12", bcCrypto());
         ts.load(null, null);
         ts.setCertificateEntry("env-ca", ca);
-        TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-        tmf.init(ts);
-        return tmf.getTrustManagers();
+        return com.studioquack.common.security.tls.HybridTls.trustManagers(ts);
     }
 
     // Internals ---------------------------------------------------------
@@ -487,9 +486,16 @@ public final class MtlsIdentity {
         return pemWrap("PUBLIC KEY", pub.getEncoded());
     }
 
+    private static java.security.Provider bcCrypto() {
+        java.security.Provider provider =
+                com.studioquack.common.security.tls.HybridTls.cryptoProvider();
+        return provider != null ? provider : new BouncyCastleProvider();
+    }
+
     private static X509Certificate decodeCert(String pem) throws Exception {
         byte[] der = Base64.getMimeDecoder().decode(stripPem(pem));
-        CertificateFactory cf = CertificateFactory.getInstance("X.509");
+        // Require the BC X.509 factory so an ML-DSA certificate decodes with a BC key.
+        CertificateFactory cf = CertificateFactory.getInstance("X.509", bcCrypto());
         return (X509Certificate) cf.generateCertificate(new ByteArrayInputStream(der));
     }
 
@@ -497,7 +503,7 @@ public final class MtlsIdentity {
         if (pem == null || pem.isBlank()) {
             throw new IllegalArgumentException("empty certificate PEM");
         }
-        CertificateFactory cf = CertificateFactory.getInstance("X.509");
+        CertificateFactory cf = CertificateFactory.getInstance("X.509", bcCrypto());
         Collection<? extends Certificate> certs =
                 cf.generateCertificates(new ByteArrayInputStream(pem.getBytes(StandardCharsets.US_ASCII)));
         List<X509Certificate> out = new ArrayList<>();

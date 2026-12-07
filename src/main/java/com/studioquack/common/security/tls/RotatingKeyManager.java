@@ -1,5 +1,7 @@
 package com.studioquack.common.security.tls;
 
+import org.bouncycastle.jce.provider.BouncyCastleProvider;
+
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.X509ExtendedKeyManager;
@@ -7,6 +9,7 @@ import java.net.Socket;
 import java.security.KeyStore;
 import java.security.Principal;
 import java.security.PrivateKey;
+import java.security.Provider;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.util.function.Supplier;
@@ -73,7 +76,8 @@ public final class RotatingKeyManager extends X509ExtendedKeyManager {
             return null;
         }
         try {
-            KeyStore ks = KeyStore.getInstance("PKCS12");
+            // Require BC PKCS12 so an ML-DSA private key stays signable.
+            KeyStore ks = KeyStore.getInstance("PKCS12", bcCrypto());
             ks.load(null, null);
             char[] pw = "rotate".toCharArray();
             ks.setKeyEntry("leaf", keySource.get(), pw, new Certificate[]{leaf});
@@ -87,6 +91,11 @@ public final class RotatingKeyManager extends X509ExtendedKeyManager {
             // Fail closed: no delegate → no alias → the handshake is refused, never a wrong cert.
             return null;
         }
+    }
+
+    private static Provider bcCrypto() {
+        Provider provider = HybridTls.cryptoProvider();
+        return provider != null ? provider : new BouncyCastleProvider();
     }
 
     @Override

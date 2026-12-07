@@ -255,6 +255,48 @@ class CliNetAgentClientTest {
         }
     }
 
+    @Test
+    void up_retriesOnceAfterTailnetLock(@TempDir Path dir) throws Exception {
+        Path log = dir.resolve("argv.log");
+        Path flag = dir.resolve("logged-out");
+        Path cli = dir.resolve("sq-net");
+        String script = """
+                #!/bin/sh
+                printf '%s\\n' "$0" "$@" >> '__ARGV_LOG__'
+                printf '---\\n' >> '__ARGV_LOG__'
+                cmd="$1"
+                case "$1" in --socket=*) shift; cmd="$1" ;; esac
+                case "$cmd" in
+                  logout)
+                    touch '__LOGOUT_FLAG__'
+                    exit 0
+                    ;;
+                  up)
+                    if [ -f '__LOGOUT_FLAG__' ]; then
+                      exit 0
+                    fi
+                    echo 'tailnet lock is not supported by this binary' >&2
+                    exit 1
+                    ;;
+                  *)
+                    exit 0
+                    ;;
+                esac
+                """.replace("__ARGV_LOG__", log.toAbsolutePath().toString())
+                .replace("__LOGOUT_FLAG__", flag.toAbsolutePath().toString());
+        Files.writeString(cli, script);
+        makeExecutable(cli);
+        CliNetAgentClient client = new CliNetAgentClient(cli.toString(), "sqnet0", new ObjectMapper());
+
+        client.up("https://hs.example/control", AUTH_KEY, "env-abc");
+
+        String recorded = Files.readString(log);
+        int firstUp = recorded.indexOf("\nup\n");
+        int logout = recorded.indexOf("\nlogout\n");
+        int secondUp = recorded.indexOf("\nup\n", firstUp + 1);
+        assertTrue(firstUp >= 0 && logout > firstUp && secondUp > logout, recorded);
+    }
+
     /** Writes an executable stand-in for {@code sq-net} that logs argv and prints status JSON. */
     private static Path writeFakeSqNet(Path dir, Path argvLog) throws Exception {
         Path cli = dir.resolve("sq-net");

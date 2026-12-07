@@ -332,6 +332,9 @@ public class DaemonCommandRegistry {
             return Optional.of(unwrap.refusal());
         }
         DaemonCommand effectiveCommand = unwrap.command();
+        if (INBOUND_OVERLAY.equals(inboundTransport)) {
+            rememberVerifiedZeroPhiDraft(effectiveCommand);
+        }
 
         // Refuse non-emergency commands while a kill switch is active.
         com.studioquack.sqs.security.killswitch.KillSwitchGuard ks = this.killSwitchGuard;
@@ -464,6 +467,10 @@ public class DaemonCommandRegistry {
         }
         if (!commandMacOk(command)) {
             return Optional.of(refuseUnauthenticated(command, inboundTransport));
+        }
+        if (INBOUND_OVERLAY.equals(inboundTransport) && isAcceptAndRunType(command.type())) {
+            // Record a verified zero-PHI draft key before ACCEPT returns.
+            noteOverlayZeroPhiDeploy(command, inboundTransport);
         }
         return Optional.empty();
     }
@@ -713,6 +720,28 @@ public class DaemonCommandRegistry {
      * overlay is unreachable (e.g. corporate firewalls blocking UDP). Customer scripts, secrets, and PHI remain
      * strictly overlay-only.
      */
+    private void noteOverlayZeroPhiDeploy(DaemonCommand command, String inboundTransport) {
+        if (command == null || command.type() == null || !"deploy".equalsIgnoreCase(command.type())) {
+            return;
+        }
+        EnvelopeUnwrap unwrap = unwrapCommandEnvelope(command, inboundTransport);
+        if (unwrap.refusal() != null || unwrap.command() == null) {
+            return;
+        }
+        rememberVerifiedZeroPhiDraft(unwrap.command());
+    }
+
+    private String rememberVerifiedZeroPhiDraft(DaemonCommand command) {
+        if (command == null || !"deploy".equalsIgnoreCase(command.type())) {
+            return null;
+        }
+        String draftKey = verifyZeroPhiEphemeralBpmnDeploy(command.payload());
+        if (draftKey != null) {
+            verifiedZeroPhiDraftKeys.add(draftKey);
+        }
+        return draftKey;
+    }
+
     boolean isHeartbeatLanePermitted(DaemonCommand command) {
         if (command == null || command.type() == null) {
             return false;
@@ -722,12 +751,7 @@ public class DaemonCommandRegistry {
             return true;
         }
         if ("deploy".equals(type)) {
-            String draftKey = verifyZeroPhiEphemeralBpmnDeploy(command.payload());
-            if (draftKey != null) {
-                verifiedZeroPhiDraftKeys.add(draftKey);
-                return true;
-            }
-            return false;
+            return rememberVerifiedZeroPhiDraft(command) != null;
         }
         if ("start-run".equals(type)) {
             return isZeroPhiDraftStartRun(command.payload(), verifiedZeroPhiDraftKeys);
