@@ -70,6 +70,17 @@ public class AiModelProviderHolder {
             return false;
         }
         AiModelProviderConfig config = loaded.get();
+        // Refuse a persisted config whose endpoints violate the active dial guard.
+        if (config.configured()) {
+            for (String url : new String[]{config.modelsUrl(), config.chatUrl(), config.loadUrl(),
+                    config.unloadUrl(), config.downloadUrl(), config.downloadStatusUrl()}) {
+                String blocked = ProviderDialGuard.refusalIfPresent(url);
+                if (blocked != null) {
+                    log.warn("ai-model: refusing restored provider config ({})", blocked);
+                    return false;
+                }
+            }
+        }
         current.set(config);
         // Never log the API key; only log whether one is present.
         log.info("ai-model: restored sealed provider config server='{}' hasKey={}",

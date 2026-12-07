@@ -12,6 +12,7 @@ import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.util.Arrays;
@@ -19,21 +20,23 @@ import java.util.Base64;
 import java.util.Optional;
 
 /**
- * AES-GCM sealed on-disk custody for the live {@link AiModelProviderConfig}.
- * Restores the provider across daemon restarts without writing plaintext credentials to disk.
+ * AES-256-GCM sealed on-disk custody for the live {@link AiModelProviderConfig},
+ * bound to this environment id via AAD so a copied file cannot be opened by another engine.
  */
 @Slf4j
 @Component
 public class AiModelProviderStore {
 
-    static final String AAD = "ai-model-provider";
+    static final String AAD_PREFIX = "ai-model-provider";
 
+    private static final int KEY_BYTES = 32;
     private static final int IV_BYTES = 12;
     private static final int TAG_BITS = 128;
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private final ObjectMapper objectMapper;
     private final ContextKeyProvider keyProvider;
+    private final String envId;
     private final Path file;
 
     public AiModelProviderStore(ObjectMapper objectMapper,
@@ -41,11 +44,13 @@ public class AiModelProviderStore {
                                 SqsChannelProperties channelProperties) {
         this.objectMapper = objectMapper;
         this.keyProvider = keyProvider;
+        this.envId = channelProperties == null || channelProperties.getEnvId() == null
+                ? "" : channelProperties.getEnvId().trim();
         Path dataDir = Path.of(channelProperties.getDataDir());
         this.file = dataDir.resolve("aimodel").resolve("provider.aesgcm");
     }
 
-    /** True when the context key provider yields an AES key of valid length (16/24/32 bytes). */
+    /** True when the context key provider yields a 256-bit AES key. */
     public boolean custodyAvailable() {
         return resolveKey().isPresent();
     }
@@ -72,7 +77,7 @@ public class AiModelProviderStore {
             RANDOM.nextBytes(iv);
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, keyOpt.get(), new GCMParameterSpec(TAG_BITS, iv));
-            cipher.updateAAD(AAD.getBytes(StandardCharsets.UTF_8));
+            cipher.updateAAD(aad());
             byte[] ct = cipher.doFinal(plaintext);
 
             byte[] wire = new byte[iv.length + ct.length];
@@ -102,7 +107,7 @@ public class AiModelProviderStore {
         }
         byte[] plain = null;
         try {
-            if (!Files.isRegularFile(file)) {
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
                 return Optional.empty();
             }
             byte[] wire = Files.readAllBytes(file);
@@ -114,7 +119,7 @@ public class AiModelProviderStore {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, keyOpt.get(),
                     new GCMParameterSpec(TAG_BITS, wire, 0, IV_BYTES));
-            cipher.updateAAD(AAD.getBytes(StandardCharsets.UTF_8));
+            cipher.updateAAD(aad());
             plain = cipher.doFinal(wire, IV_BYTES, wire.length - IV_BYTES);
             AiModelProviderConfig config = objectMapper.readValue(plain, AiModelProviderConfig.class);
             if (config == null || !config.configured()) {
@@ -146,6 +151,11 @@ public class AiModelProviderStore {
         return file;
     }
 
+    private byte[] aad() {
+        // Bind ciphertext to both custody purpose and this environment id.
+        return (AAD_PREFIX + "\u0000" + envId).getBytes(StandardCharsets.UTF_8);
+    }
+
     private Optional<SecretKeySpec> resolveKey() {
         if (keyProvider == null) {
             return Optional.empty();
@@ -156,10 +166,10 @@ public class AiModelProviderStore {
         }
         try {
             byte[] raw = Base64.getDecoder().decode(b64.trim());
-            if (raw.length == 16 || raw.length == 24 || raw.length == 32) {
+            if (raw.length == KEY_BYTES) {
                 return Optional.of(new SecretKeySpec(raw, "AES"));
             }
-            log.warn("ai-model-store: context key decoded to {} bytes (need 16/24/32) — custody unavailable",
+            log.warn("ai-model-store: context key decoded to {} bytes (need 32 for AES-256) — custody unavailable",
                     raw.length);
             return Optional.empty();
         } catch (IllegalArgumentException e) {
