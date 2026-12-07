@@ -42,6 +42,15 @@ jobs:
           exit-code: '1'
           ignore-unfixed: true
           format: table
+      - name: Trivy unfixed CRITICAL
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: sbom
+          scan-ref: target/bom.json
+          severity: CRITICAL
+          exit-code: '1'
+          ignore-unfixed: false
+          format: table
 
   semgrep:
     name: Semgrep

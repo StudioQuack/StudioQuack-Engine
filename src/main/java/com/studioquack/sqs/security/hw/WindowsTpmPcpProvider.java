@@ -1,22 +1,21 @@
 package com.studioquack.sqs.security.hw;
 
 import java.util.Locale;
-import java.util.function.BooleanSupplier;
 
 /**
- * Platform Crypto Provider answers are produced only when a TPM-backed key is present.
- * The provider does not treat every Windows host as TPM-backed.
+ * Reports TPM trust only when a quote command returns a signature.
+ * A failed or missing command yields no evidence.
  */
 public final class WindowsTpmPcpProvider implements HardwareAttestationProvider {
 
-    private final BooleanSupplier tpmPresent;
+    private final QuoteSource quotes;
 
     public WindowsTpmPcpProvider() {
-        this(() -> false);
+        this(OsTpmQuote::attempt);
     }
 
-    public WindowsTpmPcpProvider(BooleanSupplier tpmPresent) {
-        this.tpmPresent = tpmPresent == null ? () -> false : tpmPresent;
+    public WindowsTpmPcpProvider(QuoteSource quotes) {
+        this.quotes = quotes == null ? message -> null : quotes;
     }
 
     @Override
@@ -26,19 +25,20 @@ public final class WindowsTpmPcpProvider implements HardwareAttestationProvider 
 
     @Override
     public boolean available() {
-        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        return os.contains("win") && tpmPresent.getAsBoolean();
+        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
     }
 
     @Override
     public HwEvidence answerChallenge(HwChallengeContext context) {
-        if (!available() || context == null || context.osKeystoreSecret() == null) {
+        if (!available() || context == null) {
             return null;
         }
-        String ak = HwBinding.akSha384(context.osKeystoreSecret());
-        byte[] quote = HwBinding.quote(context.serverNonce(), context.envId(),
+        byte[] message = HwBinding.quote(context.serverNonce(), context.envId(),
                 context.kemIkm(), context.daemonJarSha512());
-        byte[] proof = HwBinding.proof(context.kemIkm(), quote, context.serverNonce());
-        return new HwEvidence(trustLevel(), ak, quote, proof);
+        byte[] signature = quotes.sign(message);
+        if (signature == null || signature.length == 0) {
+            return null;
+        }
+        return new HwEvidence(trustLevel(), HwBinding.hex(HwBinding.sha384(signature)));
     }
 }

@@ -3,24 +3,34 @@ package com.studioquack.sqs.security.hw;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
-import java.util.function.BooleanSupplier;
 
 /**
- * Selects a TPM trust level when {@code /dev/tpmrm0} is present.
- * The quote digest is computed locally and does not include platform serials.
+ * Reports a TPM trust level only after {@code tpm2_quote} returns a signature.
+ * A missing device or a failed quote yields no evidence.
  */
 public final class LinuxTpmAttestationProvider implements HardwareAttestationProvider {
 
-    private final BooleanSupplier devicePresent;
-    private final BooleanSupplier azureGuest;
+    private final java.util.function.BooleanSupplier devicePresent;
+    private final java.util.function.BooleanSupplier azureGuest;
+    private final QuoteSource quotes;
 
     public LinuxTpmAttestationProvider() {
-        this(() -> Files.exists(Path.of("/dev/tpmrm0")), LinuxTpmAttestationProvider::detectAzureGuest);
+        this(() -> Files.exists(Path.of("/dev/tpmrm0")),
+                LinuxTpmAttestationProvider::detectAzureGuest,
+                OsTpmQuote::attempt);
     }
 
-    public LinuxTpmAttestationProvider(BooleanSupplier devicePresent, BooleanSupplier azureGuest) {
+    public LinuxTpmAttestationProvider(java.util.function.BooleanSupplier devicePresent,
+                                       java.util.function.BooleanSupplier azureGuest) {
+        this(devicePresent, azureGuest, OsTpmQuote::attempt);
+    }
+
+    public LinuxTpmAttestationProvider(java.util.function.BooleanSupplier devicePresent,
+                                       java.util.function.BooleanSupplier azureGuest,
+                                       QuoteSource quotes) {
         this.devicePresent = devicePresent == null ? () -> false : devicePresent;
         this.azureGuest = azureGuest == null ? () -> false : azureGuest;
+        this.quotes = quotes == null ? message -> null : quotes;
     }
 
     @Override
@@ -35,14 +45,16 @@ public final class LinuxTpmAttestationProvider implements HardwareAttestationPro
 
     @Override
     public HwEvidence answerChallenge(HwChallengeContext context) {
-        if (!available() || context == null || context.osKeystoreSecret() == null) {
+        if (!available() || context == null) {
             return null;
         }
-        String ak = HwBinding.akSha384(context.osKeystoreSecret());
-        byte[] quote = HwBinding.quote(context.serverNonce(), context.envId(),
+        byte[] message = HwBinding.quote(context.serverNonce(), context.envId(),
                 context.kemIkm(), context.daemonJarSha512());
-        byte[] proof = HwBinding.proof(context.kemIkm(), quote, context.serverNonce());
-        return new HwEvidence(trustLevel(), ak, quote, proof);
+        byte[] signature = quotes.sign(message);
+        if (signature == null || signature.length == 0) {
+            return null;
+        }
+        return new HwEvidence(trustLevel(), HwBinding.hex(HwBinding.sha384(signature)));
     }
 
     /**

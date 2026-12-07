@@ -25,11 +25,7 @@ public final class HardwareFingerprintProvider implements HardwareAttestationPro
         if (context == null || context.osKeystoreSecret() == null) {
             return null;
         }
-        String ak = HwBinding.akSha384(context.osKeystoreSecret());
-        byte[] quote = HwBinding.quote(context.serverNonce(), context.envId(),
-                context.kemIkm(), context.daemonJarSha512());
-        byte[] proof = HwBinding.proof(context.kemIkm(), quote, context.serverNonce());
-        return new HwEvidence(trustLevel(), ak, quote, proof);
+        return new HwEvidence(trustLevel(), "");
     }
 
     /**

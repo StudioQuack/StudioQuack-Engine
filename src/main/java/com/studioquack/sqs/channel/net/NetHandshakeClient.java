@@ -19,8 +19,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Handshake v2: {@code POST …/net/handshake} with the enrolment bearer. No overlay IP, no PSK, no KEM
- * ciphertext — the agent owns the tunnel.
+ * Handshake v2: {@code POST …/net/handshake} with the enrolment bearer. No overlay IP. An optional
+ * sealed WireGuard preshared key is stored locally and is never passed to the agent.
  */
 @Slf4j
 public class NetHandshakeClient {
@@ -52,6 +52,7 @@ public class NetHandshakeClient {
      * {@code Error_PeerRejectedIdentity} ~35 min after bring-up.
      */
     private volatile Instant meshTokenRefreshAt;
+    private volatile WgPskStore wgPskStore;
 
     public NetHandshakeClient(String environmentBase, String envId, String bearer,
                               ChannelHttpClients httpClients, ObjectMapper mapper,
@@ -151,12 +152,13 @@ public class NetHandshakeClient {
                 firstNonBlank(hr.listenerCertPem(), hr.listenerCert()),
                 hr.envName(),
                 hr.networkRules(), hr.outboundNetworkRules(), hr.crossEnvInbound(),
-                hr.allowedControlPlaneIps());
+                hr.allowedControlPlaneIps(), hr.wgPskSealed(), hr.wgPskEpoch());
         // Nothing from the response reaches sq-net argv, TLS trust, the rule store or the
         // peer directory until every field has been parsed and bounded. A refusal keeps the
         // previous handshake's state in force.
         NetHandshakeValidator.validate(result);
         apply(result);
+        acceptWgPsk(hr.wgPskSealed(), hr.wgPskEpoch());
         bringAgentUp(result, hn);
         this.last = result;
         this.lastControlUrlKnown = Instant.now();
@@ -172,6 +174,21 @@ public class NetHandshakeClient {
      */
     public void setCrossEnvGrantStore(com.studioquack.sqs.channel.wg.mesh.CrossEnvGrantStore store) {
         this.crossEnvGrantStore = store;
+    }
+
+    /**
+     * Optional store for the sealed WireGuard preshared key. Null leaves the tunnel as it is.
+     */
+    public void setWgPskStore(WgPskStore wgPskStore) {
+        this.wgPskStore = wgPskStore;
+    }
+
+    private void acceptWgPsk(String sealed, Integer epoch) {
+        WgPskStore store = this.wgPskStore;
+        if (store == null) {
+            return;
+        }
+        store.install(sealed, epoch);
     }
 
     /**
@@ -401,7 +418,9 @@ public class NetHandshakeClient {
             List<NetworkRuleStore.Rule> networkRules,
             List<NetworkRuleStore.OutboundRule> outboundNetworkRules,
             List<com.studioquack.sqs.entitlement.CrossEnvInboundGrant> crossEnvInbound,
-            List<String> allowedControlPlaneIps) {
+            List<String> allowedControlPlaneIps,
+            String wgPskSealed,
+            Integer wgPskEpoch) {
     }
 
     /**

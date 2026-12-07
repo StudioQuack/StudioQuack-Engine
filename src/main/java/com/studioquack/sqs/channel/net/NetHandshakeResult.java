@@ -34,7 +34,14 @@ public record NetHandshakeResult(
         /**
          * Dispatch-listener source addresses. Null when the control plane did not send the field.
          */
-        List<String> allowedControlPlaneIps) {
+        List<String> allowedControlPlaneIps,
+        /**
+         * Sealed WireGuard preshared key. Null when the control plane did not send one.
+         * A missing value leaves the tunnel unchanged.
+         */
+        String wgPskSealed,
+        /** Epoch bound into the preshared key. Null when {@code wgPskSealed} is absent. */
+        Integer wgPskEpoch) {
 
     public NetHandshakeResult {
         hubAddresses = hubAddresses == null ? List.of() : List.copyOf(hubAddresses);
@@ -56,7 +63,7 @@ public record NetHandshakeResult(
                               List<NetworkRuleStore.OutboundRule> outboundNetworkRules) {
         this(cellId, controlUrl, authKey, hostname, hubAddresses, keyExpiresAt, meshToken,
                 meshVerificationKey, null, meshPeers, meshCaCertPem, listenerCertPem, envName,
-                networkRules, outboundNetworkRules, null, null);
+                networkRules, outboundNetworkRules, null, null, null, null);
     }
 
     public NetHandshakeResult(String cellId, String controlUrl, String authKey, String hostname,
@@ -68,7 +75,7 @@ public record NetHandshakeResult(
                               List<com.studioquack.sqs.entitlement.CrossEnvInboundGrant> crossEnvInbound) {
         this(cellId, controlUrl, authKey, hostname, hubAddresses, keyExpiresAt, meshToken,
                 meshVerificationKey, null, meshPeers, meshCaCertPem, listenerCertPem, envName,
-                networkRules, outboundNetworkRules, crossEnvInbound, null);
+                networkRules, outboundNetworkRules, crossEnvInbound, null, null, null);
     }
 
     public NetHandshakeResult(String cellId, String controlUrl, String authKey, String hostname,
@@ -81,7 +88,8 @@ public record NetHandshakeResult(
                               List<String> allowedControlPlaneIps) {
         this(cellId, controlUrl, authKey, hostname, hubAddresses, keyExpiresAt, meshToken,
                 meshVerificationKey, null, meshPeers, meshCaCertPem, listenerCertPem, envName,
-                networkRules, outboundNetworkRules, crossEnvInbound, allowedControlPlaneIps);
+                networkRules, outboundNetworkRules, crossEnvInbound, allowedControlPlaneIps,
+                null, null);
     }
 
     public boolean hasAuthKey() {

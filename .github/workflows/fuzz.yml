@@ -1,0 +1,48 @@
+name: Fuzz
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 5 * * *'
+  pull_request:
+    paths:
+      - 'src/main/java/com/studioquack/common/security/**'
+      - 'src/main/java/com/studioquack/sqs/channel/**'
+      - 'src/main/java/com/studioquack/sqs/release/**'
+      - 'src/test/java/com/studioquack/sqs/fuzz/**'
+      - 'pom.xml'
+      - '.github/workflows/fuzz.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: Fuzz parsers (JDK 25)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+      - name: Fuzz parser targets
+        env:
+          JAZZER_FUZZ: "1"
+        run: |
+          set -euo pipefail
+          mvn -B -DskipTests test-compile
+          targets=(
+            EnvelopeCryptoFuzzTest
+            MeshTokenVerifierFuzzTest
+            ReleaseSignatureVerifierFuzzTest
+          )
+          for target in "${targets[@]}"; do
+            mvn -B -Dtest="$target" surefire:test
+          done

@@ -42,17 +42,19 @@ class MtlsIdentityTest {
     @Test
     void csrPublicKey_is_rsa4096_subjectPublicKeyInfo_pem() throws Exception {
         Path dir = Files.createTempDirectory("sqs-mtls-spki");
-        MtlsIdentity id = MtlsIdentity.loadOrCreate(dir);
-
-        String pem = id.csrPublicKeyPem();
-        assertTrue(pem.startsWith("-----BEGIN PUBLIC KEY-----"),
-                "enrol-mtls consumes a SubjectPublicKeyInfo PEM, not a CSR PEM");
-
-        // Decodes exactly the way the server's decodePublicKey does (X509EncodedKeySpec).
-        byte[] der = Base64.getMimeDecoder().decode(
-                pem.replaceAll("-----[A-Z ]+-----", "").replaceAll("\\s", ""));
-        PublicKey pub = KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(der));
-        assertEquals(4096, ((RSAPublicKey) pub).getModulus().bitLength());
+        System.setProperty("sqs.pki.pq-enabled", "false");
+        try {
+            MtlsIdentity id = MtlsIdentity.loadOrCreate(dir);
+            String pem = id.csrPublicKeyPem();
+            assertTrue(pem.startsWith("-----BEGIN PUBLIC KEY-----"),
+                    "enrol-mtls consumes a SubjectPublicKeyInfo PEM, not a CSR PEM");
+            byte[] der = Base64.getMimeDecoder().decode(
+                    pem.replaceAll("-----[A-Z ]+-----", "").replaceAll("\\s", ""));
+            PublicKey pub = KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(der));
+            assertEquals(4096, ((RSAPublicKey) pub).getModulus().bitLength());
+        } finally {
+            System.clearProperty("sqs.pki.pq-enabled");
+        }
     }
 
     @Test

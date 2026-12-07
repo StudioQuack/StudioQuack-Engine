@@ -22,8 +22,10 @@ public class DaemonFileCustody {
     public static final String PURPOSE_MTLS_IDENTITY_KEY = "mtls-identity-key";
     /** Purpose tag (OS account + AAD) for the enrolment-bearer blob. */
     public static final String PURPOSE_ENROLLMENT_BEARER = "enrollment-bearer";
-    /** Purpose tag for the :8443 listener EC P-256 private key. */
+    /** Purpose tag for the :8443 listener private key. */
     public static final String PURPOSE_NET_LISTENER_KEY = "net-listener-key";
+    /** Purpose tag for the sealed WireGuard preshared key. */
+    public static final String PURPOSE_WG_PSK = "wg-psk";
 
     private final OsSecretManager osSecrets;
     private final SecretStoreNamespace namespace;
@@ -86,6 +88,15 @@ public class DaemonFileCustody {
 
     public DaemonBoundSealedStore netListenerKey() {
         return netListenerKey(Path.of(channel.getDataDir()));
+    }
+
+    /** Custody store for {@code <channelDataDir>/net/wg-psk.key}. */
+    public DaemonBoundSealedStore wgPsk(Path channelDataDir) {
+        return forPurpose(PURPOSE_WG_PSK, channelDataDir.resolve("net").resolve("wg-psk.key"));
+    }
+
+    public DaemonBoundSealedStore wgPsk() {
+        return wgPsk(Path.of(channel.getDataDir()));
     }
 
     /**

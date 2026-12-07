@@ -251,10 +251,28 @@ class MeshTokenVerifierTest {
         assertTrue(strict.verify(token).isPresent());
     }
 
+    @Test
+    void sqmt2WithoutCnf_isRejectedOnlyWhenPqTokensAreRequired() throws Exception {
+        MLDSAPrivateKeyParameters pq = new MLDSAPrivateKeyParameters(
+                MLDSAParameters.ml_dsa_65, new byte[32]);
+        String pqSpki = Base64.getEncoder().encodeToString(
+                SubjectPublicKeyInfoFactory.createSubjectPublicKeyInfo(pq.getPublicKeyParameters()).getEncoded());
+        MeshIdentity identity = new MeshIdentity();
+        identity.update(null, Base64.getEncoder().encodeToString(verificationKey.getEncoded()), pqSpki, "self");
+        long exp = System.currentTimeMillis() / 1000L + 2100;
+        String token = signV2(signingKey, pq, payload("sq-backend", "env-caller-1", exp), null);
+        assertTrue(new MeshTokenVerifier(identity).verify(token).isPresent());
+        MeshTokenVerifier strict = new MeshTokenVerifier(identity, Clock.systemUTC(), true);
+        assertEquals(MeshTokenVerifier.Failure.MALFORMED, strict.verifyDetailed(token).failure());
+        String classical = sign(signingKey, HEADER, payload("sq-backend", "env-caller-1", exp));
+        assertTrue(new MeshTokenVerifier(identity).verify(classical).isPresent());
+    }
+
     private static String signV2(Ed25519PrivateKeyParameters ed, MLDSAPrivateKeyParameters pq,
                                  String payloadJson, String sha384) throws Exception {
         String headerJson = "{\"alg\":\"Ed25519+ML-DSA-65\",\"typ\":\"SQMT2\"}";
-        String payload = payloadJson.substring(0, payloadJson.length() - 1)
+        String payload = sha384 == null ? payloadJson
+                : payloadJson.substring(0, payloadJson.length() - 1)
                 + ",\"cnf\":{\"x5t#S384\":\"" + sha384 + "\"}}";
         String h = Base64.getUrlEncoder().withoutPadding()
                 .encodeToString(headerJson.getBytes(StandardCharsets.UTF_8));

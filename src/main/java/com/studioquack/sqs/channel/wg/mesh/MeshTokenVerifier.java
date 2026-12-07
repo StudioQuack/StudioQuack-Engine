@@ -108,7 +108,7 @@ public class MeshTokenVerifier {
     }
 
     /**
-     * @param requirePqToken when true, a three-segment classical token is rejected
+     * @param requirePqToken when true, a classical token is rejected and an SQMT2 token must carry cnf.x5t#S384
      */
     public MeshTokenVerifier(MeshIdentity identity, Clock clock, boolean requirePqToken) {
         this.identity = identity;
@@ -182,7 +182,7 @@ public class MeshTokenVerifier {
         String certThumbprint;
         String certThumbprintSha384;
         try {
-            String[] thumbs = thumbprintClaims(payload, hybrid);
+            String[] thumbs = thumbprintClaims(payload, hybrid, hybrid && requirePqToken);
             certThumbprint = thumbs[0];
             certThumbprintSha384 = thumbs[1];
         } catch (IllegalArgumentException malformed) {
@@ -247,10 +247,14 @@ public class MeshTokenVerifier {
      */
     /**
      * Returns {@code [sha256, sha384]}. A classical token requires {@code x5t#S256} when {@code cnf}
-     * is present. A hybrid token requires {@code x5t#S384} when {@code cnf} is present.
+     * is present. A hybrid token requires {@code x5t#S384} when {@code cnf} is present, and also
+     * when {@code requireHybridCnf} is set and {@code cnf} is absent.
      */
-    private static String[] thumbprintClaims(JsonNode payload, boolean hybrid) {
+    private static String[] thumbprintClaims(JsonNode payload, boolean hybrid, boolean requireHybridCnf) {
         if (payload == null || !payload.has("cnf") || payload.get("cnf").isNull()) {
+            if (requireHybridCnf) {
+                throw new IllegalArgumentException("cnf");
+            }
             return new String[]{null, null};
         }
         JsonNode cnf = payload.get("cnf");

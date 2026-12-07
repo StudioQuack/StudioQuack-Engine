@@ -13,6 +13,7 @@ import com.studioquack.sqs.channel.net.MeshTls;
 import com.studioquack.sqs.channel.net.NetAgentClient;
 import com.studioquack.sqs.channel.net.NetAgentStatus;
 import com.studioquack.sqs.channel.net.NetHandshakeClient;
+import com.studioquack.sqs.channel.net.WgPskStore;
 import com.studioquack.sqs.channel.net.NetHandshakeException;
 import com.studioquack.sqs.channel.net.NetHandshakeResult;
 import com.studioquack.sqs.channel.net.NetStatusWatcher;
@@ -793,6 +794,12 @@ public class SqsChannelBootstrap {
             if (meshPeerHttp != null) {
                 hs.setOnListenerCertRotated(meshPeerHttp::invalidateAll);
             }
+            hs.setWgPskStore(WgPskStore.open(
+                    custody,
+                    channelKemIkm == null ? null : channelKemIkm.getIfAvailable(),
+                    Path.of(props.getDataDir()),
+                    props.getEnvId(),
+                    mapper));
             this.handshakeClient = hs;
         } catch (Exception ex) {
             log.warn("channel/net: could not initialise the handshake client ({}); staying on "

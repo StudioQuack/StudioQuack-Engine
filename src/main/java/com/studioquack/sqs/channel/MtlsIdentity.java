@@ -159,7 +159,8 @@ public final class MtlsIdentity {
                                                    com.studioquack.sqs.secrets.DaemonBoundSealedStore sealed,
                                                    boolean requireCustody)
             throws Exception {
-        boolean pq = Boolean.getBoolean("sqs.pki.pq-enabled");
+        // A fresh identity is ML-DSA-65 unless sqs.pki.pq-enabled is false.
+        boolean pq = !"false".equalsIgnoreCase(System.getProperty("sqs.pki.pq-enabled", "true").trim());
         if (pq) {
             log.info("channel/mtls: generating ML-DSA-65 identity keypair");
         } else {

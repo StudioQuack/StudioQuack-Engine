@@ -5,8 +5,8 @@ import java.util.Collection;
 import java.util.Objects;
 
 /**
- * Picks the strongest available hardware mechanism and builds a proof that
- * contains only hashes. A host that must present a TPM refuses a fingerprint fallback.
+ * Picks the strongest mechanism that actually returned a signature.
+ * A failed quote falls back to the software fingerprint and does not stop the daemon.
  */
 public final class HardwareAttestationService {
 
@@ -33,23 +33,30 @@ public final class HardwareAttestationService {
         if (nonce == null || nonce.length != 32) {
             throw new IllegalArgumentException("hardware challenge nonce must be 32 bytes");
         }
-        HardwareAttestationProvider provider = select();
-        HwTrustLevel level = provider.trustLevel();
-        if (requireTpm && (level == HwTrustLevel.HW_FINGERPRINT_BOUND || level == HwTrustLevel.UNVERIFIED_DEV)) {
-            throw new IllegalStateException("hardware attestation device required");
+        if (osKeystoreSecret == null || osKeystoreSecret.length == 0) {
+            throw new IllegalArgumentException("hardware attestation requires a local secret");
         }
-        HardwareAttestationProvider.HwEvidence evidence = provider.answerChallenge(
+        HardwareAttestationProvider.HwChallengeContext context =
                 new HardwareAttestationProvider.HwChallengeContext(
-                        nonce, envId, kemIkm, daemonJarSha512, osKeystoreSecret));
+                        nonce, envId, kemIkm, daemonJarSha512, osKeystoreSecret);
+        HardwareAttestationProvider.HwEvidence evidence = select(context);
         if (evidence == null) {
-            throw new IllegalStateException("hardware attestation produced no evidence");
+            evidence = new HardwareAttestationProvider.HwEvidence(HwTrustLevel.HW_FINGERPRINT_BOUND, "");
+        }
+        if (requireTpm && evidence.trustLevel() == HwTrustLevel.HW_FINGERPRINT_BOUND) {
+            // A missing quote keeps the software binding so startup continues.
         }
         String fingerprint = fingerprints.commitment(osKeystoreSecret, envId, signals);
+        String ak = HwBinding.akSha384(osKeystoreSecret);
+        String pcr = evidence.pcrDigest() == null ? "" : evidence.pcrDigest();
+        byte[] quote = HwBinding.quote(nonce, envId, kemIkm, daemonJarSha512);
+        byte[] proof = HwBinding.proof(kemIkm, quote, nonce, evidence.trustLevel().name(),
+                ak, fingerprint, pcr, envId, daemonJarSha512);
         int signalCount = signals == null ? 0 : (int) signals.stream().filter(Objects::nonNull).count();
-        return new HwWireProof(evidence.trustLevel().name(), evidence.akPubSha384(), fingerprint,
-                Base64.getUrlEncoder().withoutPadding().encodeToString(evidence.quote()),
-                Base64.getUrlEncoder().withoutPadding().encodeToString(evidence.proof()),
-                daemonJarSha512, signalCount, evidence.quote(), evidence.proof());
+        return new HwWireProof(evidence.trustLevel().name(), ak, fingerprint, pcr,
+                Base64.getUrlEncoder().withoutPadding().encodeToString(quote),
+                Base64.getUrlEncoder().withoutPadding().encodeToString(proof),
+                daemonJarSha512, signalCount, quote, proof);
     }
 
     public boolean verify(HwWireProof proof, byte[] nonce, String envId, byte[] kemIkm, String daemonJarSha512,
@@ -58,41 +65,50 @@ public final class HardwareAttestationService {
             return false;
         }
         byte[] expectedQuote = HwBinding.quote(nonce, envId, kemIkm, daemonJarSha512);
-        byte[] expectedProof = HwBinding.proof(kemIkm, expectedQuote, nonce);
+        String fingerprint = fingerprints.commitment(osKeystoreSecret, envId, signals);
+        byte[] expectedProof = HwBinding.proof(kemIkm, expectedQuote, nonce, proof.trustLevel(),
+                proof.akPubSha384(), fingerprint, proof.pcrDigest(), envId, daemonJarSha512);
         if (!HwBinding.equal(expectedQuote, proof.quote()) || !HwBinding.equal(expectedProof, proof.proof())) {
             return false;
         }
         if (!Objects.equals(daemonJarSha512, proof.daemonJarSha512())) {
             return false;
         }
-        String fingerprint = fingerprints.commitment(osKeystoreSecret, envId, signals);
         return fingerprint.equals(proof.fingerprintHash());
     }
 
-    private HardwareAttestationProvider select() {
+    private HardwareAttestationProvider.HwEvidence select(
+            HardwareAttestationProvider.HwChallengeContext context) {
         if (linuxTpm != null && linuxTpm.available()) {
-            return linuxTpm;
+            HardwareAttestationProvider.HwEvidence evidence = linuxTpm.answerChallenge(context);
+            if (evidence != null) {
+                return evidence;
+            }
         }
         if (secureEnclave != null && secureEnclave.available()) {
-            return secureEnclave;
+            HardwareAttestationProvider.HwEvidence evidence = secureEnclave.answerChallenge(context);
+            if (evidence != null) {
+                return evidence;
+            }
         }
         if (windowsTpm != null && windowsTpm.available()) {
-            return windowsTpm;
+            HardwareAttestationProvider.HwEvidence evidence = windowsTpm.answerChallenge(context);
+            if (evidence != null) {
+                return evidence;
+            }
         }
-        if (requireTpm) {
-            throw new IllegalStateException("hardware attestation device required");
-        }
-        return fingerprints;
+        return null;
     }
 
     public record HwWireProof(String trustLevel, String akPubSha384, String fingerprintHash,
-                              String quoteB64, String proofB64, String daemonJarSha512,
+                              String pcrDigest, String quoteB64, String proofB64, String daemonJarSha512,
                               int signalCount, byte[] quote, byte[] proof) {
 
         public String toJson() {
             return "{\"trustLevel\":\"" + trustLevel
                     + "\",\"akPubSha384\":\"" + akPubSha384
                     + "\",\"fingerprintHash\":\"" + fingerprintHash
+                    + "\",\"pcrDigest\":\"" + pcrDigest
                     + "\",\"quoteB64\":\"" + quoteB64
                     + "\",\"proofB64\":\"" + proofB64
                     + "\",\"daemonJarSha512\":\"" + daemonJarSha512

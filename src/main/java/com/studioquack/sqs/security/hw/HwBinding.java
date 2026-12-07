@@ -7,9 +7,8 @@ import java.security.MessageDigest;
 import java.util.Arrays;
 
 /**
- * Local challenge binding. The quote is SHA-384 over
- * {@code nonce || envId || SHA-384(kemIkm) || daemonJarSha512}. The proof is
- * {@code HMAC-SHA384(kemIkm, quote || nonce)}. Raw platform identifiers never enter either value.
+ * Binds every attestation field under HMAC-SHA384 so a field outside the MAC
+ * cannot be substituted. Raw platform identifiers never enter the MAC.
  */
 public final class HwBinding {
 
@@ -37,12 +36,24 @@ public final class HwBinding {
         }
     }
 
-    public static byte[] proof(byte[] kemIkm, byte[] quote, byte[] nonce) {
+    /**
+     * HMAC-SHA384 over the quote, nonce, trust level, attestation key, fingerprint,
+     * PCR digest, environment id, and daemon jar digest.
+     */
+    public static byte[] proof(byte[] kemIkm, byte[] quote, byte[] nonce, String trustLevel,
+                                String akPublicKey, String hwFingerprint, String pcrDigest,
+                                String envId, String daemonJarSha512) {
         try {
             Mac mac = Mac.getInstance("HmacSHA384");
             mac.init(new SecretKeySpec(kemIkm == null ? new byte[0] : kemIkm, "HmacSHA384"));
-            mac.update(quote == null ? new byte[0] : quote);
-            mac.update(nonce == null ? new byte[0] : nonce);
+            update(mac, quote);
+            update(mac, nonce);
+            update(mac, trustLevel);
+            update(mac, akPublicKey);
+            update(mac, hwFingerprint);
+            update(mac, pcrDigest);
+            update(mac, envId);
+            update(mac, daemonJarSha512);
             return mac.doFinal();
         } catch (Exception ex) {
             throw new IllegalStateException("HMAC-SHA384 unavailable", ex);
@@ -84,5 +95,18 @@ public final class HwBinding {
 
     public static boolean equal(byte[] a, byte[] b) {
         return a != null && b != null && MessageDigest.isEqual(a, b);
+    }
+
+    private static void update(Mac mac, byte[] raw) {
+        byte[] data = raw == null ? new byte[0] : raw;
+        mac.update((byte) (data.length >>> 24));
+        mac.update((byte) (data.length >>> 16));
+        mac.update((byte) (data.length >>> 8));
+        mac.update((byte) data.length);
+        mac.update(data);
+    }
+
+    private static void update(Mac mac, String value) {
+        update(mac, value == null ? new byte[0] : value.getBytes(StandardCharsets.UTF_8));
     }
 }

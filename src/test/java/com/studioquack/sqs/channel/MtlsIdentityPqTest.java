@@ -37,7 +37,16 @@ class MtlsIdentityPqTest {
     }
 
     @Test
+    void defaultFlag_mintsMlDsa65() throws Exception {
+        System.clearProperty("sqs.pki.pq-enabled");
+        Path dir = Files.createTempDirectory("sqs-mtls-pq-default");
+        MtlsIdentity created = MtlsIdentity.loadOrCreate(dir);
+        assertEquals("ML-DSA-65", created.identityPrivateKey().getAlgorithm());
+    }
+
+    @Test
     void existingRsaKeyFile_stillLoads() throws Exception {
+        System.setProperty("sqs.pki.pq-enabled", "true");
         Path dir = Files.createTempDirectory("sqs-mtls-rsa-file");
         Path mtls = dir.resolve("mtls");
         Files.createDirectories(mtls);

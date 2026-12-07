@@ -1,22 +1,21 @@
 package com.studioquack.sqs.security.hw;
 
 import java.util.Locale;
-import java.util.function.BooleanSupplier;
 
 /**
- * Secure Enclave answers are produced only when a local non-exportable key handle is present.
- * This build does not claim the enclave from the operating-system name alone.
+ * Reports Secure Enclave only when a signer returns a signature.
+ * A failed or missing signer yields no evidence.
  */
 public final class MacOsSecureEnclaveProvider implements HardwareAttestationProvider {
 
-    private final BooleanSupplier enclavePresent;
+    private final QuoteSource quotes;
 
     public MacOsSecureEnclaveProvider() {
-        this(() -> false);
+        this(MacOsSecureEnclaveProvider::attempt);
     }
 
-    public MacOsSecureEnclaveProvider(BooleanSupplier enclavePresent) {
-        this.enclavePresent = enclavePresent == null ? () -> false : enclavePresent;
+    public MacOsSecureEnclaveProvider(QuoteSource quotes) {
+        this.quotes = quotes == null ? message -> null : quotes;
     }
 
     @Override
@@ -26,19 +25,27 @@ public final class MacOsSecureEnclaveProvider implements HardwareAttestationProv
 
     @Override
     public boolean available() {
-        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        return os.contains("mac") && enclavePresent.getAsBoolean();
+        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("mac");
     }
 
     @Override
     public HwEvidence answerChallenge(HwChallengeContext context) {
-        if (!available() || context == null || context.osKeystoreSecret() == null) {
+        if (!available() || context == null) {
             return null;
         }
-        String ak = HwBinding.akSha384(context.osKeystoreSecret());
-        byte[] quote = HwBinding.quote(context.serverNonce(), context.envId(),
+        byte[] message = HwBinding.quote(context.serverNonce(), context.envId(),
                 context.kemIkm(), context.daemonJarSha512());
-        byte[] proof = HwBinding.proof(context.kemIkm(), quote, context.serverNonce());
-        return new HwEvidence(trustLevel(), ak, quote, proof);
+        byte[] signature = quotes.sign(message);
+        if (signature == null || signature.length == 0) {
+            return null;
+        }
+        return new HwEvidence(trustLevel(), HwBinding.hex(HwBinding.sha384(signature)));
+    }
+
+    /**
+     * Returns a signature only from a non-interactive command. No command is claimed here.
+     */
+    static byte[] attempt(byte[] message) {
+        return null;
     }
 }

@@ -11,14 +11,20 @@ public interface HardwareAttestationProvider {
     boolean available();
 
     /**
-     * Signs the challenge transcript. Returns null when this mechanism is not present.
+     * Returns evidence only when this mechanism produced a real signature.
+     * Returns null when the mechanism is absent or the signature command fails.
      */
     HwEvidence answerChallenge(HwChallengeContext context);
+
+    @FunctionalInterface
+    interface QuoteSource {
+        byte[] sign(byte[] message);
+    }
 
     record HwChallengeContext(byte[] serverNonce, String envId, byte[] kemIkm,
                               String daemonJarSha512, byte[] osKeystoreSecret) {
     }
 
-    record HwEvidence(HwTrustLevel trustLevel, String akPubSha384, byte[] quote, byte[] proof) {
+    record HwEvidence(HwTrustLevel trustLevel, String pcrDigest) {
     }
 }
