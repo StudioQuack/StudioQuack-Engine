@@ -5,13 +5,16 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studioquack.sqs.channel.command.DaemonCommand;
 import com.studioquack.sqs.channel.command.DaemonCommandHandler;
 import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
+import com.studioquack.sqs.execution.store.SubPiInvocationRepository;
+import com.studioquack.sqs.runtime.SubProcessCompletionRegistry;
 import com.studioquack.sqs.status.log.SandboxLogEntity;
 import com.studioquack.sqs.status.log.SandboxLogRepository;
 import com.studioquack.sqs.status.log.SandboxLogRowMapper;
 import com.studioquack.sqs.status.log.SandboxLogWireRow;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
@@ -25,7 +28,6 @@ import java.util.List;
  */
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class RunLogsCommandHandler implements DaemonCommandHandler {
 
     /**
@@ -36,6 +38,27 @@ public class RunLogsCommandHandler implements DaemonCommandHandler {
     private final ObjectMapper objectMapper;
     private final SandboxLogRepository repository;
     private final SandboxLogRowMapper rowMapper;
+    private final ObjectProvider<SubProcessCompletionRegistry> subProcessRegistry;
+    private final SubPiInvocationRepository subPiInvocationRepository;
+
+    public RunLogsCommandHandler(ObjectMapper objectMapper,
+                                 SandboxLogRepository repository,
+                                 SandboxLogRowMapper rowMapper) {
+        this(objectMapper, repository, rowMapper, null, null);
+    }
+
+    @Autowired
+    public RunLogsCommandHandler(ObjectMapper objectMapper,
+                                 SandboxLogRepository repository,
+                                 SandboxLogRowMapper rowMapper,
+                                 ObjectProvider<SubProcessCompletionRegistry> subProcessRegistry,
+                                 @Autowired(required = false) SubPiInvocationRepository subPiInvocationRepository) {
+        this.objectMapper = objectMapper;
+        this.repository = repository;
+        this.rowMapper = rowMapper;
+        this.subProcessRegistry = subProcessRegistry;
+        this.subPiInvocationRepository = subPiInvocationRepository;
+    }
 
     @Override
     public String type() {
@@ -54,12 +77,13 @@ public class RunLogsCommandHandler implements DaemonCommandHandler {
             return DaemonCommandOutcome.failed("run-logs: payload needs workflowExecutionId");
         }
         try {
-            List<SandboxLogEntity> entities =
-                    repository.findByWorkflowExecutionIdOrderByCdateAsc(payload.workflowExecutionId());
+            String runId = payload.workflowExecutionId().trim();
+            List<SandboxLogEntity> entities = RunDetailsSupport.loadRunFamilyLogs(
+                    repository, runId, subProcessRegistry, subPiInvocationRepository);
             List<SandboxLogWireRow> rows =
                     rowMapper.toWireRows(entities, SandboxLogRowMapper.FileMode.REF_ONLY);
-            RunLogsResult result = new RunLogsResult(payload.workflowExecutionId(), rows);
-            log.debug("run-logs.done run={} rows={}", payload.workflowExecutionId(), rows.size());
+            RunLogsResult result = new RunLogsResult(runId, rows);
+            log.debug("run-logs.done run={} rows={}", runId, rows.size());
             return DaemonCommandOutcome.ok(objectMapper.writeValueAsString(result));
         } catch (Exception ex) {
             log.warn("run-logs.failed run={}: {}", payload.workflowExecutionId(), ex.toString());

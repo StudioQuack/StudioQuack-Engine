@@ -6,6 +6,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.studioquack.sqs.channel.command.DaemonCommand;
 import com.studioquack.sqs.channel.command.DaemonCommandHandler;
 import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
+import com.studioquack.sqs.execution.store.SubPiInvocationRepository;
+import com.studioquack.sqs.runtime.SubProcessCompletionRegistry;
 import com.studioquack.sqs.sandbox.redactor.Redactor;
 import com.studioquack.sqs.status.log.SandboxLogEntity;
 import com.studioquack.sqs.status.log.SandboxLogRepository;
@@ -13,6 +15,7 @@ import com.studioquack.sqs.status.log.SandboxLogRowMapper;
 import com.studioquack.sqs.status.log.SandboxLogWireRow;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -35,18 +38,32 @@ public class RunNodeIoCommandHandler implements DaemonCommandHandler {
     private final SandboxLogRowMapper rowMapper;
     private final Redactor redactor;
     private final JdbcTemplate jdbcTemplate;
+    private final ObjectProvider<SubProcessCompletionRegistry> subProcessRegistry;
+    private final SubPiInvocationRepository subPiInvocationRepository;
+
+    public RunNodeIoCommandHandler(ObjectMapper objectMapper,
+                                   SandboxLogRepository repository,
+                                   SandboxLogRowMapper rowMapper,
+                                   Redactor redactor,
+                                   JdbcTemplate jdbcTemplate) {
+        this(objectMapper, repository, rowMapper, redactor, jdbcTemplate, null, null);
+    }
 
     @Autowired
     public RunNodeIoCommandHandler(ObjectMapper objectMapper,
                                    SandboxLogRepository repository,
                                    SandboxLogRowMapper rowMapper,
                                    Redactor redactor,
-                                   @Autowired(required = false) JdbcTemplate jdbcTemplate) {
+                                   @Autowired(required = false) JdbcTemplate jdbcTemplate,
+                                   ObjectProvider<SubProcessCompletionRegistry> subProcessRegistry,
+                                   @Autowired(required = false) SubPiInvocationRepository subPiInvocationRepository) {
         this.objectMapper = objectMapper;
         this.repository = repository;
         this.rowMapper = rowMapper;
         this.redactor = redactor;
         this.jdbcTemplate = jdbcTemplate;
+        this.subProcessRegistry = subProcessRegistry;
+        this.subPiInvocationRepository = subPiInvocationRepository;
     }
 
     @Override
@@ -69,14 +86,27 @@ public class RunNodeIoCommandHandler implements DaemonCommandHandler {
         }
         String runId = payload.workflowExecutionId().trim();
         String nodeId = payload.nodeId().trim();
+        String requestedLogId = StringUtils.trimToNull(payload.logId());
         try {
-            List<SandboxLogEntity> entities = repository.findByWorkflowExecutionIdOrderByCdateAsc(runId);
+            List<SandboxLogEntity> entities = RunDetailsSupport.loadRunFamilyLogs(
+                    repository, runId, subProcessRegistry, subPiInvocationRepository);
             List<SandboxLogEntity> matched = new ArrayList<>();
             if (entities != null) {
                 for (SandboxLogEntity entity : entities) {
-                    if (entity != null && nodeId.equals(entity.getNodeId())) {
+                    if (entity != null && RunDetailsSupport.sameNodeId(nodeId, entity.getNodeId())) {
                         matched.add(entity);
                     }
+                }
+            }
+            if (requestedLogId != null && !matched.isEmpty()) {
+                List<SandboxLogEntity> exact = new ArrayList<>();
+                for (SandboxLogEntity entity : matched) {
+                    if (requestedLogId.equals(entity.getId())) {
+                        exact.add(entity);
+                    }
+                }
+                if (!exact.isEmpty()) {
+                    matched = exact;
                 }
             }
             if (matched.isEmpty()) {
@@ -109,6 +139,6 @@ public class RunNodeIoCommandHandler implements DaemonCommandHandler {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    record NodeIoPayload(String workflowExecutionId, String nodeId, Integer maxStreamBytes) {
+    record NodeIoPayload(String workflowExecutionId, String nodeId, Integer maxStreamBytes, String logId) {
     }
 }

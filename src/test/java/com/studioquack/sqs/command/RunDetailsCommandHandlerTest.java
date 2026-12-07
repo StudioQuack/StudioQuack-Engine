@@ -4,24 +4,34 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studioquack.sqs.channel.command.DaemonCommand;
 import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
+import com.studioquack.sqs.execution.store.SubPiInvocationEntity;
+import com.studioquack.sqs.execution.store.SubPiInvocationRepository;
+import com.studioquack.sqs.runtime.SubProcessCompletionRegistry;
 import com.studioquack.sqs.sandbox.redactor.Redactor;
+import com.studioquack.sqs.status.log.SandboxLogEntity;
 import com.studioquack.sqs.status.log.SandboxLogRepository;
 import com.studioquack.sqs.status.log.SandboxLogRowMapper;
 import com.studioquack.sqs.status.log.SandboxLogWireRow;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.jdbc.BadSqlGrammarException;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.sql.SQLException;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class RunDetailsCommandHandlerTest {
@@ -132,6 +142,124 @@ class RunDetailsCommandHandlerTest {
         assertThat(body.path("rows").size()).isEqualTo(50);
         assertThat(body.path("pageSize").asInt()).isEqualTo(50);
         assertThat(body.path("truncated").asBoolean()).isTrue();
+    }
+
+    @Test
+    void includesFunctionPortSubProcessChildrenAndGrandchildren() throws Exception {
+        SubPiInvocationRepository invRepo = mock(SubPiInvocationRepository.class);
+        when(invRepo.findByParentExecutionIdOrderByIdAsc("run-parent")).thenReturn(List.of(
+                SubPiInvocationEntity.builder()
+                        .parentExecutionId("run-parent").childExecutionId("run-mcp")
+                        .callerNodeId("agent-1").subPiRootNodeId("mcp-1").build()));
+        when(invRepo.findByParentExecutionIdOrderByIdAsc("run-mcp")).thenReturn(List.of(
+                SubPiInvocationEntity.builder()
+                        .parentExecutionId("run-mcp").childExecutionId("run-nested")
+                        .callerNodeId("mcp-1").subPiRootNodeId("nested-1").build()));
+        when(invRepo.findByParentExecutionIdOrderByIdAsc("run-nested")).thenReturn(List.of());
+
+        OffsetDateTime t0 = OffsetDateTime.of(2026, 12, 7, 18, 0, 0, 0, ZoneOffset.UTC);
+        SandboxLogEntity agentRow = SandboxLogEntity.builder()
+                .id("slog_agent").workflowExecutionId("run-parent").nodeId("agent-1")
+                .nodeName("AI Agent").status("COMPLETED").cdate(t0).build();
+        SandboxLogEntity mcpRow = SandboxLogEntity.builder()
+                .id("slog_mcp").workflowExecutionId("run-mcp").nodeId("mcp-1")
+                .nodeName("MCP Server").status("COMPLETED").cdate(t0.plusSeconds(1)).build();
+        SandboxLogEntity nestedRow = SandboxLogEntity.builder()
+                .id("slog_nested").workflowExecutionId("run-nested").nodeId("nested-1")
+                .nodeName("Nested Tool").status("COMPLETED").cdate(t0.plusSeconds(2)).build();
+
+        SandboxLogRepository repository = mock(SandboxLogRepository.class);
+        when(repository.findByWorkflowExecutionIdInOrderByCdateAsc(
+                List.of("run-parent", "run-mcp", "run-nested")))
+                .thenReturn(List.of(agentRow, mcpRow, nestedRow));
+        SandboxLogRowMapper rowMapper = new SandboxLogRowMapper(mapper, null);
+
+        RunDetailsCommandHandler detailsHandler = new RunDetailsCommandHandler(
+                mapper, repository, rowMapper, new Redactor(), null, null, invRepo);
+        DaemonCommandOutcome outcome = detailsHandler.handle(new DaemonCommand(
+                "c1", RunDetailsCommandHandler.TYPE, null,
+                "{\"workflowExecutionId\":\"run-parent\",\"includeIo\":true}"));
+
+        assertThat(outcome.succeeded()).isTrue();
+        JsonNode body = mapper.readTree(outcome.output());
+        assertThat(body.path("rows").size()).isEqualTo(3);
+        assertThat(body.path("rows").get(0).path("nodeId").asText()).isEqualTo("agent-1");
+        assertThat(body.path("rows").get(1).path("nodeId").asText()).isEqualTo("mcp-1");
+        assertThat(body.path("rows").get(2).path("nodeId").asText()).isEqualTo("nested-1");
+    }
+
+    @Test
+    void runNodeIo_resolvesFunctionPortChildAndLogId() throws Exception {
+        SubProcessCompletionRegistry registry = mock(SubProcessCompletionRegistry.class);
+        when(registry.familyRunIds("run-parent")).thenReturn(Set.of("run-parent", "run-mcp"));
+        when(registry.directChildRunIds(any())).thenReturn(Set.of());
+        @SuppressWarnings("unchecked")
+        ObjectProvider<SubProcessCompletionRegistry> regProvider = mock(ObjectProvider.class);
+        when(regProvider.getIfAvailable()).thenReturn(registry);
+
+        OffsetDateTime t0 = OffsetDateTime.of(2026, 12, 7, 18, 0, 0, 0, ZoneOffset.UTC);
+        SandboxLogEntity started = SandboxLogEntity.builder()
+                .id("slog_mcp_start").workflowExecutionId("run-mcp").nodeId("mcp-1")
+                .nodeName("MCP Server").status("STARTED").cdate(t0).build();
+        SandboxLogEntity call1 = SandboxLogEntity.builder()
+                .id("slog_mcp_1").workflowExecutionId("run-mcp").nodeId("mcp-1")
+                .nodeName("MCP Server").status("COMPLETED").stdout("list_tools ok")
+                .cdate(t0.plusSeconds(1)).build();
+        SandboxLogEntity call2 = SandboxLogEntity.builder()
+                .id("slog_mcp_2").workflowExecutionId("run-mcp").nodeId("mcp-1")
+                .nodeName("MCP Server").status("COMPLETED").stdout("call_tool ok")
+                .cdate(t0.plusSeconds(2)).build();
+
+        SandboxLogRepository repository = mock(SandboxLogRepository.class);
+        when(repository.findByWorkflowExecutionIdInOrderByCdateAsc(anyCollection()))
+                .thenReturn(List.of(started, call1, call2));
+        SandboxLogRowMapper rowMapper = new SandboxLogRowMapper(mapper, null);
+
+        RunNodeIoCommandHandler ioHandler = new RunNodeIoCommandHandler(
+                mapper, repository, rowMapper, new Redactor(), null, regProvider, null);
+        DaemonCommandOutcome outcome = ioHandler.handle(new DaemonCommand(
+                "c2", RunNodeIoCommandHandler.TYPE, null,
+                "{\"workflowExecutionId\":\"run-parent\",\"nodeId\":\"node_mcp-1\",\"logId\":\"slog_mcp_2\"}"));
+
+        assertThat(outcome.succeeded()).isTrue();
+        JsonNode body = mapper.readTree(outcome.output());
+        assertThat(body.path("rows").size()).isEqualTo(1);
+        assertThat(body.path("rows").get(0).path("logId").asText()).isEqualTo("slog_mcp_2");
+        assertThat(body.path("rows").get(0).path("stdout").asText()).isEqualTo("call_tool ok");
+        verify(repository).findByWorkflowExecutionIdInOrderByCdateAsc(anyCollection());
+    }
+
+    @Test
+    void runLogsAndEngineLogs_includeFunctionPortSubProcessChildren() throws Exception {
+        SubPiInvocationRepository invRepo = mock(SubPiInvocationRepository.class);
+        when(invRepo.findByParentExecutionIdOrderByIdAsc("run-parent")).thenReturn(List.of(
+                SubPiInvocationEntity.builder()
+                        .parentExecutionId("run-parent").childExecutionId("run-mcp")
+                        .callerNodeId("agent-1").subPiRootNodeId("mcp-1").build()));
+        when(invRepo.findByParentExecutionIdOrderByIdAsc("run-mcp")).thenReturn(List.of());
+
+        OffsetDateTime t0 = OffsetDateTime.of(2026, 12, 7, 18, 0, 0, 0, ZoneOffset.UTC);
+        SandboxLogEntity mcpRow = SandboxLogEntity.builder()
+                .id("slog_mcp").workflowExecutionId("run-mcp").nodeId("mcp-1")
+                .nodeName("MCP Server").status("COMPLETED").cdate(t0).build();
+
+        SandboxLogRepository repository = mock(SandboxLogRepository.class);
+        when(repository.findByWorkflowExecutionIdInOrderByCdateAsc(List.of("run-parent", "run-mcp")))
+                .thenReturn(List.of(mcpRow));
+
+        RunLogsCommandHandler runLogsHandler = new RunLogsCommandHandler(
+                mapper, repository, new SandboxLogRowMapper(mapper, null), null, invRepo);
+        DaemonCommandOutcome logsOut = runLogsHandler.handle(new DaemonCommand(
+                "c3", RunLogsCommandHandler.TYPE, null, "{\"workflowExecutionId\":\"run-parent\"}"));
+        assertThat(logsOut.succeeded()).isTrue();
+        assertThat(mapper.readTree(logsOut.output()).path("rows").get(0).path("nodeId").asText()).isEqualTo("mcp-1");
+
+        EngineLogsCommandHandler engineLogsHandler = new EngineLogsCommandHandler(
+                mapper, repository, null, new Redactor(), null, invRepo);
+        DaemonCommandOutcome engineOut = engineLogsHandler.handle(new DaemonCommand(
+                "c4", EngineLogsCommandHandler.TYPE, null, "{\"workflowExecutionId\":\"run-parent\"}"));
+        assertThat(engineOut.succeeded()).isTrue();
+        assertThat(mapper.readTree(engineOut.output()).path("rows").get(0).path("nodeId").asText()).isEqualTo("mcp-1");
     }
 
     private RunDetailsCommandHandler handler(SandboxLogRepository repository,

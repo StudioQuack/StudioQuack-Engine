@@ -5,6 +5,7 @@ import org.springframework.data.repository.Repository;
 import org.springframework.data.repository.query.Param;
 
 import java.time.OffsetDateTime;
+import java.util.Collection;
 import java.util.List;
 
 /**
@@ -21,6 +22,10 @@ public interface SandboxLogRepository extends Repository<SandboxLogEntity, Strin
 
     /** Test/diagnostic hook: every local row for one run, oldest first. */
     List<SandboxLogEntity> findByWorkflowExecutionIdOrderByCdateAsc(String workflowExecutionId);
+
+    /** Every local row across a run and its function-port sub-processes, oldest first. */
+    @Query("select e from SandboxLogEntity e where e.workflowExecutionId in :runIds order by e.cdate asc, e.id asc")
+    List<SandboxLogEntity> findByWorkflowExecutionIdInOrderByCdateAsc(@Param("runIds") Collection<String> workflowExecutionIds);
 
     /** Paged batch-flush scan ordered deterministically by {@code (cdate, id)}. */
     @Query("select e from SandboxLogEntity e where e.workflowExecutionId = :runId order by e.cdate asc, e.id asc")
@@ -62,11 +67,27 @@ public interface SandboxLogRepository extends Repository<SandboxLogEntity, Strin
     @Query("select new com.studioquack.sqs.status.log.SandboxLogRepository$EngineLogSummaryRow("
             + "e.id, e.workflowExecutionId, e.nodeId, e.nodeName, e.status, e.language, "
             + "e.durationMs, e.exitCode, e.failureKind, e.errorMessage, e.cdate, e.retry) "
+            + "from SandboxLogEntity e where e.workflowExecutionId in :runIds order by e.cdate asc, e.id asc")
+    List<EngineLogSummaryRow> findSummaryByRunIn(@Param("runIds") Collection<String> runIds,
+                                                 org.springframework.data.domain.Pageable pageable);
+
+    @Query("select new com.studioquack.sqs.status.log.SandboxLogRepository$EngineLogSummaryRow("
+            + "e.id, e.workflowExecutionId, e.nodeId, e.nodeName, e.status, e.language, "
+            + "e.durationMs, e.exitCode, e.failureKind, e.errorMessage, e.cdate, e.retry) "
             + "from SandboxLogEntity e where e.workflowExecutionId = :runId and e.cdate > :since "
             + "order by e.cdate asc, e.id asc")
     List<EngineLogSummaryRow> findSummaryByRunAndAfter(@Param("runId") String runId,
                                                        @Param("since") OffsetDateTime since,
                                                        org.springframework.data.domain.Pageable pageable);
+
+    @Query("select new com.studioquack.sqs.status.log.SandboxLogRepository$EngineLogSummaryRow("
+            + "e.id, e.workflowExecutionId, e.nodeId, e.nodeName, e.status, e.language, "
+            + "e.durationMs, e.exitCode, e.failureKind, e.errorMessage, e.cdate, e.retry) "
+            + "from SandboxLogEntity e where e.workflowExecutionId in :runIds and e.cdate > :since "
+            + "order by e.cdate asc, e.id asc")
+    List<EngineLogSummaryRow> findSummaryByRunInAndAfter(@Param("runIds") Collection<String> runIds,
+                                                         @Param("since") OffsetDateTime since,
+                                                         org.springframework.data.domain.Pageable pageable);
 
     @Query("select new com.studioquack.sqs.status.log.SandboxLogRepository$EngineLogSummaryRow("
             + "e.id, e.workflowExecutionId, e.nodeId, e.nodeName, e.status, e.language, "

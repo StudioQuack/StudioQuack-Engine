@@ -2,15 +2,24 @@ package com.studioquack.sqs.command;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.studioquack.sqs.execution.store.SubPiInvocationEntity;
+import com.studioquack.sqs.execution.store.SubPiInvocationRepository;
+import com.studioquack.sqs.runtime.SubProcessCompletionRegistry;
 import com.studioquack.sqs.sandbox.redactor.Redactor;
+import com.studioquack.sqs.status.log.SandboxLogEntity;
+import com.studioquack.sqs.status.log.SandboxLogRepository;
 import com.studioquack.sqs.status.log.SandboxLogWireRow;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Shared shaping for on-demand run reads: scrub every field, drop I/O when the caller
@@ -22,11 +31,121 @@ final class RunDetailsSupport {
     static final int DEFAULT_PAGE_SIZE = 50;
     static final int DEFAULT_MAX_STREAM_BYTES = 262_144;
     static final int MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+    static final int MAX_RUN_FAMILY_SIZE = 256;
 
     private static final String TOMBSTONE_SQL =
             "SELECT purged_at, reason FROM purged_run_tombstone WHERE workflow_execution_id = ?";
 
     private RunDetailsSupport() {
+    }
+
+    /**
+     * Resolves {@code runId} plus every function-port sub-process child run id (including nested
+     * invocations) across both the live registry and the durable invocation index.
+     */
+    static List<String> expandRunFamily(
+            String runId,
+            ObjectProvider<SubProcessCompletionRegistry> subProcessRegistryProvider,
+            SubPiInvocationRepository subPiInvocationRepository) {
+        if (runId == null || runId.isBlank()) {
+            return List.of();
+        }
+        String clean = runId.trim();
+        Set<String> family = new LinkedHashSet<>();
+        ArrayDeque<String> queue = new ArrayDeque<>();
+        family.add(clean);
+        queue.add(clean);
+
+        SubProcessCompletionRegistry registry = null;
+        if (subProcessRegistryProvider != null) {
+            try {
+                registry = subProcessRegistryProvider.getIfAvailable();
+            } catch (RuntimeException ignored) {
+                registry = null;
+            }
+        }
+        if (registry != null) {
+            try {
+                for (String member : registry.familyRunIds(clean)) {
+                    if (family.size() >= MAX_RUN_FAMILY_SIZE) {
+                        break;
+                    }
+                    if (member != null && !member.isBlank() && family.add(member.trim())) {
+                        queue.add(member.trim());
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                // Fall back to durable invocation table and root run id.
+            }
+        }
+
+        while (!queue.isEmpty() && family.size() < MAX_RUN_FAMILY_SIZE) {
+            String cur = queue.poll();
+            if (subPiInvocationRepository != null) {
+                try {
+                    List<SubPiInvocationEntity> children =
+                            subPiInvocationRepository.findByParentExecutionIdOrderByIdAsc(cur);
+                    if (children != null) {
+                        for (SubPiInvocationEntity inv : children) {
+                            if (family.size() >= MAX_RUN_FAMILY_SIZE) {
+                                break;
+                            }
+                            if (inv == null || inv.getChildExecutionId() == null
+                                    || inv.getChildExecutionId().isBlank()) {
+                                continue;
+                            }
+                            String child = inv.getChildExecutionId().trim();
+                            if (family.add(child)) {
+                                queue.add(child);
+                            }
+                        }
+                    }
+                } catch (RuntimeException ignored) {
+                    // Missing index table or slice test stub: keep already discovered ids.
+                }
+            }
+            if (registry != null && family.size() < MAX_RUN_FAMILY_SIZE) {
+                try {
+                    for (String child : registry.directChildRunIds(cur)) {
+                        if (family.size() >= MAX_RUN_FAMILY_SIZE) {
+                            break;
+                        }
+                        if (child != null && !child.isBlank() && family.add(child.trim())) {
+                            queue.add(child.trim());
+                        }
+                    }
+                } catch (RuntimeException ignored) {
+                    // Keep already discovered ids.
+                }
+            }
+        }
+        return new ArrayList<>(family);
+    }
+
+    /** Loads chronologically ordered sandbox logs for a run and all of its function-port sub-processes. */
+    static List<SandboxLogEntity> loadRunFamilyLogs(
+            SandboxLogRepository repository,
+            String runId,
+            ObjectProvider<SubProcessCompletionRegistry> subProcessRegistryProvider,
+            SubPiInvocationRepository subPiInvocationRepository) {
+        List<String> family = expandRunFamily(runId, subProcessRegistryProvider, subPiInvocationRepository);
+        if (family.size() <= 1) {
+            return repository.findByWorkflowExecutionIdOrderByCdateAsc(runId);
+        }
+        return repository.findByWorkflowExecutionIdInOrderByCdateAsc(family);
+    }
+
+    /** Matches node ids ignoring an optional {@code node_} prefix. */
+    static boolean sameNodeId(String expected, String actual) {
+        if (expected == null || actual == null) {
+            return false;
+        }
+        return normalizeNodeId(expected).equals(normalizeNodeId(actual));
+    }
+
+    private static String normalizeNodeId(String raw) {
+        String trimmed = raw.trim();
+        return trimmed.startsWith("node_") ? trimmed.substring(5) : trimmed;
     }
 
     static int page(Integer page) {

@@ -212,7 +212,9 @@ public final class HybridTls {
                 System.setProperty(CLIENT_SIGNATURE_SCHEMES, withMlDsaSchemes(prevClient));
                 System.setProperty(SERVER_SIGNATURE_SCHEMES, withMlDsaSchemes(prevServer));
                 SSLContext ctx = SSLContext.getInstance("TLSv1.3", JSSE);
-                ctx.init(kms, tms, new SecureRandom());
+                // Use BCJSSE's own PKIX trust manager when null; SunJSSE's trust manager throws on BCJSSE sessions.
+                javax.net.ssl.TrustManager[] effectiveTms = tms != null ? tms : trustManagers(null);
+                ctx.init(kms, effectiveTms, new SecureRandom());
                 return ctx;
             } catch (Exception ex) {
                 throw new IllegalStateException("hybrid TLS: failed to create BCJSSE context", ex);

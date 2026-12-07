@@ -6,6 +6,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.studioquack.sqs.channel.command.DaemonCommand;
 import com.studioquack.sqs.channel.command.DaemonCommandHandler;
 import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
+import com.studioquack.sqs.execution.store.SubPiInvocationRepository;
+import com.studioquack.sqs.runtime.SubProcessCompletionRegistry;
 import com.studioquack.sqs.sandbox.redactor.Redactor;
 import com.studioquack.sqs.status.log.SandboxLogEntity;
 import com.studioquack.sqs.status.log.SandboxLogRepository;
@@ -13,6 +15,7 @@ import com.studioquack.sqs.status.log.SandboxLogRowMapper;
 import com.studioquack.sqs.status.log.SandboxLogWireRow;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -36,18 +39,32 @@ public class RunDetailsCommandHandler implements DaemonCommandHandler {
     private final SandboxLogRowMapper rowMapper;
     private final Redactor redactor;
     private final JdbcTemplate jdbcTemplate;
+    private final ObjectProvider<SubProcessCompletionRegistry> subProcessRegistry;
+    private final SubPiInvocationRepository subPiInvocationRepository;
+
+    public RunDetailsCommandHandler(ObjectMapper objectMapper,
+                                    SandboxLogRepository repository,
+                                    SandboxLogRowMapper rowMapper,
+                                    Redactor redactor,
+                                    JdbcTemplate jdbcTemplate) {
+        this(objectMapper, repository, rowMapper, redactor, jdbcTemplate, null, null);
+    }
 
     @Autowired
     public RunDetailsCommandHandler(ObjectMapper objectMapper,
                                     SandboxLogRepository repository,
                                     SandboxLogRowMapper rowMapper,
                                     Redactor redactor,
-                                    @Autowired(required = false) JdbcTemplate jdbcTemplate) {
+                                    @Autowired(required = false) JdbcTemplate jdbcTemplate,
+                                    ObjectProvider<SubProcessCompletionRegistry> subProcessRegistry,
+                                    @Autowired(required = false) SubPiInvocationRepository subPiInvocationRepository) {
         this.objectMapper = objectMapper;
         this.repository = repository;
         this.rowMapper = rowMapper;
         this.redactor = redactor;
         this.jdbcTemplate = jdbcTemplate;
+        this.subProcessRegistry = subProcessRegistry;
+        this.subPiInvocationRepository = subPiInvocationRepository;
     }
 
     @Override
@@ -69,7 +86,8 @@ public class RunDetailsCommandHandler implements DaemonCommandHandler {
         }
         String runId = payload.workflowExecutionId().trim();
         try {
-            List<SandboxLogEntity> entities = repository.findByWorkflowExecutionIdOrderByCdateAsc(runId);
+            List<SandboxLogEntity> entities = RunDetailsSupport.loadRunFamilyLogs(
+                    repository, runId, subProcessRegistry, subPiInvocationRepository);
             if (entities == null || entities.isEmpty()) {
                 RunDetailsSupport.Tombstone tombstone = RunDetailsSupport.tombstone(jdbcTemplate, runId);
                 if (tombstone != null) {

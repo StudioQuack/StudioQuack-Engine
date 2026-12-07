@@ -7,6 +7,8 @@ import com.studioquack.sqs.channel.command.DaemonCommand;
 import com.studioquack.sqs.channel.command.DaemonCommandHandler;
 import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
 import com.studioquack.sqs.engine.quota.NodeExecutionMeter;
+import com.studioquack.sqs.execution.store.SubPiInvocationRepository;
+import com.studioquack.sqs.runtime.SubProcessCompletionRegistry;
 import com.studioquack.sqs.sandbox.redactor.Redactor;
 import com.studioquack.sqs.status.log.SandboxLogEntity;
 import com.studioquack.sqs.status.log.SandboxLogRepository;
@@ -48,22 +50,35 @@ public class EngineLogsCommandHandler implements DaemonCommandHandler {
     private final SandboxLogRepository repository;
     private final ObjectProvider<NodeExecutionMeter> nodeExecutionMeter;
     private final Redactor redactor;
+    private final ObjectProvider<SubProcessCompletionRegistry> subProcessRegistry;
+    private final SubPiInvocationRepository subPiInvocationRepository;
 
     public EngineLogsCommandHandler(ObjectMapper objectMapper,
                                     SandboxLogRepository repository,
                                     ObjectProvider<NodeExecutionMeter> nodeExecutionMeter) {
-        this(objectMapper, repository, nodeExecutionMeter, null);
+        this(objectMapper, repository, nodeExecutionMeter, null, null, null);
+    }
+
+    public EngineLogsCommandHandler(ObjectMapper objectMapper,
+                                    SandboxLogRepository repository,
+                                    ObjectProvider<NodeExecutionMeter> nodeExecutionMeter,
+                                    Redactor redactor) {
+        this(objectMapper, repository, nodeExecutionMeter, redactor, null, null);
     }
 
     @Autowired
     public EngineLogsCommandHandler(ObjectMapper objectMapper,
                                     SandboxLogRepository repository,
                                     ObjectProvider<NodeExecutionMeter> nodeExecutionMeter,
-                                    @Autowired(required = false) Redactor redactor) {
+                                    @Autowired(required = false) Redactor redactor,
+                                    ObjectProvider<SubProcessCompletionRegistry> subProcessRegistry,
+                                    @Autowired(required = false) SubPiInvocationRepository subPiInvocationRepository) {
         this.objectMapper = objectMapper;
         this.repository = repository;
         this.nodeExecutionMeter = nodeExecutionMeter;
         this.redactor = redactor != null ? redactor : new Redactor();
+        this.subProcessRegistry = subProcessRegistry;
+        this.subPiInvocationRepository = subPiInvocationRepository;
     }
 
     @Override
@@ -133,12 +148,17 @@ public class EngineLogsCommandHandler implements DaemonCommandHandler {
                                                                           int limit,
                                                                           PageRequest page) {
         if (runId != null && since != null) {
-            List<SandboxLogRepository.EngineLogSummaryRow> proj =
-                    repository.findSummaryByRunAndAfter(runId, since, page);
+            List<String> family = RunDetailsSupport.expandRunFamily(
+                    runId, subProcessRegistry, subPiInvocationRepository);
+            List<SandboxLogRepository.EngineLogSummaryRow> proj = family.size() > 1
+                    ? repository.findSummaryByRunInAndAfter(family, since, page)
+                    : repository.findSummaryByRunAndAfter(runId, since, page);
             if (proj != null && !proj.isEmpty()) {
                 return proj;
             }
-            List<SandboxLogEntity> legacy = repository.findByWorkflowExecutionIdOrderByCdateAsc(runId);
+            List<SandboxLogEntity> legacy = family.size() > 1
+                    ? repository.findByWorkflowExecutionIdInOrderByCdateAsc(family)
+                    : repository.findByWorkflowExecutionIdOrderByCdateAsc(runId);
             if (legacy == null || legacy.isEmpty()) {
                 return List.of();
             }
@@ -149,11 +169,17 @@ public class EngineLogsCommandHandler implements DaemonCommandHandler {
                     .toList();
         }
         if (runId != null) {
-            List<SandboxLogRepository.EngineLogSummaryRow> proj = repository.findSummaryByRun(runId, page);
+            List<String> family = RunDetailsSupport.expandRunFamily(
+                    runId, subProcessRegistry, subPiInvocationRepository);
+            List<SandboxLogRepository.EngineLogSummaryRow> proj = family.size() > 1
+                    ? repository.findSummaryByRunIn(family, page)
+                    : repository.findSummaryByRun(runId, page);
             if (proj != null && !proj.isEmpty()) {
                 return proj;
             }
-            List<SandboxLogEntity> legacy = repository.findByWorkflowExecutionIdOrderByCdateAsc(runId);
+            List<SandboxLogEntity> legacy = family.size() > 1
+                    ? repository.findByWorkflowExecutionIdInOrderByCdateAsc(family)
+                    : repository.findByWorkflowExecutionIdOrderByCdateAsc(runId);
             if (legacy == null || legacy.isEmpty()) {
                 return List.of();
             }
