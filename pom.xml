@@ -54,7 +54,7 @@
         <tomcat.version>10.1.62</tomcat.version>
         <jackson-bom.version>2.21.9</jackson-bom.version>
         <logback.version>1.5.38</logback.version>
-        <log4j2.version>2.25.6</log4j2.version>
+        <log4j2.version>2.26.1</log4j2.version>
         <micrometer.version>1.15.12</micrometer.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     </properties>
