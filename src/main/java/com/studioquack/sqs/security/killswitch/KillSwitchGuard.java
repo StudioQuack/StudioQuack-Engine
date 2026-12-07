@@ -40,7 +40,7 @@ public class KillSwitchGuard {
     private static final int IV_BYTES = 12;
     private static final int TAG_BITS = 128;
     private static final Set<String> EMERGENCY = Set.of(
-            "status", "kill-switch-release", "uninstall", "reinstall");
+            "status", "kill-switch-engage", "kill-switch-release", "uninstall", "reinstall");
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final SecureRandom RANDOM = new SecureRandom();
 

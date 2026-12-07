@@ -87,15 +87,7 @@ public final class HybridTls {
             "rsa_pss_rsae_sha512",
             "rsa_pkcs1_sha256",
             "rsa_pkcs1_sha384",
-            "rsa_pkcs1_sha512",
-            "dsa_sha256",
-            "ecdsa_sha224",
-            "rsa_sha224",
-            "dsa_sha224",
-            "ecdsa_sha1",
-            "rsa_pkcs1_sha1",
-            "dsa_sha1",
-            "rsa_md5"
+            "rsa_pkcs1_sha512"
     };
 
     private static final String CLIENT_SIGNATURE_SCHEMES = "jdk.tls.client.SignatureSchemes";

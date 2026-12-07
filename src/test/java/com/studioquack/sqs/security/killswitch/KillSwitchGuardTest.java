@@ -109,6 +109,58 @@ class KillSwitchGuardTest {
         assertFalse(guard.isHalted());
     }
 
+    @Test
+    void registryRefusesWorkCommandsWhileKillSwitchIsActiveAndAllowsEmergencyCommands(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path tmp) {
+        KillSwitchGuard guard = new KillSwitchGuard(tmp, key(), new RecordingJobs(), ContainmentProbe.noop());
+        KillSwitchCommandHandlers factory = new KillSwitchCommandHandlers();
+        DaemonCommandHandler engage = factory.killSwitchEngageHandler(guard);
+        DaemonCommandHandler release = factory.killSwitchReleaseHandler(guard);
+        AtomicInteger runCount = new AtomicInteger();
+        DaemonCommandHandler startRun = new DaemonCommandHandler() {
+            @Override
+            public String type() {
+                return "start-run";
+            }
+
+            @Override
+            public DaemonCommandOutcome handle(DaemonCommand command) {
+                runCount.incrementAndGet();
+                return DaemonCommandOutcome.ok("started");
+            }
+        };
+        com.studioquack.sqs.channel.command.DaemonCommandRegistry registry =
+                new com.studioquack.sqs.channel.command.DaemonCommandRegistry(
+                        java.util.List.of(engage, release, startRun));
+        registry.setKillSwitchGuard(guard);
+
+        assertTrue(com.studioquack.sqs.channel.command.DaemonCommandRegistry.HEARTBEAT_EMERGENCY_TYPES
+                .contains("kill-switch-engage"));
+        assertTrue(com.studioquack.sqs.channel.command.DaemonCommandRegistry.HEARTBEAT_EMERGENCY_TYPES
+                .contains("kill-switch-release"));
+
+        var engagedRes = registry.dispatch(new DaemonCommand("ks-1", "kill-switch-engage", null,
+                "{\"mode\":\"HARD_STOP\",\"revision\":1,\"reason\":\"containment\"}"));
+        assertTrue(engagedRes.isPresent());
+        assertEquals("ok", engagedRes.get().status());
+
+        var blocked = registry.dispatch(new DaemonCommand("run-1", "start-run", null, "{}"));
+        assertTrue(blocked.isPresent());
+        assertEquals("failed", blocked.get().status());
+        assertTrue(blocked.get().error().contains(KillSwitchGuard.HALTED));
+        assertEquals(0, runCount.get());
+
+        var releasedRes = registry.dispatch(new DaemonCommand("ks-2", "kill-switch-release", null,
+                "{\"revision\":2}"));
+        assertTrue(releasedRes.isPresent());
+        assertEquals("ok", releasedRes.get().status());
+
+        var admitted = registry.dispatch(new DaemonCommand("run-2", "start-run", null, "{}"));
+        assertTrue(admitted.isPresent());
+        assertEquals("ok", admitted.get().status());
+        assertEquals(1, runCount.get());
+    }
+
     private static byte[] key() {
         byte[] key = new byte[32];
         for (int i = 0; i < key.length; i++) {

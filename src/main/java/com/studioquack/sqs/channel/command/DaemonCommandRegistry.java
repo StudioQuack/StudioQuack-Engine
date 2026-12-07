@@ -70,7 +70,8 @@ public class DaemonCommandRegistry {
      */
     public static final Set<String> HEARTBEAT_EMERGENCY_TYPES = Set.of(
             "restart", "status", "net-reconnect", "vm-reset",
-            "update-daemon", "update-preview");
+            "update-daemon", "update-preview",
+            "kill-switch-engage", "kill-switch-release");
 
     /**
      * Read-only reverse log-pull commands permitted over HMAC-signed HTTPS heartbeat fallback when the WireGuard
@@ -86,7 +87,8 @@ public class DaemonCommandRegistry {
      * run on the dispatcher's dedicated emergency pool instead of the serial lane.
      */
     public static final Set<String> IMMEDIATE_LANE_TYPES = Set.of(
-            "restart", "net-reconnect", "vm-reset", "update-daemon", "update-preview");
+            "restart", "net-reconnect", "vm-reset", "update-daemon", "update-preview",
+            "kill-switch-engage", "kill-switch-release");
 
     /**
      * Webhook ingress commands routed onto their own bounded virtual-thread lane so webhook floods can neither
@@ -261,6 +263,14 @@ public class DaemonCommandRegistry {
                 handlers.size(), handlers.keySet(), emergencyOnlyHeartbeat);
     }
 
+    /** Optional kill-switch guard enforcing active halt state across dispatched commands. */
+    private volatile com.studioquack.sqs.security.killswitch.KillSwitchGuard killSwitchGuard;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setKillSwitchGuard(com.studioquack.sqs.security.killswitch.KillSwitchGuard killSwitchGuard) {
+        this.killSwitchGuard = killSwitchGuard;
+    }
+
     /**
      * True when a handler is registered for {@code type}.
      */
@@ -322,6 +332,14 @@ public class DaemonCommandRegistry {
             return Optional.of(unwrap.refusal());
         }
         DaemonCommand effectiveCommand = unwrap.command();
+
+        // Refuse non-emergency commands while a kill switch is active.
+        com.studioquack.sqs.security.killswitch.KillSwitchGuard ks = this.killSwitchGuard;
+        if (ks != null && !ks.isCommandAdmitted(effectiveCommand.type())) {
+            return Optional.of(DaemonCommandResult.of(effectiveCommand,
+                    DaemonCommandOutcome.failed(com.studioquack.sqs.security.killswitch.KillSwitchGuard.HALTED
+                            + ": command '" + effectiveCommand.type() + "' refused while kill switch is active")));
+        }
 
         // : the heartbeat lane is emergency-only; refuse before claim so the overlay
         // redelivery of the same commandId can still run it. Read-only log-pull commands and

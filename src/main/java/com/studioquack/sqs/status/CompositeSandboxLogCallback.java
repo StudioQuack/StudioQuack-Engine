@@ -120,7 +120,8 @@ public class CompositeSandboxLogCallback implements SandboxLogCallback {
         try {
             return runLogModeRegistry != null && runLogModeRegistry.isMetadataOnly(workflowExecutionId);
         } catch (RuntimeException e) {
-            return false;
+            // Fail closed to metadata-only if run-log-mode lookup fails.
+            return true;
         }
     }
 
