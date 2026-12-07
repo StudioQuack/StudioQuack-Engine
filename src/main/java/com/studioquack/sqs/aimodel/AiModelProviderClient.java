@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
@@ -58,6 +60,25 @@ public class AiModelProviderClient {
         this.holder = holder;
         this.loadState = loadState;
         this.capabilityState = capabilityState;
+    }
+
+    /** Reconciles a boot-restored provider off the startup thread. */
+    @EventListener(ApplicationReadyEvent.class)
+    void reconcileRestoredProviderOnReady() {
+        AiModelProviderConfig config = holder.current();
+        if (config == null || !config.configured()) {
+            return;
+        }
+        Thread t = new Thread(() -> {
+            try {
+                refreshCapability();
+                reconcileLoadedModels(holder.current());
+            } catch (Exception ex) {
+                log.debug("ai-model: startup reconcile skipped: {}", ex.toString());
+            }
+        }, "sqs-ai-model-reconcile");
+        t.setDaemon(true);
+        t.start();
     }
 
     /**

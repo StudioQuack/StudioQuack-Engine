@@ -9,13 +9,16 @@ import com.studioquack.sqs.channel.ChannelHttpClients;
 import com.studioquack.sqs.channel.ChannelKemIkm;
 import com.studioquack.sqs.channel.config.HttpsEndpointPolicy;
 import com.studioquack.sqs.channel.config.SqsChannelProperties;
+import com.studioquack.sqs.engine.update.DaemonUpdateService;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
+import java.io.InputStream;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -49,6 +52,7 @@ public class HardwareAttestationReporter {
     private volatile boolean attestedOnce;
     private volatile String cachedJarSha512;
 
+    @Autowired
     public HardwareAttestationReporter(SqsChannelProperties props,
                                        @Value("${sqs.backend.base-url:}") String backendBaseUrl,
                                        ChannelHttpClients httpClients,
@@ -176,12 +180,19 @@ public class HardwareAttestationReporter {
         }
         String computed = "dev";
         try {
-            var source = HardwareAttestationReporter.class.getProtectionDomain().getCodeSource();
-            if (source != null && source.getLocation() != null) {
-                Path path = Path.of(source.getLocation().toURI());
-                if (Files.isRegularFile(path)) {
-                    computed = HwBinding.hex(MessageDigest.getInstance("SHA-512").digest(Files.readAllBytes(path)));
+            Path path = DaemonUpdateService.runningJar();
+            if (Files.isRegularFile(path)) {
+                MessageDigest digest = MessageDigest.getInstance("SHA-512");
+                try (InputStream in = Files.newInputStream(path)) {
+                    byte[] buf = new byte[64 * 1024];
+                    int n;
+                    while ((n = in.read(buf)) >= 0) {
+                        if (n > 0) {
+                            digest.update(buf, 0, n);
+                        }
+                    }
                 }
+                computed = HwBinding.hex(digest.digest());
             }
         } catch (Exception ex) {
             computed = "dev";
