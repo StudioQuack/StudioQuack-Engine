@@ -2,9 +2,13 @@ package com.studioquack.sqs.engine.delegate;
 
 import com.studioquack.common.dto.flow.InOutValueDto;
 import com.studioquack.common.dto.flow.ProcessContextRef;
+import com.studioquack.sqs.command.store.DeployedArtifactStore;
 import com.studioquack.sqs.engine.SqsEngine;
+import com.studioquack.sqs.engine.WorkflowGraph;
+import com.studioquack.sqs.engine.expression.ExpressionResolver;
 import com.studioquack.sqs.engine.runtime.EngineVariableNames;
 import com.studioquack.sqs.engine.strategy.helper.ActivitiMessageReceiverConfigurator;
+import com.studioquack.sqs.execution.context.ExecutionContext;
 import com.studioquack.sqs.execution.store.ExecutionContextStore;
 import lombok.extern.slf4j.Slf4j;
 import org.activiti.bpmn.model.Activity;
@@ -22,8 +26,10 @@ import org.activiti.bpmn.model.Process;
 import org.activiti.bpmn.model.SequenceFlow;
 import org.activiti.engine.delegate.DelegateExecution;
 import org.activiti.engine.delegate.ExecutionListener;
+import org.activiti.engine.repository.ProcessDefinition;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
@@ -54,8 +60,10 @@ import java.util.Map;
  *
  * <p><b>Resolution precedence</b> (mirrors the sender side): runtime INPUT-port override (a
  * DuckTape-mapped row on this node's {@code subscription} port carrying a {@code correlationKey}
- * field) → literal {@code correlationKey} config → {@code businessKeyExpression} minimal
- * {@code ${varName}} lookup against the receiver execution. All blank → no pin; the default
+ * field) → {@code correlationKey} config → {@code businessKeyExpression}. A context expression
+ * ({@code $(…)}, bare {@code @…}, {@code Workflow_Globals.}, {@code Project_Globals.}) resolves
+ * through {@link ExpressionResolver} to a scalar routing token; anything else uses the minimal
+ * {@code ${varName}} lookup. All blank → no pin; the default
  * businessKey correlation then applies unchanged. The mapped value wins over the panel: a mapping
  * is a deliberate per-wire authoring act, the panel value is the default.
  *
@@ -88,13 +96,31 @@ public class MessageReceiverCorrelationListener implements ExecutionListener {
     /** Field inside the mapped {@code subscription} payload carrying the correlation key. */
     private static final String FIELD_CORRELATION_KEY = "correlationKey";
 
+    /** Refuse a correlation token longer than this. */
+    private static final int MAX_CORRELATION_KEY_LENGTH = 256;
+
     private final ObjectProvider<SqsEngine> sqsEngineProvider;
     private final ObjectProvider<ExecutionContextStore> executionContextStoreProvider;
+    private final ObjectProvider<ExpressionResolver> expressionResolverProvider;
+    private final ObjectProvider<DeployedArtifactStore> deployedArtifactStoreProvider;
 
+    /**
+     * Slice-test overload. Context expressions fail closed when the resolver provider is absent.
+     */
     public MessageReceiverCorrelationListener(ObjectProvider<SqsEngine> sqsEngineProvider,
                                               ObjectProvider<ExecutionContextStore> executionContextStoreProvider) {
+        this(sqsEngineProvider, executionContextStoreProvider, null, null);
+    }
+
+    @Autowired
+    public MessageReceiverCorrelationListener(ObjectProvider<SqsEngine> sqsEngineProvider,
+                                              ObjectProvider<ExecutionContextStore> executionContextStoreProvider,
+                                              ObjectProvider<ExpressionResolver> expressionResolverProvider,
+                                              ObjectProvider<DeployedArtifactStore> deployedArtifactStoreProvider) {
         this.sqsEngineProvider = sqsEngineProvider;
         this.executionContextStoreProvider = executionContextStoreProvider;
+        this.expressionResolverProvider = expressionResolverProvider;
+        this.deployedArtifactStoreProvider = deployedArtifactStoreProvider;
     }
 
     @Override
@@ -213,8 +239,8 @@ public class MessageReceiverCorrelationListener implements ExecutionListener {
      *
      * <p>Unlike the catch-node branch there is no runtime INPUT-port override lane: the
      * {@code subscription} port convention belongs to the catch node's template, a boundary
-     * host (user task / call activity) has no such port. The authored key (literal or
-     * {@code ${varName}}) is the only source.
+     * host (receive task, user task, or call activity) has no such port. The authored key
+     * (literal, {@code ${varName}}, or a context expression) is the only source.
      */
     private void pinBoundaryCorrelationKeys(BpmnModel model, DelegateExecution execution,
                                             Activity host) {
@@ -283,22 +309,188 @@ public class MessageReceiverCorrelationListener implements ExecutionListener {
     }
 
     /**
-     * Resolves the effective correlation key. Precedence mirrors the sender side: runtime
-     * INPUT-port override → literal {@code correlationKey} config → {@code businessKeyExpression}
-     * minimal {@code ${varName}} lookup. Blank overall ⇒ {@code null} (no pin).
+     * Resolves the effective correlation key. Precedence: runtime INPUT-port override, then
+     * {@code correlationKey}, then {@code businessKeyExpression}. Blank overall ⇒ {@code null}.
      */
-    private static String resolveCorrelationKey(ReceiverConfig cfg, DelegateExecution execution,
-                                                 String runtimeOverride) {
+    private String resolveCorrelationKey(ReceiverConfig cfg, DelegateExecution execution,
+                                         String runtimeOverride) {
         if (StringUtils.isNotBlank(runtimeOverride)) {
             return runtimeOverride;
         }
         if (StringUtils.isNotBlank(cfg.correlationKey)) {
-            return evaluateJuel(cfg.correlationKey, execution);
+            return evaluateCorrelationExpression(cfg.correlationKey, execution);
         }
         if (StringUtils.isNotBlank(cfg.businessKeyExpression)) {
-            return evaluateJuel(cfg.businessKeyExpression, execution);
+            return evaluateCorrelationExpression(cfg.businessKeyExpression, execution);
         }
         return null;
+    }
+
+    /**
+     * Context expressions resolve to a scalar token. A missing resolver or a non-scalar result
+     * fails closed and returns {@code null} — the raw expression is never pinned.
+     */
+    private String evaluateCorrelationExpression(String expr, DelegateExecution execution) {
+        if (expr == null) {
+            return null;
+        }
+        String trimmed = expr.trim();
+        if (StringUtils.isBlank(trimmed)) {
+            return null;
+        }
+        if (!isContextExpression(trimmed)) {
+            return evaluateJuel(trimmed, execution);
+        }
+        ExpressionResolver resolver = expressionResolverProvider == null
+                ? null : expressionResolverProvider.getIfAvailable();
+        if (resolver == null) {
+            // Refuse the raw $(...) / @... literal when nothing can resolve it.
+            log.warn("messageReceiverCorrelationListener: correlation expression refused (resolver unavailable)");
+            return null;
+        }
+        try {
+            ExecutionContext ctx = contextForCorrelation(execution);
+            Object resolved = resolver.resolveValue(trimmed, ctx);
+            return validateScalarCorrelationKey(resolved);
+        } catch (RuntimeException ex) {
+            log.warn("messageReceiverCorrelationListener: correlation expression refused ({})",
+                    ex.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    /** True for {@code $(…)}, bare {@code @…}, and the two global bare-ref prefixes. */
+    private static boolean isContextExpression(String trimmed) {
+        return trimmed.contains("$(")
+                || trimmed.startsWith("@")
+                || trimmed.startsWith("Workflow_Globals.")
+                || trimmed.startsWith("Project_Globals.");
+    }
+
+    /**
+     * Accepts only a trimmed scalar. Rejects null, collections, over-long text, and control
+     * characters without logging the value.
+     */
+    private static String validateScalarCorrelationKey(Object resolved) {
+        if (!(resolved instanceof CharSequence)
+                && !(resolved instanceof Number)
+                && !(resolved instanceof Boolean)) {
+            log.warn("messageReceiverCorrelationListener: correlation key rejected (non-scalar)");
+            return null;
+        }
+        String value = resolved.toString().trim();
+        if (value.isEmpty() || value.length() > MAX_CORRELATION_KEY_LENGTH || hasControlChar(value)) {
+            log.warn("messageReceiverCorrelationListener: correlation key rejected (blank, length, or control character)");
+            return null;
+        }
+        return value;
+    }
+
+    private static boolean hasControlChar(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < 0x20 || c == 0x7F) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Loads the run's sealed context, or a minimal one keyed by the business key. An empty graph
+     * is filled from the deployed artifact so {@code $(@…)} / {@code $(wf.…)} can resolve.
+     */
+    private ExecutionContext contextForCorrelation(DelegateExecution execution) {
+        String businessKey = execution.getProcessInstanceBusinessKey();
+        ExecutionContextStore contextStore = executionContextStoreProvider == null
+                ? null : executionContextStoreProvider.getIfAvailable();
+        ExecutionContext ctx = null;
+        if (contextStore != null) {
+            ProcessContextRef ref = readStudioquackRef(execution);
+            if (ref != null) {
+                ctx = contextStore.loadByRef(ref).orElse(null);
+            }
+            if (ctx == null && StringUtils.isNotBlank(businessKey)) {
+                ctx = contextStore.seedRefOf(businessKey).flatMap(contextStore::loadByRef).orElse(null);
+            }
+        }
+        if (ctx == null) {
+            ctx = new ExecutionContext();
+            ctx.setWorkflowExecutionId(businessKey);
+        } else if (StringUtils.isBlank(ctx.getWorkflowExecutionId())) {
+            ctx.setWorkflowExecutionId(businessKey);
+        }
+        hydrateFromDeployStore(ctx, execution);
+        return ctx;
+    }
+
+    /** Reads {@code studioquackRef} as a typed ref or a map of the same fields. */
+    private static ProcessContextRef readStudioquackRef(DelegateExecution execution) {
+        Object refVar = execution.getVariable(EngineVariableNames.STUDIOQUACK_REF);
+        if (refVar instanceof ProcessContextRef ref) {
+            return ref;
+        }
+        if (refVar instanceof Map<?, ?> map) {
+            ProcessContextRef ref = new ProcessContextRef();
+            ref.setExecutionId(stringVal(map.get("executionId")));
+            ref.setWorkflowExecutionId(stringVal(map.get("workflowExecutionId")));
+            ref.setCurrentNodeRefId(stringVal(map.get("currentNodeRefId")));
+            ref.setEnvId(stringVal(map.get("envId")));
+            Object schema = map.get("schemaVersion");
+            if (schema instanceof Number number) {
+                ref.setSchemaVersion(number.intValue());
+            }
+            return ref;
+        }
+        return null;
+    }
+
+    private static String stringVal(Object value) {
+        return value == null ? null : value.toString();
+    }
+
+    /** Fills nodes, edges, and missing variable scopes from the deploy row for this definition. */
+    private void hydrateFromDeployStore(ExecutionContext ctx, DelegateExecution execution) {
+        boolean missingNodes = ctx.getNodes() == null || ctx.getNodes().isEmpty();
+        boolean missingGlobals = ctx.getWorkflowVariables() == null || ctx.getWorkflowVariables().isEmpty();
+        boolean missingProject = ctx.getProjectVariables() == null || ctx.getProjectVariables().isEmpty();
+        if (!missingNodes && !missingGlobals && !missingProject) {
+            return;
+        }
+        if (deployedArtifactStoreProvider == null || sqsEngineProvider == null) {
+            return;
+        }
+        DeployedArtifactStore artifactStore = deployedArtifactStoreProvider.getIfAvailable();
+        SqsEngine engine = sqsEngineProvider.getIfAvailable();
+        if (artifactStore == null || engine == null || StringUtils.isBlank(execution.getProcessDefinitionId())) {
+            return;
+        }
+        ProcessDefinition def = engine.findProcessDefinition(execution.getProcessDefinitionId());
+        if (def == null || StringUtils.isBlank(def.getKey())) {
+            return;
+        }
+        String workflowId = WorkflowGraph.workflowIdOf(def.getKey());
+        if (workflowId == null) {
+            return;
+        }
+        String artifactKey = workflowId + WorkflowGraph.namespaceSuffixOf(def.getKey());
+        if (missingNodes) {
+            artifactStore.loadDeployedGraph(artifactKey).ifPresent(graph -> {
+                ctx.setNodes(graph.nodes());
+                ctx.setEdges(graph.edges());
+            });
+        }
+        if (!missingGlobals && !missingProject) {
+            return;
+        }
+        artifactStore.loadDeployVariables(artifactKey).ifPresent(scopes -> {
+            if (missingGlobals && scopes.globalParams() != null && !scopes.globalParams().isEmpty()) {
+                ctx.setWorkflowVariables(scopes.globalParams());
+            }
+            if (missingProject && scopes.projectVariables() != null && !scopes.projectVariables().isEmpty()) {
+                ctx.setProjectVariables(scopes.projectVariables());
+            }
+        });
     }
 
     /**
