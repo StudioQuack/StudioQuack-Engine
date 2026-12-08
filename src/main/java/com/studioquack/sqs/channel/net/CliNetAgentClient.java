@@ -35,6 +35,10 @@ public final class CliNetAgentClient implements NetAgentClient {
     private static final Duration UP_TIMEOUT = Duration.ofSeconds(75);
     private static final Duration STATUS_TIMEOUT = Duration.ofSeconds(8);
     private static final Duration SHORT_TIMEOUT = Duration.ofSeconds(10);
+    /** Status polls after an omitted tailnet-lock check exits 1. */
+    static final int OMITTED_LOCK_STATUS_ATTEMPTS = 6;
+    /** Pause between those polls. Zero skips the wait. */
+    Duration omittedLockStatusPause = Duration.ofMillis(500);
     /**
      * {@code status --json} grows ~1.5 KB per mesh peer; the cap bounds a runaway CLI, not a real mesh.
      */
@@ -163,14 +167,10 @@ public final class CliNetAgentClient implements NetAgentClient {
             argv.add("--timeout=60s");
             CliRunner.Result r = exec(argv, UP_TIMEOUT);
             if (r.exitCode() != 0 && tailnetLockRejected(r.stderr())) {
-                // A previous environment's lock rejects the first login. Drop it and retry once.
-                log.warn("channel/net: sq-net up rejected by tailnet lock; logging out and retrying once");
-                try {
-                    exec(cmd("logout"), SHORT_TIMEOUT);
-                } catch (Exception ex) {
-                    log.warn("channel/net: sq-net logout before retry failed ({})", ex.toString());
+                // Keep the registered session when only the omitted tailnet-lock check failed.
+                if (runningDespiteOmittedTailnetLock()) {
+                    return;
                 }
-                r = exec(argv, UP_TIMEOUT);
             }
             if (r.exitCode() != 0) {
                 throw new IllegalStateException("sq-net up failed (exit " + r.exitCode() + "): "
@@ -188,12 +188,49 @@ public final class CliNetAgentClient implements NetAgentClient {
     }
 
     /**
-     * {@code --unattended} is a Windows-only flag of {@code sq-net up}.
+     * True when {@code status} reports {@code Running} and an overlay IP after the omitted
+     * tailnet-lock check. Does not log the agent out.
      */
+    private boolean runningDespiteOmittedTailnetLock() {
+        for (int attempt = 1; attempt <= OMITTED_LOCK_STATUS_ATTEMPTS; attempt++) {
+            if (attempt > 1 && !pause(omittedLockStatusPause)) {
+                break;
+            }
+            try {
+                NetAgentStatus st = status();
+                if (st.running() && st.primaryIp().isPresent()) {
+                    log.info("channel/net: sq-net up reached Running (ip={}) despite omitted tailnet-lock check",
+                            st.primaryIp().get());
+                    return true;
+                }
+            } catch (Exception ex) {
+                log.debug("channel/net: status after omitted tailnet-lock check ({})", ex.toString());
+            }
+        }
+        return false;
+    }
+
+    /** {@code false} when the wait is interrupted. A zero pause returns immediately. */
+    private static boolean pause(Duration d) {
+        if (d == null || d.isZero() || d.isNegative()) {
+            return true;
+        }
+        try {
+            Thread.sleep(d.toMillis());
+            return true;
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
     private static boolean tailnetLockRejected(String stderr) {
         return stderr != null && stderr.toLowerCase(Locale.ROOT).contains("tailnet lock");
     }
 
+    /**
+     * {@code --unattended} is a Windows-only flag of {@code sq-net up}.
+     */
     static boolean needsUnattended(String osName) {
         return osName != null && osName.toLowerCase(java.util.Locale.ROOT).startsWith("windows");
     }

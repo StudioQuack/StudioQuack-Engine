@@ -6,6 +6,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.nio.file.attribute.AclEntry;
 import java.nio.file.attribute.AclEntryType;
 import java.nio.file.attribute.AclFileAttributeView;
@@ -16,6 +17,7 @@ import java.util.Locale;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -256,9 +258,46 @@ class CliNetAgentClientTest {
     }
 
     @Test
-    void up_retriesOnceAfterTailnetLock(@TempDir Path dir) throws Exception {
+    void up_acceptsRunningAgentWhenTailnetLockCheckIsOmitted(@TempDir Path dir) throws Exception {
         Path log = dir.resolve("argv.log");
-        Path flag = dir.resolve("logged-out");
+        Path cli = writeTailnetLockCli(dir, log, STATUS_JSON);
+        CliNetAgentClient client = clientWithoutPollSleep(cli);
+
+        client.up("https://hs.example/control", AUTH_KEY, "env-abc");
+
+        String recorded = Files.readString(log);
+        assertEquals(1, countArgv(recorded, "up"), recorded);
+        assertEquals(0, countArgv(recorded, "logout"), recorded);
+        assertEquals(1, countArgv(recorded, "status"), recorded);
+    }
+
+    @Test
+    void up_throwsWhenTailnetLockCheckFailsAndAgentIsNotRunning(@TempDir Path dir) throws Exception {
+        Path log = dir.resolve("argv.log");
+        String needsLogin = """
+                {"BackendState":"NeedsLogin","Self":{"TailscaleIPs":[]}}
+                """;
+        Path cli = writeTailnetLockCli(dir, log, needsLogin);
+        CliNetAgentClient client = clientWithoutPollSleep(cli);
+
+        IllegalStateException ex = assertThrows(IllegalStateException.class,
+                () -> client.up("https://hs.example/control", AUTH_KEY, "env-abc"));
+        assertTrue(ex.getMessage().contains("exit 1"), ex.getMessage());
+
+        String recorded = Files.readString(log);
+        assertEquals(1, countArgv(recorded, "up"), recorded);
+        assertEquals(0, countArgv(recorded, "logout"), recorded);
+        assertEquals(CliNetAgentClient.OMITTED_LOCK_STATUS_ATTEMPTS, countArgv(recorded, "status"), recorded);
+    }
+
+    private static CliNetAgentClient clientWithoutPollSleep(Path cli) {
+        CliNetAgentClient client = new CliNetAgentClient(cli.toString(), "sqnet0", new ObjectMapper());
+        client.omittedLockStatusPause = Duration.ZERO;
+        return client;
+    }
+
+    /** Fake {@code sq-net}: {@code up} exits 1 on the omitted tailnet-lock stub; {@code status} prints JSON. */
+    private static Path writeTailnetLockCli(Path dir, Path argvLog, String statusJson) throws Exception {
         Path cli = dir.resolve("sq-net");
         String script = """
                 #!/bin/sh
@@ -267,14 +306,13 @@ class CliNetAgentClientTest {
                 cmd="$1"
                 case "$1" in --socket=*) shift; cmd="$1" ;; esac
                 case "$cmd" in
-                  logout)
-                    touch '__LOGOUT_FLAG__'
+                  status)
+                    cat <<'JSON'
+                __STATUS_JSON__
+                JSON
                     exit 0
                     ;;
                   up)
-                    if [ -f '__LOGOUT_FLAG__' ]; then
-                      exit 0
-                    fi
                     echo 'tailnet lock is not supported by this binary' >&2
                     exit 1
                     ;;
@@ -282,19 +320,26 @@ class CliNetAgentClientTest {
                     exit 0
                     ;;
                 esac
-                """.replace("__ARGV_LOG__", log.toAbsolutePath().toString())
-                .replace("__LOGOUT_FLAG__", flag.toAbsolutePath().toString());
+                """.replace("__ARGV_LOG__", argvLog.toAbsolutePath().toString())
+                .replace("__STATUS_JSON__", statusJson.strip());
         Files.writeString(cli, script);
         makeExecutable(cli);
-        CliNetAgentClient client = new CliNetAgentClient(cli.toString(), "sqnet0", new ObjectMapper());
+        return cli;
+    }
 
-        client.up("https://hs.example/control", AUTH_KEY, "env-abc");
-
-        String recorded = Files.readString(log);
-        int firstUp = recorded.indexOf("\nup\n");
-        int logout = recorded.indexOf("\nlogout\n");
-        int secondUp = recorded.indexOf("\nup\n", firstUp + 1);
-        assertTrue(firstUp >= 0 && logout > firstUp && secondUp > logout, recorded);
+    private static int countArgv(String recorded, String command) {
+        String needle = "\n" + command + "\n";
+        int count = 0;
+        int from = 0;
+        while (from < recorded.length()) {
+            int at = recorded.indexOf(needle, from);
+            if (at < 0) {
+                return count;
+            }
+            count++;
+            from = at + needle.length();
+        }
+        return count;
     }
 
     /** Writes an executable stand-in for {@code sq-net} that logs argv and prints status JSON. */
