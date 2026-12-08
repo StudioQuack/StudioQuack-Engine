@@ -27,8 +27,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -115,6 +118,57 @@ class BuildOciImageCommandHandlerTest {
         assertFalse(outcome.succeeded());
         assertTrue(outcome.error().contains("build context missing"));
         verify(service, never()).submit(any(BuildRequest.class));
+    }
+
+    @Test
+    void missingContextReportsTerminalFailedProgress() {
+        String buildId = "missing-id";
+        String ref = "sq-local/x:1";
+        OciBuildContextStore store = new OciBuildContextStore(tempDir.toString());
+        executor = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "oci-build-test-missing");
+            t.setDaemon(true);
+            return t;
+        });
+        OciImageBuildProgressReporter progress = mock(OciImageBuildProgressReporter.class);
+        OciImageDigestReporter digest = mock(OciImageDigestReporter.class);
+        OciImageBuildService service = spy(new OciImageBuildService(
+                new FakeOciCli(), store, progress, digest, executor,
+                (argv, wall, sink) -> {
+                    throw new AssertionError("submit must not run when the build context is missing");
+                }));
+        BuildOciImageCommandHandler handler =
+                new BuildOciImageCommandHandler(mapper, store, service);
+
+        DaemonCommandOutcome outcome = handler.handle(cmd(
+                "{\"envId\":\"env-1\",\"buildId\":\"" + buildId + "\",\"ref\":\"" + ref + "\"}"));
+
+        assertFalse(outcome.succeeded());
+        assertTrue(outcome.error().contains("build context missing"));
+        String detail = "build-oci-image: build context missing for buildId=" + buildId;
+        verify(service, never()).submit(any(BuildRequest.class));
+        verify(progress).report(eq("env-1"), eq(buildId), eq(ref), eq("FAILED"), eq(detail), eq(detail));
+        verify(digest).report(eq("env-1"), eq(ref), isNull(), eq("FAILED"), eq(detail), eq(buildId));
+    }
+
+    @Test
+    void submitThrowReportsTerminalFailedProgress() {
+        OciBuildContextStore store = mock(OciBuildContextStore.class);
+        when(store.contextExists(any())).thenReturn(true);
+        OciImageBuildService service = mock(OciImageBuildService.class);
+        org.mockito.Mockito.doThrow(new IllegalStateException("executor down"))
+                .when(service).submit(any(BuildRequest.class));
+        BuildOciImageCommandHandler handler =
+                new BuildOciImageCommandHandler(mapper, store, service);
+
+        DaemonCommandOutcome outcome = handler.handle(cmd(
+                "{\"envId\":\"env-1\",\"buildId\":\"b1\",\"ref\":\"sq-local/x:1\"}"));
+
+        assertFalse(outcome.succeeded());
+        assertTrue(outcome.error().contains("executor down"));
+        verify(service).reportTerminalFailure(
+                eq("env-1"), eq("b1"), eq("sq-local/x:1"),
+                org.mockito.ArgumentMatchers.contains("executor down"));
     }
 
     @Test

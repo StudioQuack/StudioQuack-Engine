@@ -22,8 +22,8 @@ import org.springframework.stereotype.Component;
  * Handles BE-pushed {@code build-oci-image}: validate + accept immediately, then
  * {@link OciImageBuildService#submit} runs {@code podman build} asynchronously. Wire contract: payload:
  * {envId, buildId, ref, displayName?, wallClockSeconds?} result: {accepted:true, buildId, ref} — NEVER waits
- * for the build Missing staged context fails the command outcome without submitting (: command channel must
- * not be held open for the build).
+ * for the build. Missing staged context fails the command outcome and reports terminal FAILED
+ * without submitting (the command channel must not be held open for the build).
  */
 @Slf4j
 @Component
@@ -93,8 +93,10 @@ public class BuildOciImageCommandHandler implements DaemonCommandHandler {
         }
         // Refuse before submit when the staged context is gone — do not queue a doomed build.
         if (!contextStore.contextExists(buildId)) {
-            return DaemonCommandOutcome.failed(
-                    "build-oci-image: build context missing for buildId=" + buildId);
+            String error = "build-oci-image: build context missing for buildId=" + buildId;
+            // A failed command outcome alone leaves the image row BUILDING.
+            reportRejectedBuild(envId, buildId, ref, error);
+            return DaemonCommandOutcome.failed(error);
         }
         int wall = payload.hasNonNull("wallClockSeconds")
                 ? payload.get("wallClockSeconds").asInt(OciImageBuildService.DEFAULT_WALL_CLOCK_SECONDS)
@@ -112,7 +114,20 @@ public class BuildOciImageCommandHandler implements DaemonCommandHandler {
             return DaemonCommandOutcome.ok(objectMapper.writeValueAsString(out));
         } catch (Exception ex) {
             log.warn("build-oci-image.failed buildId={} ref={}: {}", buildId, ref, ex.toString());
-            return DaemonCommandOutcome.failed("build-oci-image failed: " + message(ex));
+            String error = "build-oci-image failed: " + message(ex);
+            // A failed command outcome alone leaves the image row BUILDING.
+            reportRejectedBuild(envId, buildId, ref, error);
+            return DaemonCommandOutcome.failed(error);
+        }
+    }
+
+    /** Posts terminal FAILED for a rejected build. Never throws. */
+    private void reportRejectedBuild(String envId, String buildId, String ref, String error) {
+        try {
+            buildService.reportTerminalFailure(envId, buildId, ref, error);
+        } catch (Exception ex) {
+            log.warn("build-oci-image terminal failure report skipped buildId={}: {}",
+                    buildId, ex.toString());
         }
     }
 

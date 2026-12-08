@@ -772,6 +772,26 @@ public class OciImageBuildService {
         return id == null ? "" : id.substring(0, Math.min(12, id.length()));
     }
 
+    /** Reports terminal FAILED, with the error text as the build log, and never throws. */
+    public void reportTerminalFailure(String envId, String buildId, String ref, String error) {
+        String detail = boundError(error);
+        try {
+            if (digestReporter != null) {
+                // A progress log alone leaves the image row BUILDING.
+                digestReporter.report(envId, ref, null, "FAILED", detail, buildId);
+            }
+        } catch (Exception ex) {
+            log.warn("oci-build terminal status report skipped buildId={}: {}", buildId, ex.toString());
+        }
+        try {
+            if (progress != null) {
+                progress.report(envId, buildId, ref, "FAILED", detail, detail);
+            }
+        } catch (Exception ex) {
+            log.warn("oci-build terminal progress report skipped buildId={}: {}", buildId, ex.toString());
+        }
+    }
+
     private void reportFailed(String envId, String buildId, String ref, String error) {
         digestReporter.report(envId, ref, null, "FAILED", boundError(error), buildId);
     }
