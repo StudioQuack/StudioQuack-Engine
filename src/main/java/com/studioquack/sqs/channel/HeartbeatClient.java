@@ -241,6 +241,7 @@ public class HeartbeatClient {
         res.put("diskGuard", com.studioquack.sqs.maintenance.DiskFullGuard.snapshot());
         long nodeDelta = nodeExecutionMeter == null ? 0L : nodeExecutionMeter.drainDelta();
         res.put(com.studioquack.sqs.engine.quota.NodeExecutionMeter.RESOURCE_DELTA_KEY, nodeDelta);
+        res.put("probeQuotaExempt", Boolean.TRUE);
         if (netTelemetry != null) {
             res.put("net", netTelemetry.snapshot());
         }

@@ -20,25 +20,30 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Supplier;
 
 /**
- * Deletes finished-run logs for one workflow once that workflow's retention window has elapsed.
- * A run still open in the engine, a live execution, a pending dispatch, or a pending sub-process stays.
+ * Deletes finished-run logs for each workflow once that workflow's retention window (clamped to the
+ * engine's maximum retention ceiling when finite) has elapsed. On engines with a finite ceiling,
+ * finished runs belonging to unregistered, undeployed, or ephemeral workflows are also purged once
+ * older than the ceiling. Live or parked runs are never deleted.
  */
 @Slf4j
 @Component
 public class WorkflowRetentionPurge {
 
     static final int DELETE_BATCH = 500;
+    private static final int ORPHAN_HISTORY_LIMIT = 2_000;
 
     private final ExecutionHistoryRetentionRepository retentionRepository;
     private final SqsEngine sqsEngine;
     private final int defaultRetentionDays;
     private final boolean engineDefaultUnlimited;
+    private final int maxRetentionDays;
 
     @Autowired(required = false)
     private DeployedDefinitionRepository deployedDefinitionRepository;
@@ -75,27 +80,49 @@ public class WorkflowRetentionPurge {
 
     public WorkflowRetentionPurge(ExecutionHistoryRetentionRepository retentionRepository,
                                   SqsEngine sqsEngine,
+                                  int defaultRetentionDays,
+                                  boolean engineDefaultUnlimited) {
+        this(retentionRepository, sqsEngine, defaultRetentionDays, engineDefaultUnlimited,
+                engineDefaultUnlimited ? -1 : defaultRetentionDays);
+    }
+
+    @Autowired
+    public WorkflowRetentionPurge(ExecutionHistoryRetentionRepository retentionRepository,
+                                  SqsEngine sqsEngine,
                                   @Value("${sqs.log-retention.default-days:30}") int defaultRetentionDays,
-                                  @Value("${sqs.log-retention.engine-default-unlimited:false}") boolean engineDefaultUnlimited) {
+                                  @Value("${sqs.log-retention.engine-default-unlimited:false}") boolean engineDefaultUnlimited,
+                                  @Value("${sqs.log-retention.max-days:30}") int maxRetentionDays) {
         this.retentionRepository = retentionRepository;
         this.sqsEngine = sqsEngine;
         this.defaultRetentionDays = defaultRetentionDays;
         this.engineDefaultUnlimited = engineDefaultUnlimited;
+        this.maxRetentionDays = maxRetentionDays;
     }
 
     public int sweep() {
-        if (deployedDefinitionRepository == null) {
-            return 0;
-        }
         int total = 0;
-        for (DeployedDefinitionEntity def : deployedDefinitionRepository.findAll()) {
-            if (def == null || def.getWorkflowId() == null) {
-                continue;
+        Set<String> legalHoldWorkflowIds = new HashSet<>();
+        if (deployedDefinitionRepository != null) {
+            for (DeployedDefinitionEntity def : deployedDefinitionRepository.findAll()) {
+                if (def == null || def.getWorkflowId() == null) {
+                    continue;
+                }
+                if (Boolean.TRUE.equals(def.getLegalHoldActive())) {
+                    legalHoldWorkflowIds.add(def.getWorkflowId());
+                }
+                try {
+                    total += purge(def.getWorkflowId(), "SCHEDULED");
+                } catch (RuntimeException e) {
+                    log.warn("log-retention[SCHEDULED]: workflow {} failed: {}", def.getWorkflowId(), e.toString());
+                }
             }
+        }
+        // Engines with a finite ceiling sweep finished runs of undeployed, ephemeral, or probe workflows too.
+        if (maxRetentionDays > 0) {
             try {
-                total += purge(def.getWorkflowId(), "SCHEDULED");
+                total += sweepUnregisteredRuns(legalHoldWorkflowIds, "SCHEDULED");
             } catch (RuntimeException e) {
-                log.warn("log-retention[SCHEDULED]: workflow {} failed: {}", def.getWorkflowId(), e.toString());
+                log.warn("log-retention[SCHEDULED]: unregistered run sweep failed: {}", e.toString());
             }
         }
         return total;
@@ -135,6 +162,81 @@ public class WorkflowRetentionPurge {
         if (purgeable.isEmpty()) {
             return 0;
         }
+        boolean includeHistory = def.getIncludeActivitiHistory() == null || Boolean.TRUE.equals(def.getIncludeActivitiHistory());
+        int deleted = deleteRunBatch(purgeable, includeHistory, trigger);
+        String policyMode = def.getRetentionMode() == null ? "UNLIMITED" : def.getRetentionMode();
+        String summary = policyMode + ":" + def.getRetentionValue() + ":" + trigger;
+        writeTombstones(def.getWorkflowId(), policyMode, summary, purgeable, trigger);
+        if (reportClient != null) {
+            reportClient.reportPurged(workflowId, trigger, purgeable.size(), cutoff.toString(), policyMode);
+        }
+        log.info("log-retention[{}]: workflow {} purged {} finished run(s)", trigger, workflowId, purgeable.size());
+        return deleted;
+    }
+
+    /**
+     * Purges finished runs older than {@code maxRetentionDays} that were not covered by a deployed
+     * workflow row (undeployed workflows, ephemeral drafts, or orphaned sandbox/history rows).
+     */
+    int sweepUnregisteredRuns(Set<String> legalHoldWorkflowIds, String trigger) {
+        if (maxRetentionDays <= 0) {
+            return 0;
+        }
+        Instant cutoff = Instant.now().minus(Duration.ofDays(maxRetentionDays));
+        OffsetDateTime cutoffAt = OffsetDateTime.now().minusDays(maxRetentionDays);
+        Date cutoffDate = Date.from(cutoff);
+
+        Set<String> candidateRuns = new LinkedHashSet<>();
+        List<String> ctxCandidates = inNewTx(() ->
+                retentionRepository.findDistinctWorkflowExecutionIdsCreatedBefore(cutoffAt));
+        if (ctxCandidates != null) {
+            candidateRuns.addAll(ctxCandidates);
+        }
+        if (sandboxLogRetentionRepository != null) {
+            List<String> sbCandidates = inNewTx(() ->
+                    sandboxLogRetentionRepository.findDistinctWorkflowExecutionIdsCreatedBefore(cutoffAt));
+            if (sbCandidates != null) {
+                candidateRuns.addAll(sbCandidates);
+            }
+        }
+
+        int deleted = 0;
+        if (!candidateRuns.isEmpty()) {
+            Set<String> heldRuns = resolveLegalHoldRuns(legalHoldWorkflowIds);
+            List<String> purgeable = new ArrayList<>();
+            for (String runId : candidateRuns) {
+                if (runId == null || runId.isBlank() || heldRuns.contains(runId) || unsafe(runId, cutoffDate)) {
+                    continue;
+                }
+                purgeable.add(runId);
+            }
+            if (!purgeable.isEmpty()) {
+                deleted = deleteRunBatch(purgeable, true, trigger);
+                writeTombstones(null, "ENGINE_MAX_DAYS",
+                        "ENGINE_MAX_DAYS:" + maxRetentionDays + ":" + trigger, purgeable, trigger);
+                log.info("log-retention[{}]: ceiling ({}d) purged {} finished run(s)",
+                        trigger, maxRetentionDays, purgeable.size());
+            }
+        }
+        purgeOrphanedHistory(cutoff, trigger);
+        return deleted;
+    }
+
+    private Set<String> resolveLegalHoldRuns(Set<String> legalHoldWorkflowIds) {
+        if (legalHoldWorkflowIds == null || legalHoldWorkflowIds.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> held = new HashSet<>();
+        for (String wfId : legalHoldWorkflowIds) {
+            List<String> runs = retentionRepository.findDistinctWorkflowExecutionIdsByWorkflowId(wfId);
+            if (runs != null) {
+                held.addAll(runs);
+            }
+        }
+        return held;
+    }
+
+    private int deleteRunBatch(List<String> purgeable, boolean includeHistory, String trigger) {
         Set<String> family = expandFamily(purgeable);
         int deleted = 0;
         for (int i = 0; i < purgeable.size(); i += DELETE_BATCH) {
@@ -145,25 +247,20 @@ public class WorkflowRetentionPurge {
         }
         deleteSandbox(purgeable, trigger);
         deleteFiles(family, trigger);
-        if (def.getIncludeActivitiHistory() == null || Boolean.TRUE.equals(def.getIncludeActivitiHistory())) {
+        if (includeHistory) {
             deleteHistory(purgeable, trigger);
         }
-        writeTombstones(def, purgeable, trigger);
-        if (reportClient != null) {
-            reportClient.reportPurged(workflowId, trigger, purgeable.size(), cutoff.toString(),
-                    def.getRetentionMode() == null ? "ENGINE_DEFAULT" : def.getRetentionMode());
-        }
-        log.info("log-retention[{}]: workflow {} purged {} finished run(s)", trigger, workflowId, purgeable.size());
         return deleted;
     }
 
     /**
      * {@code null} means the workflow is not eligible for automatic deletion.
+     * When {@code maxRetentionDays > 0}, the resolved cutoff is never older than {@code now - maxRetentionDays}.
      */
     Instant resolveCutoff(DeployedDefinitionEntity def) {
-        String mode = def.getRetentionMode() == null ? "ENGINE_DEFAULT" : def.getRetentionMode();
+        String mode = def.getRetentionMode() == null ? "UNLIMITED" : def.getRetentionMode();
         Instant now = Instant.now();
-        return switch (mode) {
+        Instant policyCutoff = switch (mode) {
             case "UNLIMITED" -> null;
             case "ENGINE_DEFAULT" -> engineDefaultUnlimited
                     ? null
@@ -185,6 +282,13 @@ public class WorkflowRetentionPurge {
             }
             default -> null;
         };
+        if (maxRetentionDays > 0) {
+            Instant ceilingCutoff = now.minus(Duration.ofDays(maxRetentionDays));
+            if (policyCutoff == null || policyCutoff.isBefore(ceilingCutoff)) {
+                return ceilingCutoff;
+            }
+        }
+        return policyCutoff;
     }
 
     /**
@@ -320,23 +424,40 @@ public class WorkflowRetentionPurge {
         }
     }
 
-    private void writeTombstones(DeployedDefinitionEntity def, List<String> runs, String trigger) {
+    private void purgeOrphanedHistory(Instant cutoff, String trigger) {
+        if (activitiHistoryRetentionRepository == null) {
+            return;
+        }
+        try {
+            List<String> keys = activitiHistoryRetentionRepository.findOrphanedHistoryBusinessKeys(
+                    java.sql.Timestamp.from(cutoff), ORPHAN_HISTORY_LIMIT);
+            if (keys == null || keys.isEmpty()) {
+                return;
+            }
+            deleteHistory(keys, trigger + "-orphaned-history");
+        } catch (RuntimeException e) {
+            log.warn("log-retention[{}]: orphaned engine history purge failed: {}", trigger, e.toString());
+        }
+    }
+
+    private void writeTombstones(String workflowId, String policyMode, String summary,
+                                 List<String> runs, String trigger) {
         if (tombstoneRepository == null) {
             return;
         }
         OffsetDateTime now = OffsetDateTime.now();
-        String summary = (def.getRetentionMode() == null ? "ENGINE_DEFAULT" : def.getRetentionMode())
-                + ":" + def.getRetentionValue() + ":" + trigger;
+        String capped = summary != null && summary.length() <= 256 ? summary
+                : (summary == null ? "" : summary.substring(0, 256));
         for (String runId : runs) {
             try {
                 inNewTx(() -> {
                     PurgedRunTombstoneEntity row = tombstoneRepository.findById(runId)
                             .orElseGet(PurgedRunTombstoneEntity::new);
                     row.setWorkflowExecutionId(runId);
-                    row.setWorkflowId(def.getWorkflowId());
+                    row.setWorkflowId(workflowId);
                     row.setPurgedAt(now);
-                    row.setPolicyMode(def.getRetentionMode());
-                    row.setRetentionSummary(summary.length() <= 256 ? summary : summary.substring(0, 256));
+                    row.setPolicyMode(policyMode);
+                    row.setRetentionSummary(capped);
                     tombstoneRepository.save(row);
                     return 1;
                 });

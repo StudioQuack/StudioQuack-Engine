@@ -4,17 +4,14 @@ import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/**
- * First-writer-wins, fail-open STREAM, and bounded eviction for {@link RunLogModeRegistry}.
- */
 class RunLogModeRegistryTest {
 
     @Test
     void registerIfAbsent_firstWriterWins() {
         RunLogModeRegistry registry = new RunLogModeRegistry();
-        assertThat(registry.registerIfAbsent("run-1", RunLogMode.STREAM)).isTrue();
-        assertThat(registry.registerIfAbsent("run-1", RunLogMode.BATCH)).isFalse();
-        assertThat(registry.modeOf("run-1")).isEqualTo(RunLogMode.STREAM);
+        assertThat(registry.registerIfAbsent("run-1", RunLogMode.DESIGNER_STREAM)).isTrue();
+        assertThat(registry.registerIfAbsent("run-1", RunLogMode.METADATA_ONLY)).isFalse();
+        assertThat(registry.modeOf("run-1")).isEqualTo(RunLogMode.DESIGNER_STREAM);
     }
 
     @Test
@@ -23,26 +20,25 @@ class RunLogModeRegistryTest {
         assertThat(registry.modeOf("missing")).isEqualTo(RunLogMode.METADATA_ONLY);
         assertThat(registry.isMetadataOnly("missing")).isTrue();
         assertThat(registry.isDesignerStream("missing")).isFalse();
-        assertThat(registry.isBatch("missing")).isFalse();
-        assertThat(registry.isBatch(null)).isFalse();
-        assertThat(registry.isBatch("")).isFalse();
+        assertThat(registry.isIntegrityProbe("missing")).isFalse();
     }
 
     @Test
-    void isBatch_onlyWhenExplicitlyRegistered() {
+    void integrityProbe_tracksAndRemovesWithRun() {
         RunLogModeRegistry registry = new RunLogModeRegistry();
-        registry.registerIfAbsent("batch-run", RunLogMode.BATCH);
-        assertThat(registry.isBatch("batch-run")).isTrue();
-        registry.remove("batch-run");
-        assertThat(registry.isBatch("batch-run")).isFalse();
+        registry.registerIfAbsent("probe-1", RunLogMode.METADATA_ONLY);
+        registry.markIntegrityProbe("probe-1");
+        assertThat(registry.isIntegrityProbe("probe-1")).isTrue();
+        registry.remove("probe-1");
+        assertThat(registry.isIntegrityProbe("probe-1")).isFalse();
         assertThat(registry.size()).isZero();
     }
 
     @Test
     void blankOrNull_isIgnored() {
         RunLogModeRegistry registry = new RunLogModeRegistry();
-        assertThat(registry.registerIfAbsent(null, RunLogMode.BATCH)).isFalse();
-        assertThat(registry.registerIfAbsent("  ", RunLogMode.BATCH)).isFalse();
+        assertThat(registry.registerIfAbsent(null, RunLogMode.METADATA_ONLY)).isFalse();
+        assertThat(registry.registerIfAbsent("  ", RunLogMode.METADATA_ONLY)).isFalse();
         assertThat(registry.registerIfAbsent("run", null)).isFalse();
         assertThat(registry.size()).isZero();
     }

@@ -42,6 +42,9 @@ public class RunDetailsCommandHandler implements DaemonCommandHandler {
     private final ObjectProvider<SubProcessCompletionRegistry> subProcessRegistry;
     private final SubPiInvocationRepository subPiInvocationRepository;
 
+    @Autowired(required = false)
+    private com.studioquack.sqs.execution.store.OperatorInputOverrideStore operatorInputOverrideStore;
+
     public RunDetailsCommandHandler(ObjectMapper objectMapper,
                                     SandboxLogRepository repository,
                                     SandboxLogRowMapper rowMapper,
@@ -99,8 +102,11 @@ public class RunDetailsCommandHandler implements DaemonCommandHandler {
             int page = RunDetailsSupport.page(payload.page());
             int pageSize = RunDetailsSupport.pageSize(payload.pageSize());
             int maxStream = RunDetailsSupport.maxStreamBytes(payload.maxStreamBytes());
-            List<SandboxLogWireRow> mapped = rowMapper.toWireRows(
-                    entities == null ? List.of() : entities, SandboxLogRowMapper.FileMode.REF_ONLY);
+            List<SandboxLogWireRow> mapped = RunDetailsSupport.overlayOverrides(
+                    runId,
+                    rowMapper.toWireRows(entities == null ? List.of() : entities, SandboxLogRowMapper.FileMode.REF_ONLY),
+                    operatorInputOverrideStore,
+                    includeIo);
             boolean more = mapped.size() > (page + 1) * pageSize;
             List<SandboxLogWireRow> pageRows = new ArrayList<>();
             for (SandboxLogWireRow row : RunDetailsSupport.slice(mapped, page, pageSize)) {

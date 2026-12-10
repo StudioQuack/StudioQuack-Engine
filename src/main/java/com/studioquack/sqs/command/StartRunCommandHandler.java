@@ -18,7 +18,7 @@ import com.studioquack.sqs.execution.runtime.RefOnlyVariableGuard;
 import com.studioquack.sqs.execution.store.ExecutionContextStore;
 import com.studioquack.sqs.builtinlib.BuiltinNodeLibraryManager;
 import com.studioquack.sqs.engine.listener.BpmnNodeLogPayloads;
-import com.studioquack.sqs.status.RunLogBatchFlusher;
+import com.studioquack.sqs.status.ChannelNodeMetadataDispatcher;
 import com.studioquack.sqs.status.RunLogModeRegistry;
 import com.studioquack.sqs.status.RunStatusCallback;
 import com.studioquack.sqs.status.SandboxLogCallback;
@@ -89,10 +89,10 @@ public class StartRunCommandHandler implements DaemonCommandHandler {
     private SandboxLogCallback sandboxLogCallback;
 
     /**
-     * Optional: flushes BATCH startup-failure rows immediately since Activiti never started a PI.
+     * Optional: flushes startup-failure metadata immediately since Activiti never started a PI.
      */
     @Nullable
-    private RunLogBatchFlusher runLogBatchFlusher;
+    private ChannelNodeMetadataDispatcher metadataDispatcher;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setExecutionHaltGuard(com.studioquack.sqs.engine.halt.ExecutionHaltGuard executionHaltGuard) {
@@ -105,8 +105,8 @@ public class StartRunCommandHandler implements DaemonCommandHandler {
     }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
-    public void setRunLogBatchFlusher(RunLogBatchFlusher runLogBatchFlusher) {
-        this.runLogBatchFlusher = runLogBatchFlusher;
+    public void setMetadataDispatcher(ChannelNodeMetadataDispatcher metadataDispatcher) {
+        this.metadataDispatcher = metadataDispatcher;
     }
 
     @Override
@@ -132,10 +132,11 @@ public class StartRunCommandHandler implements DaemonCommandHandler {
         }
 
         String workflowExecutionId = payload.workflowExecutionId();
-        // Classify the run's log policy BEFORE the engine starts, so the first PROCESS_STARTED /
-        // node dispatch (and any startup-failure sandbox log) already sees it.
-        // The BE-stamped mode (Designer ⇒ STREAM, every other trigger ⇒ BATCH) takes precedence.
+        // Classify the run's log policy and probe flag before the engine starts.
         runLogModeRegistry.registerIfAbsent(workflowExecutionId, payload.resolvedMode());
+        if (payload.isIntegrityProbe()) {
+            runLogModeRegistry.markIntegrityProbe(workflowExecutionId);
+        }
         try {
             if (!awaitDeployedDefinition(payload)) {
                 String err = "start-run: workflow " + payload.processKey()
@@ -261,10 +262,9 @@ public class StartRunCommandHandler implements DaemonCommandHandler {
                         null));
             }
             if (runLogModeRegistry != null
-                    && (runLogModeRegistry.isBatch(workflowExecutionId)
-                            || runLogModeRegistry.isMetadataOnly(workflowExecutionId))
-                    && runLogBatchFlusher != null) {
-                runLogBatchFlusher.flush(workflowExecutionId);
+                    && runLogModeRegistry.isMetadataOnly(workflowExecutionId)
+                    && metadataDispatcher != null) {
+                metadataDispatcher.flush(workflowExecutionId);
             }
             if (runStatusCallback != null) {
                 runStatusCallback.report(workflowExecutionId, RunStatusCallback.Status.FAILED, errorMessage);

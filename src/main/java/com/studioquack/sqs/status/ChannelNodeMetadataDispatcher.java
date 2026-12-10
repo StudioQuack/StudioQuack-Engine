@@ -77,9 +77,18 @@ public class ChannelNodeMetadataDispatcher {
         if (record == null || record.workflowExecutionId() == null || record.nodeId() == null) {
             return;
         }
-        List<MetadataItem> rows = pending.computeIfAbsent(record.workflowExecutionId(), id -> new ArrayList<>());
+        String runId = record.workflowExecutionId();
+        List<MetadataItem> rows = pending.computeIfAbsent(runId, id -> new ArrayList<>());
         synchronized (rows) {
             rows.add(MetadataItem.from(record));
+        }
+        // Flush FAILED rows immediately so incident retry does not race the periodic timer on held runs.
+        if ("FAILED".equalsIgnoreCase(record.status()) || "ERROR".equalsIgnoreCase(record.status())) {
+            try {
+                scheduler.execute(() -> flush(runId));
+            } catch (RuntimeException ignored) {
+                // Periodic flush still runs if the executor is shutting down.
+            }
         }
     }
 

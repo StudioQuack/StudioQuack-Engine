@@ -347,12 +347,12 @@ class RunStatusEventBridgeTest {
     }
 
     @Test
-    void processStarted_unregistered_reportsRunningAndRegistersBatch() {
+    void processStarted_unregistered_reportsRunningAndRegistersMetadataOnly() {
         RunStatusCallback callback = mock(RunStatusCallback.class);
         RunLogModeRegistry registry = new RunLogModeRegistry();
         RunStatusEventBridge.RunStatusEventListener listener =
                 new RunStatusEventBridge.RunStatusEventListener(
-                        callback, new CancelledRunGuard(600_000L), null, registry, null);
+                        callback, new CancelledRunGuard(600_000L), null, registry);
         DelegateExecution execution = executionWithBusinessKey("wf-local", null);
         when(execution.getProcessDefinitionId()).thenReturn("Process_wfAbc:1:xyz");
 
@@ -365,13 +365,11 @@ class RunStatusEventBridgeTest {
 
     @Test
     void processStarted_messageStartedRun_reportsItsStartCorrelationKey() {
-        // A message-started run's businessKey is a minted id; the RUNNING report must carry the
-        // seeded start correlation key so the remote run index row shows the caller-meaningful key.
         RunStatusCallback callback = mock(RunStatusCallback.class);
         RunLogModeRegistry registry = new RunLogModeRegistry();
         RunStatusEventBridge.RunStatusEventListener listener =
                 new RunStatusEventBridge.RunStatusEventListener(
-                        callback, new CancelledRunGuard(600_000L), null, registry, null);
+                        callback, new CancelledRunGuard(600_000L), null, registry);
         DelegateExecution execution = executionWithBusinessKey("wh_minted1", null);
         when(execution.getProcessDefinitionId()).thenReturn("Process_wfAbc:1:xyz");
         when(execution.getVariable(
@@ -388,114 +386,113 @@ class RunStatusEventBridgeTest {
     void processStarted_alreadyRegistered_doesNotDoubleReport() {
         RunStatusCallback callback = mock(RunStatusCallback.class);
         RunLogModeRegistry registry = new RunLogModeRegistry();
-        registry.registerIfAbsent("wf-designed", RunLogMode.STREAM);
+        registry.registerIfAbsent("wf-designed", RunLogMode.DESIGNER_STREAM);
         RunStatusEventBridge.RunStatusEventListener listener =
                 new RunStatusEventBridge.RunStatusEventListener(
-                        callback, new CancelledRunGuard(600_000L), null, registry, null);
+                        callback, new CancelledRunGuard(600_000L), null, registry);
 
         listener.onEvent(new ActivitiEntityEventImpl(
                 executionWithBusinessKey("wf-designed", null), ActivitiEventType.PROCESS_STARTED));
 
         verifyNoInteractions(callback);
-        assertThat(registry.modeOf("wf-designed")).isEqualTo(RunLogMode.STREAM);
+        assertThat(registry.modeOf("wf-designed")).isEqualTo(RunLogMode.DESIGNER_STREAM);
     }
 
     @Test
-    void batchTerminal_flushesThenReportsThenRemoves() {
+    void metadataOnlyTerminal_flushesMetadataThenReportsThenRemoves() {
         RunStatusCallback callback = mock(RunStatusCallback.class);
         RunLogModeRegistry registry = new RunLogModeRegistry();
-        registry.registerIfAbsent("wf-batch", RunLogMode.BATCH);
-        RunLogBatchFlusher flusher = mock(RunLogBatchFlusher.class);
-        when(flusher.flush("wf-batch")).thenReturn(true);
+        registry.registerIfAbsent("wf-meta", RunLogMode.METADATA_ONLY);
+        ChannelNodeMetadataDispatcher metaDispatcher = mock(ChannelNodeMetadataDispatcher.class);
+        when(metaDispatcher.flush("wf-meta")).thenReturn(true);
         AsyncSandboxLogDispatcher dispatcher = mock(AsyncSandboxLogDispatcher.class);
         RunStatusEventBridge.RunStatusEventListener listener =
                 new RunStatusEventBridge.RunStatusEventListener(
-                        callback, new CancelledRunGuard(600_000L), dispatcher, registry, flusher);
+                        callback, new CancelledRunGuard(600_000L), dispatcher, registry);
+        listener.setMetadataFlusher(metaDispatcher);
 
         listener.onEvent(new ActivitiEntityEventImpl(
-                executionWithBusinessKey("wf-batch", null), ActivitiEventType.PROCESS_COMPLETED));
+                executionWithBusinessKey("wf-meta", null), ActivitiEventType.PROCESS_COMPLETED));
 
-        InOrder order = inOrder(flusher, callback);
-        order.verify(flusher).flush("wf-batch");
-        order.verify(callback).report(eq("wf-batch"), eq(RunStatusCallback.Status.COMPLETED),
+        InOrder order = inOrder(metaDispatcher, callback);
+        order.verify(metaDispatcher).flush("wf-meta");
+        order.verify(callback).report(eq("wf-meta"), eq(RunStatusCallback.Status.COMPLETED),
                 eq("engine event PROCESS_COMPLETED"), nullable(String.class), eq(true));
         verify(dispatcher, never()).awaitRun(any(), any());
-        assertThat(registry.modeOf("wf-batch")).isEqualTo(RunLogMode.METADATA_ONLY);
+        assertThat(registry.size()).isZero();
     }
 
     @Test
-    void batchTerminal_refusedFlush_stillReportsButFlagsLogsNotDurable() {
-        // The 401 regression: the server refused the batch, so the terminal status must carry
-        // logsDurable=false — ChannelRunStatusCallback then withholds the reported-purge mark and
-        // the local rows survive as the only copy.
+    void metadataOnlyTerminal_refusedFlush_stillReportsButFlagsLogsNotDurable() {
         RunStatusCallback callback = mock(RunStatusCallback.class);
         RunLogModeRegistry registry = new RunLogModeRegistry();
-        registry.registerIfAbsent("wf-batch-401", RunLogMode.BATCH);
-        RunLogBatchFlusher flusher = mock(RunLogBatchFlusher.class);
-        when(flusher.flush("wf-batch-401")).thenReturn(false);
+        registry.registerIfAbsent("wf-meta-401", RunLogMode.METADATA_ONLY);
+        ChannelNodeMetadataDispatcher metaDispatcher = mock(ChannelNodeMetadataDispatcher.class);
+        when(metaDispatcher.flush("wf-meta-401")).thenReturn(false);
         RunStatusEventBridge.RunStatusEventListener listener =
                 new RunStatusEventBridge.RunStatusEventListener(
-                        callback, new CancelledRunGuard(600_000L), null, registry, flusher);
+                        callback, new CancelledRunGuard(600_000L), null, registry);
+        listener.setMetadataFlusher(metaDispatcher);
 
         listener.onEvent(new ActivitiEntityEventImpl(
-                executionWithBusinessKey("wf-batch-401", null), ActivitiEventType.PROCESS_COMPLETED));
+                executionWithBusinessKey("wf-meta-401", null), ActivitiEventType.PROCESS_COMPLETED));
 
-        InOrder order = inOrder(flusher, callback);
-        order.verify(flusher).flush("wf-batch-401");
-        order.verify(callback).report(eq("wf-batch-401"), eq(RunStatusCallback.Status.COMPLETED),
+        InOrder order = inOrder(metaDispatcher, callback);
+        order.verify(metaDispatcher).flush("wf-meta-401");
+        order.verify(callback).report(eq("wf-meta-401"), eq(RunStatusCallback.Status.COMPLETED),
                 eq("engine event PROCESS_COMPLETED"), nullable(String.class), eq(false));
-        assertThat(registry.modeOf("wf-batch-401")).isEqualTo(RunLogMode.METADATA_ONLY);
+        assertThat(registry.size()).isZero();
     }
 
     @Test
-    void processStarted_subPiChild_inheritsStreamFromParent() {
+    void processStarted_subPiChild_inheritsDesignerStreamFromParent() {
         RunStatusCallback callback = mock(RunStatusCallback.class);
         RunLogModeRegistry registry = new RunLogModeRegistry();
-        registry.registerIfAbsent("parent-run", RunLogMode.STREAM);
+        registry.registerIfAbsent("parent-run", RunLogMode.DESIGNER_STREAM);
         SubProcessCompletionRegistry subPi = mock(SubProcessCompletionRegistry.class);
         when(subPi.isSubPiChild("child-run")).thenReturn(true);
         when(subPi.resolveReportableRunId("child-run")).thenReturn("parent-run");
         RunStatusEventBridge.RunStatusEventListener listener =
                 new RunStatusEventBridge.RunStatusEventListener(
-                        callback, new CancelledRunGuard(600_000L), null, registry, null, subPi);
+                        callback, new CancelledRunGuard(600_000L), null, registry, subPi);
 
         listener.onEvent(new ActivitiEntityEventImpl(
                 executionWithBusinessKey("child-run", null), ActivitiEventType.PROCESS_STARTED));
 
-        assertThat(registry.modeOf("child-run")).isEqualTo(RunLogMode.STREAM);
+        assertThat(registry.modeOf("child-run")).isEqualTo(RunLogMode.DESIGNER_STREAM);
         verify(callback).report(eq("child-run"), eq(RunStatusCallback.Status.RUNNING),
                 eq("engine event PROCESS_STARTED"), nullable(String.class), eq(true), nullable(String.class));
     }
 
     @Test
-    void processStarted_subPiChild_inheritsBatchFromParent() {
+    void processStarted_subPiChild_inheritsMetadataOnlyFromParent() {
         RunStatusCallback callback = mock(RunStatusCallback.class);
         RunLogModeRegistry registry = new RunLogModeRegistry();
-        registry.registerIfAbsent("parent-run", RunLogMode.BATCH);
+        registry.registerIfAbsent("parent-run", RunLogMode.METADATA_ONLY);
         SubProcessCompletionRegistry subPi = mock(SubProcessCompletionRegistry.class);
         when(subPi.isSubPiChild("child-run")).thenReturn(true);
         when(subPi.resolveReportableRunId("child-run")).thenReturn("parent-run");
         RunStatusEventBridge.RunStatusEventListener listener =
                 new RunStatusEventBridge.RunStatusEventListener(
-                        callback, new CancelledRunGuard(600_000L), null, registry, null, subPi);
+                        callback, new CancelledRunGuard(600_000L), null, registry, subPi);
 
         listener.onEvent(new ActivitiEntityEventImpl(
                 executionWithBusinessKey("child-run", null), ActivitiEventType.PROCESS_STARTED));
 
-        assertThat(registry.isBatch("child-run")).isTrue();
+        assertThat(registry.isMetadataOnly("child-run")).isTrue();
         verify(callback).report(eq("child-run"), eq(RunStatusCallback.Status.RUNNING),
                 eq("engine event PROCESS_STARTED"), nullable(String.class), eq(true), nullable(String.class));
     }
 
     @Test
-    void processStarted_unknown_stillRegistersBatch() {
+    void processStarted_unknown_registersMetadataOnly() {
         RunStatusCallback callback = mock(RunStatusCallback.class);
         RunLogModeRegistry registry = new RunLogModeRegistry();
         SubProcessCompletionRegistry subPi = mock(SubProcessCompletionRegistry.class);
         when(subPi.isSubPiChild("wf-local")).thenReturn(false);
         RunStatusEventBridge.RunStatusEventListener listener =
                 new RunStatusEventBridge.RunStatusEventListener(
-                        callback, new CancelledRunGuard(600_000L), null, registry, null, subPi);
+                        callback, new CancelledRunGuard(600_000L), null, registry, subPi);
 
         listener.onEvent(new ActivitiEntityEventImpl(
                 executionWithBusinessKey("wf-local", null), ActivitiEventType.PROCESS_STARTED));
@@ -572,7 +569,7 @@ class RunStatusEventBridgeTest {
         ObjectProvider<SqsEngine> engines = mock(ObjectProvider.class);
         when(engines.getIfAvailable()).thenReturn(engine);
         return new RunStatusEventBridge.RunStatusEventListener(
-                callback, new CancelledRunGuard(600_000L), null, registry, null, null,
+                callback, new CancelledRunGuard(600_000L), null, registry, null,
                 engines, Runnable::run);
     }
 

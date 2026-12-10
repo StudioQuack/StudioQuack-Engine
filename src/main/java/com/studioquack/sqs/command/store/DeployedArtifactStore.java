@@ -87,13 +87,13 @@ public class DeployedArtifactStore {
         if (StringUtils.isBlank(workflowId)) {
             return;
         }
-        WorkflowRetentionPolicyDto effective = policy == null ? WorkflowRetentionPolicyDto.engineDefault() : policy;
+        WorkflowRetentionPolicyDto effective = policy == null ? WorkflowRetentionPolicyDto.unlimitedDefault() : policy;
         effective.validate();
         OffsetDateTime now = OffsetDateTime.now();
         DeployedDefinitionEntity entity = definitionRepository.findById(workflowId)
                 .orElseGet(() -> DeployedDefinitionEntity.builder().workflowId(workflowId).cdate(now).build());
         WorkflowRetentionPolicyDto.Mode mode = effective.getMode() == null
-                ? WorkflowRetentionPolicyDto.Mode.ENGINE_DEFAULT : effective.getMode();
+                ? WorkflowRetentionPolicyDto.Mode.UNLIMITED : effective.getMode();
         entity.setRetentionMode(mode.name());
         entity.setRetentionValue(switch (mode) {
             case HOURS -> effective.getRetentionHours();

@@ -133,17 +133,15 @@ sqs:
     stale-threshold-ms: 900000
     retention-ms: 604800000
   # Local history retention window and disk-watermark cleanup.
-  log-retention-days: ${SQS_LOG_RETENTION_DAYS:1}
+  log-retention-days: ${SQS_LOG_RETENTION_DAYS:30}
   log-retention-days-max: ${SQS_LOG_RETENTION_DAYS_MAX:30}
   log-retention:
     enabled: true
     default-days: ${SQS_LOG_RETENTION_DEFAULT_DAYS:30}
+    max-days: ${SQS_LOG_RETENTION_MAX_DAYS:30}
     engine-default-unlimited: false
     policy:
       interval-ms: 300000
-    reported:
-      interval-ms: 300000
-      auto-wipe: false
     disk:
       enabled: false
       interval-ms: 300000

@@ -12,7 +12,7 @@ import java.util.HexFormat;
 
 /**
  * How long one workflow's finished-run logs stay on the engine.
- * A missing value deserializes as {@link Mode#ENGINE_DEFAULT}.
+ * A missing value deserializes as {@link Mode#UNLIMITED}.
  */
 @Getter
 @Setter
@@ -28,14 +28,22 @@ public class WorkflowRetentionPolicyDto {
         UNLIMITED
     }
 
-    private Mode mode = Mode.ENGINE_DEFAULT;
+    private Mode mode = Mode.UNLIMITED;
     private Integer retentionDays;
     private Integer retentionHours;
     private Boolean purgeOnDeploy;
     private Boolean includeActivitiHistory;
 
+    public static WorkflowRetentionPolicyDto unlimitedDefault() {
+        WorkflowRetentionPolicyDto dto = new WorkflowRetentionPolicyDto();
+        dto.setMode(Mode.UNLIMITED);
+        dto.validate();
+        return dto;
+    }
+
     public static WorkflowRetentionPolicyDto engineDefault() {
         WorkflowRetentionPolicyDto dto = new WorkflowRetentionPolicyDto();
+        dto.setMode(Mode.ENGINE_DEFAULT);
         dto.validate();
         return dto;
     }
@@ -46,7 +54,7 @@ public class WorkflowRetentionPolicyDto {
      */
     public void validate() {
         if (mode == null) {
-            mode = Mode.ENGINE_DEFAULT;
+            mode = Mode.UNLIMITED;
         }
         if (mode == Mode.HOURS && (retentionHours == null || retentionHours < 1 || retentionHours > 168)) {
             throw new IllegalArgumentException("retentionHours must be between 1 and 168");
@@ -75,7 +83,7 @@ public class WorkflowRetentionPolicyDto {
 
     /** Stable text folded into {@link #policyHash()} so a retention-only edit changes the deploy hash. */
     public String canonical() {
-        Mode effective = mode == null ? Mode.ENGINE_DEFAULT : mode;
+        Mode effective = mode == null ? Mode.UNLIMITED : mode;
         return effective.name()
                 + "|d=" + retentionDays
                 + "|h=" + retentionHours
@@ -85,7 +93,7 @@ public class WorkflowRetentionPolicyDto {
 
     public static String canonicalOf(WorkflowRetentionPolicyDto policy) {
         if (policy == null) {
-            return engineDefault().canonical();
+            return unlimitedDefault().canonical();
         }
         return policy.canonical();
     }

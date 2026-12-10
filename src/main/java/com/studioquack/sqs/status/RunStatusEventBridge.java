@@ -52,12 +52,11 @@ public class RunStatusEventBridge {
                                                          CancelledRunGuard cancelledRunGuard,
                                                          AsyncSandboxLogDispatcher asyncSandboxLogDispatcher,
                                                          RunLogModeRegistry runLogModeRegistry,
-                                                         RunLogBatchFlusher runLogBatchFlusher,
                                                          @Lazy SubProcessCompletionRegistry subProcessCompletionRegistry,
                                                          ObjectProvider<SqsEngine> engines,
                                                          ObjectProvider<ChannelNodeMetadataDispatcher> metadataDispatchers) {
         RunStatusEventListener listener = new RunStatusEventListener(runStatusCallback, cancelledRunGuard,
-                asyncSandboxLogDispatcher, runLogModeRegistry, runLogBatchFlusher, subProcessCompletionRegistry,
+                asyncSandboxLogDispatcher, runLogModeRegistry, subProcessCompletionRegistry,
                 engines, Executors.newVirtualThreadPerTaskExecutor());
         listener.setMetadataFlusher(metadataDispatchers.getIfAvailable());
         return listener;
@@ -91,13 +90,11 @@ public class RunStatusEventBridge {
         private final CancelledRunGuard cancelledRunGuard;
         /** Nullable so unit tests can keep the 2-arg constructor; null = skip drain. */
         private final AsyncSandboxLogDispatcher dispatcher;
-        /** Nullable so the minimal unit-test constructors stay valid; null = STREAM everywhere. */
+        /** Nullable so the minimal unit-test constructors stay valid; null = designer drain. */
         private final RunLogModeRegistry runLogModeRegistry;
-        /** Nullable so the minimal unit-test constructors stay valid; null = skip BATCH flush. */
-        private final RunLogBatchFlusher runLogBatchFlusher;
         /** Nullable. Set after construction so existing test constructors stay valid. */
         private ChannelNodeMetadataDispatcher metadataFlusher;
-        /** Nullable so the 2/3/5-arg test constructors stay valid; null = not a sub-PI child. */
+        /** Nullable so minimal test constructors stay valid; null = not a sub-PI child. */
         private final SubProcessCompletionRegistry subProcessRegistry;
         /**
          * Looked up only off the engine thread, and only when the definition id is not itself
@@ -124,18 +121,16 @@ public class RunStatusEventBridge {
         RunStatusEventListener(RunStatusCallback callback,
                                CancelledRunGuard cancelledRunGuard,
                                AsyncSandboxLogDispatcher dispatcher,
-                               RunLogModeRegistry runLogModeRegistry,
-                               RunLogBatchFlusher runLogBatchFlusher) {
-            this(callback, cancelledRunGuard, dispatcher, runLogModeRegistry, runLogBatchFlusher, null);
+                               RunLogModeRegistry runLogModeRegistry) {
+            this(callback, cancelledRunGuard, dispatcher, runLogModeRegistry, null);
         }
 
         RunStatusEventListener(RunStatusCallback callback,
                                CancelledRunGuard cancelledRunGuard,
                                AsyncSandboxLogDispatcher dispatcher,
                                RunLogModeRegistry runLogModeRegistry,
-                               RunLogBatchFlusher runLogBatchFlusher,
                                SubProcessCompletionRegistry subProcessRegistry) {
-            this(callback, cancelledRunGuard, dispatcher, runLogModeRegistry, runLogBatchFlusher,
+            this(callback, cancelledRunGuard, dispatcher, runLogModeRegistry,
                     subProcessRegistry, null, null);
         }
 
@@ -143,7 +138,6 @@ public class RunStatusEventBridge {
                                CancelledRunGuard cancelledRunGuard,
                                AsyncSandboxLogDispatcher dispatcher,
                                RunLogModeRegistry runLogModeRegistry,
-                               RunLogBatchFlusher runLogBatchFlusher,
                                SubProcessCompletionRegistry subProcessRegistry,
                                ObjectProvider<SqsEngine> engines,
                                Executor workflowIdLookup) {
@@ -151,7 +145,6 @@ public class RunStatusEventBridge {
             this.cancelledRunGuard = cancelledRunGuard;
             this.dispatcher = dispatcher;
             this.runLogModeRegistry = runLogModeRegistry;
-            this.runLogBatchFlusher = runLogBatchFlusher;
             this.subProcessRegistry = subProcessRegistry;
             this.engines = engines;
             this.workflowIdLookup = workflowIdLookup;
@@ -253,10 +246,8 @@ public class RunStatusEventBridge {
         }
 
         /**
-         * BATCH run: the per-node rows were buffered locally, never streamed — flush them all BEFORE the
-         * status flips the run, so the control plane stores every row. STREAM run: drain the run's
-         * in-flight posts so the last node's row is not refused against a terminal run; bounded (2 s) and
-         * fail-open.
+         * Production runs flush metadata JSON before the terminal status flips the run; Designer
+         * runs drain their in-flight log posts (bounded to 2 s).
          */
         @Override
         public boolean handOffLogs(String businessKey) {
@@ -271,30 +262,9 @@ public class RunStatusEventBridge {
                 }
                 return true;
             }
-            if (runLogModeRegistry != null && runLogModeRegistry.isBatch(businessKey)) {
-                return flushBatchLogs(businessKey);
-            }
             boolean drained = drainPendingLogs(businessKey);
             boolean lossy = dispatcher != null && dispatcher.consumeLossy(businessKey);
             return drained && !lossy;
-        }
-
-        /**
-         * Never throws; a failure still lets the caller report.
-         *
-         * @return {@code false} when the flush was refused; {@code true} when the rows are durable at the
-         * control plane or no flusher is wired.
-         */
-        private boolean flushBatchLogs(String businessKey) {
-            if (runLogBatchFlusher == null) {
-                return true;
-            }
-            try {
-                return runLogBatchFlusher.flush(businessKey);
-            } catch (Throwable t) {
-                log.warn("run-status bridge: BATCH flush failed (businessKey={})", businessKey);
-                return false;
-            }
         }
 
         /**

@@ -90,7 +90,7 @@ class RunDetailsCommandHandlerTest {
         when(repository.findByWorkflowExecutionIdOrderByCdateAsc("run-1")).thenReturn(List.of());
         JdbcTemplate jdbc = mock(JdbcTemplate.class);
         when(jdbc.queryForList(any(String.class), eq("run-1"))).thenReturn(List.of(
-                Map.of("purged_at", "2026-11-01T00:00:00Z", "reason", "workflow retention 7d")));
+                Map.of("PURGED_AT", "2026-11-01T00:00:00Z", "RETENTION_SUMMARY", "DAYS:7:SCHEDULED")));
 
         DaemonCommandOutcome outcome = handler(repository, mock(SandboxLogRowMapper.class), jdbc).handle(
                 new DaemonCommand("c1", RunDetailsCommandHandler.TYPE, null,
@@ -100,8 +100,37 @@ class RunDetailsCommandHandlerTest {
         JsonNode body = mapper.readTree(outcome.output());
         assertThat(body.path("status").asText()).isEqualTo("PURGED_BY_RETENTION");
         assertThat(body.path("purgedAt").asText()).isEqualTo("2026-11-01T00:00:00Z");
-        assertThat(body.path("policySummary").asText()).isEqualTo("workflow retention 7d");
+        assertThat(body.path("policySummary").asText()).isEqualTo("DAYS:7:SCHEDULED");
         assertThat(body.has("rows")).isFalse();
+    }
+
+    @Test
+    void overlaysOperatorInputOverridesOnLatestFailedRow() throws Exception {
+        SandboxLogRepository repository = mock(SandboxLogRepository.class);
+        SandboxLogEntity failed = SandboxLogEntity.builder()
+                .id("slog_fail").workflowExecutionId("run-1").nodeId("n1")
+                .nodeName("Step").status("FAILED").build();
+        when(repository.findByWorkflowExecutionIdOrderByCdateAsc("run-1")).thenReturn(List.of(failed));
+        com.studioquack.sqs.execution.store.OperatorInputOverrideStore overrides =
+                mock(com.studioquack.sqs.execution.store.OperatorInputOverrideStore.class);
+        com.studioquack.common.dto.flow.InOutValueDto editedIn = new com.studioquack.common.dto.flow.InOutValueDto();
+        editedIn.setPortValue("msg");
+        editedIn.setValue("fixed");
+        when(overrides.loadOverride("run-1", "n1")).thenReturn(java.util.Optional.of(List.of(editedIn)));
+        when(overrides.loadOutputOverride("run-1", "n1")).thenReturn(java.util.Optional.empty());
+
+        RunDetailsCommandHandler detailsHandler = handler(repository, new SandboxLogRowMapper(mapper, null), null);
+        org.springframework.test.util.ReflectionTestUtils.setField(
+                detailsHandler, "operatorInputOverrideStore", overrides);
+
+        DaemonCommandOutcome outcome = detailsHandler.handle(new DaemonCommand(
+                "c5", RunDetailsCommandHandler.TYPE, null,
+                "{\"workflowExecutionId\":\"run-1\",\"includeIo\":true}"));
+
+        assertThat(outcome.succeeded()).isTrue();
+        JsonNode row = mapper.readTree(outcome.output()).path("rows").get(0);
+        assertThat(row.path("editedInput").isArray()).isTrue();
+        assertThat(row.path("editedInput").get(0).path("value").asText()).isEqualTo("fixed");
     }
 
     @Test

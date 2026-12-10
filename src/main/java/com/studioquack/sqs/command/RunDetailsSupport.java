@@ -34,7 +34,7 @@ final class RunDetailsSupport {
     static final int MAX_RUN_FAMILY_SIZE = 256;
 
     private static final String TOMBSTONE_SQL =
-            "SELECT purged_at, reason FROM purged_run_tombstone WHERE workflow_execution_id = ?";
+            "SELECT purged_at, retention_summary, policy_mode FROM purged_run_tombstone WHERE workflow_execution_id = ?";
 
     private RunDetailsSupport() {
     }
@@ -212,7 +212,51 @@ final class RunDetailsSupport {
                 redact(scrubber, row.postureNote()),
                 redact(scrubber, row.cdate()),
                 redact(scrubber, row.logId()),
-                row.retry());
+                row.retry(),
+                keepIo ? scrubber.redactTree(row.editedInput()) : null,
+                keepIo ? scrubber.redactTree(row.editedOutput()) : null);
+    }
+
+    /**
+     * Attaches saved operator parameter edits onto each node's latest FAILED row when I/O is enabled.
+     */
+    static List<SandboxLogWireRow> overlayOverrides(
+            String runId,
+            List<SandboxLogWireRow> rows,
+            com.studioquack.sqs.execution.store.OperatorInputOverrideStore overrideStore,
+            boolean includeIo) {
+        if (!includeIo || overrideStore == null || rows == null || rows.isEmpty()
+                || runId == null || runId.isBlank()) {
+            return rows;
+        }
+        java.util.Map<String, Integer> latestFailedIdxByNode = new java.util.HashMap<>();
+        for (int i = 0; i < rows.size(); i++) {
+            SandboxLogWireRow row = rows.get(i);
+            if (row == null || row.nodeId() == null || row.nodeId().isBlank()) {
+                continue;
+            }
+            if ("FAILED".equalsIgnoreCase(row.status())) {
+                latestFailedIdxByNode.put(normalizeNodeId(row.nodeId()), i);
+            }
+        }
+        if (latestFailedIdxByNode.isEmpty()) {
+            return rows;
+        }
+        List<SandboxLogWireRow> updated = new ArrayList<>(rows);
+        for (Map.Entry<String, Integer> entry : latestFailedIdxByNode.entrySet()) {
+            String nodeId = entry.getKey();
+            int idx = entry.getValue();
+            try {
+                var editedIn = overrideStore.loadOverride(runId, nodeId).orElse(null);
+                var editedOut = overrideStore.loadOutputOverride(runId, nodeId).orElse(null);
+                if (editedIn != null || editedOut != null) {
+                    updated.set(idx, updated.get(idx).withEditedIo(editedIn, editedOut));
+                }
+            } catch (RuntimeException ignored) {
+                // Keep original row when override lookup fails.
+            }
+        }
+        return updated;
     }
 
     /**
@@ -230,9 +274,9 @@ final class RunDetailsSupport {
             }
             Map<String, Object> row = rows.get(0);
             Object purgedAt = first(row, "purged_at", "purgedAt");
-            Object reason = first(row, "reason", "policy_summary", "policySummary");
+            Object summary = first(row, "retention_summary", "retentionSummary", "policy_mode", "policyMode", "reason");
             return new Tombstone(purgedAt == null ? null : String.valueOf(purgedAt),
-                    reason == null ? null : String.valueOf(reason));
+                    summary == null ? null : String.valueOf(summary));
         } catch (DataAccessException missing) {
             return null;
         }
@@ -282,6 +326,11 @@ final class RunDetailsSupport {
         for (String key : keys) {
             if (row.containsKey(key) && row.get(key) != null) {
                 return row.get(key);
+            }
+            for (Map.Entry<String, Object> entry : row.entrySet()) {
+                if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(key) && entry.getValue() != null) {
+                    return entry.getValue();
+                }
             }
         }
         return null;

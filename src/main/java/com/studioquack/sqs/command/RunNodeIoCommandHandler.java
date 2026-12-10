@@ -41,6 +41,9 @@ public class RunNodeIoCommandHandler implements DaemonCommandHandler {
     private final ObjectProvider<SubProcessCompletionRegistry> subProcessRegistry;
     private final SubPiInvocationRepository subPiInvocationRepository;
 
+    @Autowired(required = false)
+    private com.studioquack.sqs.execution.store.OperatorInputOverrideStore operatorInputOverrideStore;
+
     public RunNodeIoCommandHandler(ObjectMapper objectMapper,
                                    SandboxLogRepository repository,
                                    SandboxLogRowMapper rowMapper,
@@ -116,8 +119,13 @@ public class RunNodeIoCommandHandler implements DaemonCommandHandler {
                 }
             }
             int maxStream = RunDetailsSupport.maxStreamBytes(payload.maxStreamBytes());
+            List<SandboxLogWireRow> mapped = RunDetailsSupport.overlayOverrides(
+                    runId,
+                    rowMapper.toWireRows(matched, SandboxLogRowMapper.FileMode.REF_ONLY),
+                    operatorInputOverrideStore,
+                    true);
             List<SandboxLogWireRow> rows = new ArrayList<>();
-            for (SandboxLogWireRow row : rowMapper.toWireRows(matched, SandboxLogRowMapper.FileMode.REF_ONLY)) {
+            for (SandboxLogWireRow row : mapped) {
                 rows.add(RunDetailsSupport.scrub(redactor, row, true, maxStream));
             }
             ObjectNode body = objectMapper.createObjectNode();

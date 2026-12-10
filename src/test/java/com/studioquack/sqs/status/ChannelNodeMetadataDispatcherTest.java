@@ -78,6 +78,34 @@ class ChannelNodeMetadataDispatcherTest {
         }
     }
 
+    @Test
+    void failedRecordFlushesImmediatelyWithoutWaitingForPeriodicTimer() throws Exception {
+        SqsChannelProperties props = new SqsChannelProperties();
+        props.setEnvId("env-1");
+        props.setBearer("tok");
+        try (MockBackend be = new MockBackend()) {
+            String path = "/be/v1/sqvm/environments/env-1/runs/run-fail/node-metadata/batch";
+            be.stubJson(path, 200, "{\"ok\":true,\"mode\":\"METADATA_ONLY\"}");
+            ChannelNodeMetadataDispatcher dispatcher = new ChannelNodeMetadataDispatcher(
+                    props, be.baseUrl(), new ChannelHttpClients(null), new ObjectMapper(),
+                    new OutboundBaseHolder());
+            try {
+                dispatcher.offer(new SandboxLogCallback.SandboxLogRecord(
+                        "run-fail", "node-1", "Step", "FAILED", 1, 10L, "python", "c1",
+                        null, null, "boom", null, null, null, null, "SCRIPT", null).withLogId("slog-fail"));
+
+                long deadline = System.currentTimeMillis() + 2_000L;
+                while (be.requests().isEmpty() && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(25);
+                }
+                assertThat(be.requests()).hasSize(1);
+                assertThat(be.requests().get(0).body()).contains("\"slog-fail\"");
+            } finally {
+                dispatcher.shutdown();
+            }
+        }
+    }
+
     private static ObjectProvider<SandboxLogCallback> providerOf(SandboxLogCallback mirror) {
         return new ObjectProvider<>() {
             @Override

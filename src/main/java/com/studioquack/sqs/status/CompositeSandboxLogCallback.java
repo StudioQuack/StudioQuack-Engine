@@ -54,17 +54,9 @@ public class CompositeSandboxLogCallback implements SandboxLogCallback {
             offerMetadata(logId == null ? record : record.withLogId(logId));
             return;
         }
-        if (isBatchRun(record.workflowExecutionId())) {
-            // BATCH run (event/webhook/timer/Duckbot/API): the row is kept locally and flushed in one
-            // batch at the terminal boundary, so it does NOT ride the per-node control-plane hop here.
-            log.debug("sandbox-log[composite]: run={} node={} is BATCH — buffered locally, not mirrored live",
-                    record.workflowExecutionId(), record.nodeId());
-            return;
-        }
         try {
             // The local row id rides the mirror copy as {@code logId}: the same attempt then carries
-            // the same identity on every lane (this STREAM post, a later BATCH flush, an on-demand
-            // pull), so the backend can recognise a re-delivery of one row versus a new attempt.
+            // the same identity on every lane, so the control plane can recognise a re-delivery.
             backendMirror().report(logId == null ? record : record.withLogId(logId));
         } catch (Exception e) {
             log.debug("sandbox-log[composite]: BE mirror fault ({})", e.toString());
@@ -88,10 +80,6 @@ public class CompositeSandboxLogCallback implements SandboxLogCallback {
             }
             return;
         }
-        if (isBatchRun(record.workflowExecutionId())) {
-            // BATCH run: STARTED markers are buffered locally too — no live per-node control-plane hop.
-            return;
-        }
         try {
             // Same identity threading as report(): the STARTED row's local id rides the mirror copy.
             backendMirror().reportStarted(logId == null ? record : record.withLogId(logId));
@@ -100,11 +88,6 @@ public class CompositeSandboxLogCallback implements SandboxLogCallback {
         }
     }
 
-    /**
-     * True when the run is registered {@link RunLogMode#BATCH}. A fail-open miss (unknown run, sub-PI
-     * child id, daemon restart) resolves to {@link RunLogMode#STREAM}, so the live mirror keeps its
-     * historical behaviour.
-     */
     private void offerMetadata(SandboxLogRecord record) {
         if (metadataDispatcher == null || record == null) {
             return;
@@ -122,16 +105,6 @@ public class CompositeSandboxLogCallback implements SandboxLogCallback {
         } catch (RuntimeException e) {
             // Fail closed to metadata-only if run-log-mode lookup fails.
             return true;
-        }
-    }
-
-    private boolean isBatchRun(String workflowExecutionId) {
-        try {
-            return runLogModeRegistry != null && runLogModeRegistry.isBatch(workflowExecutionId);
-        } catch (RuntimeException e) {
-            log.debug("sandbox-log[composite]: run-log-mode lookup failed ({}); defaulting to live mirror",
-                    e.toString());
-            return false;
         }
     }
 

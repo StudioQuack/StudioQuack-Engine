@@ -129,6 +129,7 @@ class LogRetentionEnforcerWorkflowPolicyTest {
     @Test
     void engineDefaultUnlimitedDeletesNothing() throws Exception {
         ReflectionTestUtils.setField(purge, "engineDefaultUnlimited", true);
+        ReflectionTestUtils.setField(purge, "maxRetentionDays", -1);
         String workflowId = "wf-default-" + UUID.randomUUID();
         savePolicy(workflowId, "ENGINE_DEFAULT", null, false);
         Seed old = seedFinished(workflowId, 40);
@@ -140,6 +141,7 @@ class LogRetentionEnforcerWorkflowPolicyTest {
     @Test
     void explicitSevenDayPolicyOnAnUnlimitedEngineStillDeletesExpiredRuns() throws Exception {
         ReflectionTestUtils.setField(purge, "engineDefaultUnlimited", true);
+        ReflectionTestUtils.setField(purge, "maxRetentionDays", -1);
         String workflowId = "wf-finite-" + UUID.randomUUID();
         savePolicy(workflowId, "DAYS", 7, false);
         Seed old = seedFinished(workflowId, 10);
@@ -152,6 +154,7 @@ class LogRetentionEnforcerWorkflowPolicyTest {
 
     @Test
     void legalHoldDeletesNothing() throws Exception {
+        ReflectionTestUtils.setField(purge, "maxRetentionDays", 30);
         String workflowId = "wf-hold-" + UUID.randomUUID();
         savePolicy(workflowId, "DAYS", 7, true);
         Seed old = seedFinished(workflowId, 30);
@@ -163,6 +166,7 @@ class LogRetentionEnforcerWorkflowPolicyTest {
     @Test
     void engineDefaultThirtyDaysDeletesOnlyOlderFinishedRuns() throws Exception {
         ReflectionTestUtils.setField(purge, "engineDefaultUnlimited", false);
+        ReflectionTestUtils.setField(purge, "maxRetentionDays", 30);
         String workflowId = "wf-30-" + UUID.randomUUID();
         savePolicy(workflowId, "ENGINE_DEFAULT", null, false);
         Seed old = seedFinished(workflowId, 40);
@@ -170,6 +174,54 @@ class LogRetentionEnforcerWorkflowPolicyTest {
         assertTrue(enforcer.purgeForWorkflow(workflowId, "SCHEDULED") >= 1);
         assertFalse(contextRepository.existsById(old.nodeRefId()));
         assertTrue(contextRepository.existsById(young.nodeRefId()));
+    }
+
+    @Test
+    void selfHostedClampsUnlimitedAndLongPoliciesToThirtyDaysAndPurgesUnregisteredRuns() throws Exception {
+        ReflectionTestUtils.setField(purge, "engineDefaultUnlimited", false);
+        ReflectionTestUtils.setField(purge, "maxRetentionDays", 30);
+        String unlimitedWf = "wf-unlim-" + UUID.randomUUID();
+        savePolicy(unlimitedWf, "UNLIMITED", null, false);
+        Seed oldUnlimited = seedFinished(unlimitedWf, 35);
+        Seed youngUnlimited = seedFinished(unlimitedWf, 20);
+
+        String longDaysWf = "wf-long-" + UUID.randomUUID();
+        savePolicy(longDaysWf, "DAYS", 90, false);
+        Seed oldLong = seedFinished(longDaysWf, 35);
+        Seed youngLong = seedFinished(longDaysWf, 25);
+
+        String undeployedWf = "wf-undeployed-" + UUID.randomUUID();
+        Seed oldUndeployed = seedFinished(undeployedWf, 35);
+        Seed youngUndeployed = seedFinished(undeployedWf, 15);
+
+        assertTrue(enforcer.enforceWorkflowPolicies() >= 3);
+        assertFalse(contextRepository.existsById(oldUnlimited.nodeRefId()));
+        assertTrue(contextRepository.existsById(youngUnlimited.nodeRefId()));
+        assertFalse(contextRepository.existsById(oldLong.nodeRefId()));
+        assertTrue(contextRepository.existsById(youngLong.nodeRefId()));
+        assertFalse(contextRepository.existsById(oldUndeployed.nodeRefId()));
+        assertTrue(contextRepository.existsById(youngUndeployed.nodeRefId()));
+        assertTrue(tombstones.findById(oldUnlimited.runId).isPresent());
+        assertTrue(tombstones.findById(oldUndeployed.runId).isPresent());
+
+        // Real H2 tombstone lookup via RunDetailsSupport must resolve retention_summary without error.
+        Object tombstone = ReflectionTestUtils.invokeMethod(
+                Class.forName("com.studioquack.sqs.command.RunDetailsSupport"),
+                "tombstone", jdbc, oldUnlimited.runId);
+        assertNotNull(tombstone, "RunDetailsSupport.tombstone must read purged_run_tombstone on H2");
+    }
+
+    @Test
+    void unlimitedTierHonorsUnlimitedPolicy() throws Exception {
+        ReflectionTestUtils.setField(purge, "engineDefaultUnlimited", true);
+        ReflectionTestUtils.setField(purge, "maxRetentionDays", -1);
+        String wf = "wf-pro-unlim-" + UUID.randomUUID();
+        savePolicy(wf, "UNLIMITED", null, false);
+        Seed old = seedFinished(wf, 60);
+
+        assertEquals(0, enforcer.purgeForWorkflow(wf, "SCHEDULED"));
+        assertTrue(contextRepository.existsById(old.nodeRefId()));
+        assertFalse(tombstones.findById(old.runId).isPresent());
     }
 
     @Test
