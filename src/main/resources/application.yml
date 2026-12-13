@@ -42,6 +42,11 @@ sqs:
   # Control-plane base URL; HTTPS is required for non-loopback endpoints.
   backend:
     base-url: ${SQS_BE_BASE_URL:https://api.studioquack.com}
+  update:
+    require-expires-at: ${SQS_UPDATE_REQUIRE_EXPIRES_AT:}
+  oci:
+    ingest:
+      require-digest: true
   channel:
     # Directory for channel credentials and mesh key material.
     data-dir: ${SQS_DATA_DIR:./data}/channel

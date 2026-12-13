@@ -179,6 +179,14 @@ public class SqsChannelBootstrap {
         this.enrollmentStatus = enrollmentStatus;
     }
 
+    private com.studioquack.sqs.persistence.PostEnrollmentMaintenance postEnrollment;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setPostEnrollmentMaintenance(
+            com.studioquack.sqs.persistence.PostEnrollmentMaintenance postEnrollment) {
+        this.postEnrollment = postEnrollment;
+    }
+
     public SqsChannelBootstrap(SqsChannelProperties props,
                                @Value("${sqs.backend.base-url:}") String backendBaseUrl,
                                MtlsIdentity channelMtlsIdentity,
@@ -407,6 +415,10 @@ public class SqsChannelBootstrap {
         startNetWatchdog(resolver);
         startNetStatusWatcher();
         startMtlsRotationLoop(environmentBase);
+        // Scrub VM provisioning files and seal legacy columns once enrolment succeeds.
+        if (postEnrollment != null) {
+            postEnrollment.afterEnrollment(props.getBearer());
+        }
         log.info("channel: bootstrap complete env={}", props.getEnvId());
     }
 

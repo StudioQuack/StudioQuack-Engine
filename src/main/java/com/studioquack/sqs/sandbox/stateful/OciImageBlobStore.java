@@ -1,6 +1,8 @@
 package com.studioquack.sqs.sandbox.stateful;
 
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
@@ -25,9 +27,17 @@ import java.util.HexFormat;
 public class OciImageBlobStore {
 
     private final StatefulRuntimeProperties props;
+    private final boolean requireDigest;
 
     public OciImageBlobStore(StatefulRuntimeProperties props) {
+        this(props, true);
+    }
+
+    @Autowired
+    public OciImageBlobStore(StatefulRuntimeProperties props,
+                             @Value("${sqs.oci.ingest.require-digest:true}") boolean requireDigest) {
         this.props = props;
+        this.requireDigest = requireDigest;
     }
 
     /**
@@ -72,10 +82,18 @@ public class OciImageBlobStore {
      * or oversized upload fails.
      */
     public StoredBlob store(String ref, InputStream in) throws IOException {
-        return store(ref, in, MAX_BLOB_BYTES);
+        return store(ref, in, MAX_BLOB_BYTES, null);
+    }
+
+    public StoredBlob store(String ref, InputStream in, String expectedSha256) throws IOException {
+        return store(ref, in, MAX_BLOB_BYTES, expectedSha256);
     }
 
     StoredBlob store(String ref, InputStream in, long maxBytes) throws IOException {
+        return store(ref, in, maxBytes, null);
+    }
+
+    StoredBlob store(String ref, InputStream in, long maxBytes, String expectedSha256) throws IOException {
         Path target = hashedPathFor(ref);
         Path blobDir = target.getParent();
         Files.createDirectories(blobDir);
@@ -93,11 +111,22 @@ public class OciImageBlobStore {
                     n += r;
                 }
             }
+            String actual = sha256Hex(tmp);
+            if (expectedSha256 != null && !expectedSha256.isBlank()) {
+                String expected = normalizeSha256(expectedSha256);
+                if (expected == null) {
+                    throw new BadDigest("Expected SHA-256 must be 64 hex characters.");
+                }
+                if (!expected.equals(actual)) {
+                    throw new DigestMismatch("Uploaded blob does not match the expected SHA-256.");
+                }
+            }
             try {
                 Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } catch (AtomicMoveNotSupportedException ex) {
                 Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
             }
+            Files.writeString(sidecar(target), actual, StandardCharsets.UTF_8);
         } finally {
             Files.deleteIfExists(tmp);
         }
@@ -105,12 +134,78 @@ public class OciImageBlobStore {
         if (!legacy.equals(target)) {
             try {
                 Files.deleteIfExists(legacy);
+                Files.deleteIfExists(sidecar(legacy));
             } catch (IOException ignore) {
                 // Best-effort cleanup of superseded legacy filename after atomic replacement.
             }
         }
         log.info("oci-blob stored ref={} path={} bytes={}", ref, target, n);
         return new StoredBlob(target, n);
+    }
+
+    /**
+     * Re-hashes {@code ref} before {@code podman load}. A missing pin is written from the bytes on
+     * disk when digest checks are required. A mismatch is refused.
+     */
+    public void verifyForLoad(String ref, String expectedSha256) throws IOException {
+        Path tar = pathFor(ref);
+        if (!Files.isRegularFile(tar)) {
+            throw new IOException("no blob");
+        }
+        String actual = sha256Hex(tar);
+        String pinned = readSidecar(tar);
+        String expected = null;
+        if (expectedSha256 != null && !expectedSha256.isBlank()) {
+            expected = normalizeSha256(expectedSha256);
+            if (expected == null) {
+                throw new BadDigest("Expected SHA-256 must be 64 hex characters.");
+            }
+        }
+        if (pinned == null && expected == null) {
+            if (requireDigest) {
+                Files.writeString(sidecar(tar), actual, StandardCharsets.UTF_8);
+            }
+            return;
+        }
+        if (pinned != null && !pinned.equalsIgnoreCase(actual)) {
+            throw new DigestMismatch("tarball does not match the pinned SHA-256");
+        }
+        if (expected != null && !expected.equalsIgnoreCase(actual)) {
+            throw new DigestMismatch("tarball does not match the expected SHA-256");
+        }
+        if (pinned == null) {
+            Files.writeString(sidecar(tar), actual, StandardCharsets.UTF_8);
+        }
+    }
+
+    private static String readSidecar(Path blob) throws IOException {
+        Path side = sidecar(blob);
+        if (!Files.isRegularFile(side)) {
+            return null;
+        }
+        String value = Files.readString(side).trim();
+        return value.isEmpty() ? null : value;
+    }
+
+    static String normalizeSha256(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String value = raw.trim();
+        if (value.regionMatches(true, 0, "sha256:", 0, "sha256:".length())) {
+            value = value.substring("sha256:".length());
+        }
+        if (value.length() != 64) {
+            return null;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) {
+                return null;
+            }
+        }
+        return value.toLowerCase(java.util.Locale.ROOT);
     }
 
     /** Writes the digest pinned for {@code ref}. A later load refuses a blob that no longer matches. */
@@ -179,6 +274,20 @@ public class OciImageBlobStore {
     public static final class TooLarge extends IOException {
         public TooLarge(long maxBytes) {
             super("OCI blob exceeded " + maxBytes + " bytes");
+        }
+    }
+
+    /** The uploaded bytes do not match the caller's SHA-256. The previous tarball is left in place. */
+    public static final class DigestMismatch extends IOException {
+        public DigestMismatch(String message) {
+            super(message);
+        }
+    }
+
+    /** The caller supplied a SHA-256 that is not 64 hex characters. */
+    public static final class BadDigest extends IOException {
+        public BadDigest(String message) {
+            super(message);
         }
     }
 

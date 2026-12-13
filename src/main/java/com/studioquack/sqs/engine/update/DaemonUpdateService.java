@@ -103,6 +103,9 @@ public class DaemonUpdateService {
     /** Injected true in production. Direct construction leaves the .sig.v2 fallback available. */
     @Value("${sqs.release.signing.require-v3:true}")
     private boolean requireReleaseV3;
+    /** Blank uses the stamped build time. {@code true} refuses a manifest with no expiresAt. */
+    @Value("${sqs.update.require-expires-at:}")
+    private String requireExpiresAt;
     private final DaemonLifecycleService lifecycle;
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "sqs-daemon-update");
@@ -435,7 +438,8 @@ public class DaemonUpdateService {
             throw new IllegalStateException("no " + product + " " + os + " bootjar in the release manifest");
         }
         Path stateFile = UpdateDiskCheck.dataDir(jar).resolve(INSTALLED_VERSION_STATE_REL);
-        verifyManifestFreshnessAndAntiRollback(root, match, stateFile);
+        verifyManifestFreshnessAndAntiRollback(root, match, stateFile, ReleaseIdentity.load(),
+                parsedRequireExpiresAt());
 
         String sha = match.path("sha256").asText("").trim();
         String sha512 = match.path("sha512").asText("").trim();
@@ -546,18 +550,30 @@ public class DaemonUpdateService {
         return HexFormat.of().formatHex(digest.digest());
     }
 
-    record VersionState(String version, String builtAt) {
+    record VersionState(String version, String builtAt, String channel) {
+        VersionState(String version, String builtAt) {
+            this(version, builtAt, null);
+        }
     }
 
     /** Refuse a release older than the installed build unless the manifest sets allowRollback. */
     static void verifyManifestFreshnessAndAntiRollback(JsonNode root, JsonNode artifact, Path stateFile) {
-        verifyManifestFreshnessAndAntiRollback(root, artifact, stateFile, ReleaseIdentity.load());
+        verifyManifestFreshnessAndAntiRollback(root, artifact, stateFile, ReleaseIdentity.load(), null);
     }
 
     static void verifyManifestFreshnessAndAntiRollback(JsonNode root, JsonNode artifact, Path stateFile,
                                                        VersionState embedded) {
+        verifyManifestFreshnessAndAntiRollback(root, artifact, stateFile, embedded, null);
+    }
+
+    static void verifyManifestFreshnessAndAntiRollback(JsonNode root, JsonNode artifact, Path stateFile,
+                                                       VersionState embedded, Boolean requireExpiresAt) {
         String expiresAt = firstNonBlankText(artifact, root, "expiresAt");
-        if (expiresAt != null) {
+        if (expiresAt == null) {
+            if (expiresAtRequired(requireExpiresAt, embedded)) {
+                throw new SecurityException("release manifest is missing expiresAt");
+            }
+        } else {
             Instant exp;
             try {
                 exp = Instant.parse(expiresAt);
@@ -574,45 +590,110 @@ public class DaemonUpdateService {
         }
         String candidateVersion = firstNonBlankText(artifact, root, "version");
         String candidateBuiltAt = firstNonBlankText(artifact, root, "builtAt");
+        String candidateChannel = firstNonBlankText(artifact, root, "channel");
         VersionState installed = releaseFloor(readVersionState(stateFile), embedded);
-        if (installed == null || installed.version() == null || candidateVersion == null) {
+        boolean versionsComparable = installed != null && installed.version() != null && candidateVersion != null;
+        if (versionsComparable) {
+            int cmp = compareSemver(candidateVersion, installed.version());
+            if (cmp < 0) {
+                throw new SecurityException("refusing version downgrade from "
+                        + installed.version() + " to " + candidateVersion);
+            }
+            if (cmp == 0) {
+                refuseOlderBuiltAt(candidateBuiltAt, installed.builtAt(), candidateVersion);
+            }
             return;
         }
-        int cmp = compareSemver(candidateVersion, installed.version());
-        if (cmp < 0) {
-            throw new SecurityException("refusing version downgrade from "
-                    + installed.version() + " to " + candidateVersion);
+        if (installed == null || installed.builtAt() == null || candidateBuiltAt == null) {
+            return;
         }
-        if (cmp == 0 && installed.builtAt() != null && candidateBuiltAt != null) {
-            try {
-                Instant candInst = Instant.parse(candidateBuiltAt);
-                Instant instInst = Instant.parse(installed.builtAt());
-                if (candInst.isBefore(instInst)) {
-                    throw new SecurityException("refusing older build timestamp for version "
-                            + candidateVersion + " (" + candidateBuiltAt + " < " + installed.builtAt() + ")");
-                }
-            } catch (SecurityException se) {
-                throw se;
-            } catch (Exception ignored) {
-                // Non-ISO informational build label — semver equality already verified.
+        if (channelChanged(installed.channel(), candidateChannel)) {
+            return;
+        }
+        refuseOlderBuiltAt(candidateBuiltAt, installed.builtAt(), null);
+    }
+
+    /** Blank configuration follows the identity stamped into this build. */
+    static boolean expiresAtRequired(Boolean configured, VersionState identity) {
+        if (configured != null) {
+            return configured;
+        }
+        if (identity == null || identity.builtAt() == null) {
+            return false;
+        }
+        try {
+            return Instant.parse(identity.builtAt()).isAfter(Instant.parse("2026-12-13T00:00:00Z"));
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    private Boolean parsedRequireExpiresAt() {
+        if (requireExpiresAt == null || requireExpiresAt.isBlank()) {
+            return null;
+        }
+        return Boolean.parseBoolean(requireExpiresAt.trim());
+    }
+
+    private static boolean channelChanged(String installed, String candidate) {
+        return installed != null && candidate != null && !installed.equals(candidate);
+    }
+
+    private static void refuseOlderBuiltAt(String candidateBuiltAt, String installedBuiltAt, String version) {
+        if (candidateBuiltAt == null || installedBuiltAt == null) {
+            return;
+        }
+        try {
+            if (Instant.parse(candidateBuiltAt).isBefore(Instant.parse(installedBuiltAt))) {
+                String label = version == null ? "" : " for version " + version;
+                throw new SecurityException("refusing older build timestamp" + label
+                        + " (" + candidateBuiltAt + " < " + installedBuiltAt + ")");
             }
+        } catch (SecurityException se) {
+            throw se;
+        } catch (Exception ignored) {
+            // Non-ISO informational build label — semver equality already verified.
         }
     }
 
     /** The higher of the marker and the identity stamped into this build. A null side is ignored. */
     static VersionState releaseFloor(VersionState marker, VersionState embedded) {
-        if (marker == null || marker.version() == null) {
-            return embedded == null || embedded.version() == null ? null : embedded;
+        if (marker == null) {
+            return embedded;
         }
-        if (embedded == null || embedded.version() == null) {
+        if (embedded == null) {
             return marker;
+        }
+        if (marker.version() == null || embedded.version() == null) {
+            String version = marker.version() != null ? marker.version() : embedded.version();
+            String builtAt = laterBuiltAt(marker.builtAt(), embedded.builtAt());
+            String channel = marker.channel() != null ? marker.channel() : embedded.channel();
+            if (version == null && builtAt == null) {
+                return null;
+            }
+            return new VersionState(version, builtAt, channel);
         }
         int cmp = compareSemver(marker.version(), embedded.version());
         boolean markerNewer = cmp > 0 || (cmp == 0 && !instantBefore(marker.builtAt(), embedded.builtAt()));
         VersionState primary = markerNewer ? marker : embedded;
         VersionState secondary = markerNewer ? embedded : marker;
         String builtAt = primary.builtAt() != null ? primary.builtAt() : secondary.builtAt();
-        return new VersionState(primary.version(), builtAt);
+        String channel = primary.channel() != null ? primary.channel() : secondary.channel();
+        return new VersionState(primary.version(), builtAt, channel);
+    }
+
+    private static String laterBuiltAt(String a, String b) {
+        if (a == null) {
+            return b;
+        }
+        if (b == null) {
+            return a;
+        }
+        try {
+            return Instant.parse(a).isBefore(Instant.parse(b)) ? b : a;
+        } catch (Exception ex) {
+            return a;
+        }
     }
 
     private static boolean instantBefore(String earlier, String later) {
@@ -628,18 +709,23 @@ public class DaemonUpdateService {
 
     private void seedInstalledIdentity() {
         try {
-            VersionState embedded = ReleaseIdentity.load();
-            if (embedded == null || embedded.version() == null) {
-                return;
-            }
             Path stateFile = UpdateDiskCheck.dataDir(runningJar()).resolve(INSTALLED_VERSION_STATE_REL);
-            if (readVersionState(stateFile) != null) {
-                return;
-            }
-            recordVersionState(stateFile, embedded);
+            seedInstalledMarker(stateFile, ReleaseIdentity.load());
         } catch (Exception ex) {
             log.warn("daemon-update: could not seed the installed version: {}", ex.toString());
         }
+    }
+
+    /** Writes the running build onto disk when no marker exists yet. */
+    static boolean seedInstalledMarker(Path stateFile, VersionState embedded) {
+        if (stateFile == null || embedded == null || embedded.version() == null || embedded.builtAt() == null) {
+            return false;
+        }
+        if (readVersionState(stateFile) != null) {
+            return false;
+        }
+        recordVersionState(stateFile, embedded);
+        return readVersionState(stateFile) != null;
     }
 
     static VersionState readVersionState(Path stateFile) {
@@ -651,7 +737,11 @@ public class DaemonUpdateService {
             p.load(new ByteArrayInputStream(Files.readAllBytes(stateFile)));
             String ver = trimToNull(p.getProperty("version"));
             String builtAt = trimToNull(p.getProperty("builtAt"));
-            return ver == null ? null : new VersionState(ver, builtAt);
+            String channel = trimToNull(p.getProperty("channel"));
+            if (ver == null && builtAt == null) {
+                return null;
+            }
+            return new VersionState(ver, builtAt, channel);
         } catch (Exception ex) {
             log.warn("daemon-update: could not read {}: {}", stateFile, ex.getMessage());
             return null;
@@ -668,7 +758,8 @@ public class DaemonUpdateService {
         }
         recordVersionState(stateFile, new VersionState(
                 candidateVersion,
-                firstNonBlankText(artifact, root, "builtAt")));
+                firstNonBlankText(artifact, root, "builtAt"),
+                firstNonBlankText(artifact, root, "channel")));
     }
 
     static void recordVersionState(Path stateFile, VersionState state) {
@@ -680,6 +771,9 @@ public class DaemonUpdateService {
             p.setProperty("version", state.version());
             if (state.builtAt() != null) {
                 p.setProperty("builtAt", state.builtAt());
+            }
+            if (state.channel() != null) {
+                p.setProperty("channel", state.channel());
             }
             p.setProperty("updatedAt", Instant.now().toString());
             ByteArrayOutputStream baos = new ByteArrayOutputStream();

@@ -103,4 +103,17 @@ class DaemonUpdateServiceJarPathTest {
         assertThrows(IOException.class, () -> DaemonUpdateService.streamBoundedWithSha256(
                 new ByteArrayInputStream(payload), dest, 8L));
     }
+
+    @Test
+    void requireExpiresAt_rejectsAMissingStampAndAcceptsAFutureOne() throws Exception {
+        ObjectMapper om = new ObjectMapper();
+        var identity = new DaemonUpdateService.VersionState("1.5.2", "2026-11-10T10:00:00Z");
+        var missing = om.readTree("{\"version\":\"1.5.2\",\"builtAt\":\"2026-11-10T10:00:00Z\"}");
+        assertThrows(SecurityException.class, () -> DaemonUpdateService.verifyManifestFreshnessAndAntiRollback(
+                missing, null, null, identity, Boolean.TRUE));
+        String future = Instant.now().plusSeconds(3_600).toString();
+        var stamped = om.readTree("{\"version\":\"1.5.2\",\"builtAt\":\"2026-11-10T10:00:00Z\",\"expiresAt\":\""
+                + future + "\"}");
+        DaemonUpdateService.verifyManifestFreshnessAndAntiRollback(stamped, null, null, identity, Boolean.TRUE);
+    }
 }

@@ -111,6 +111,14 @@ public class OsKeychainContextKeyProvider implements ContextKeyProvider {
         return existing;
     }
 
+    /** Drops a cached absence so a later read can install the seal key. */
+    public synchronized void clearNegativeCache() {
+        if (resolved && (cachedKey == null || cachedKey.isEmpty())) {
+            resolved = false;
+            cachedKey = null;
+        }
+    }
+
     private static String newKeyBase64() {
         byte[] raw = new byte[NEW_KEY_BYTES];
         RANDOM.nextBytes(raw);

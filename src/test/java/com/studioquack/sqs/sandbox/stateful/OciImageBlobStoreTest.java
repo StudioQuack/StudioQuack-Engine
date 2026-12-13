@@ -75,6 +75,49 @@ class OciImageBlobStoreTest {
         Files.writeString(legacy, "legacy-tar");
         assertEquals(legacy, s.pathFor("legacy/img:2"));
     }
+
+    @Test
+    void store_alwaysWritesSha256Sidecar() throws Exception {
+        OciImageBlobStore s = store();
+        byte[] body = "tar-bytes".getBytes(StandardCharsets.UTF_8);
+        s.store("img:1", new ByteArrayInputStream(body), body.length);
+        String hex = sha256(body);
+        assertEquals(hex, s.pinnedSha256("img:1"));
+        assertEquals(hex, Files.readString(Path.of(s.pathFor("img:1").toString() + ".sha256")).trim());
+    }
+
+    @Test
+    void load_backfillsMissingSidecar_andRefusesTamper() throws Exception {
+        OciImageBlobStore s = store();
+        Path tar = s.pathFor("legacy/img:9");
+        Files.createDirectories(tar.getParent());
+        byte[] body = "legacy-tar".getBytes(StandardCharsets.UTF_8);
+        Files.write(tar, body);
+        assertNull(s.pinnedSha256("legacy/img:9"));
+        s.verifyForLoad("legacy/img:9", null);
+        assertEquals(sha256(body), s.pinnedSha256("legacy/img:9"));
+
+        Files.write(tar, "tampered".getBytes(StandardCharsets.UTF_8));
+        assertThrows(OciImageBlobStore.DigestMismatch.class, () -> s.verifyForLoad("legacy/img:9", null));
+    }
+
+    @Test
+    void requireDigestFalse_skipsBackfill_butStillRefusesABadPin() throws Exception {
+        StatefulRuntimeProperties props = new StatefulRuntimeProperties();
+        props.setBlobStore(tmp.resolve("blobs-optional").toString());
+        OciImageBlobStore s = new OciImageBlobStore(props, false);
+        Path tar = s.pathFor("img:opt");
+        Files.createDirectories(tar.getParent());
+        Files.write(tar, "plain".getBytes(StandardCharsets.UTF_8));
+        s.verifyForLoad("img:opt", null);
+        assertNull(s.pinnedSha256("img:opt"));
+        Files.writeString(Path.of(tar.toString() + ".sha256"), "ab".repeat(32));
+        assertThrows(OciImageBlobStore.DigestMismatch.class, () -> s.verifyForLoad("img:opt", null));
+    }
+
+    private static String sha256(byte[] body) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(body));
+    }
 }
 
 class OciImageBlobIngestServiceTest {
@@ -135,13 +178,31 @@ class OciImageBlobIngestServiceTest {
         assertEquals(400, mismatch.httpStatus());
         assertEquals("Error_DigestMismatch", mismatch.body().get("errorCode"));
         verify(manager, times(1)).loadImage(any(), any(), any());
-        assertFalse(Files.exists(blobStore.pathFor("my-image")));
-        assertNull(blobStore.pinnedSha256("my-image"));
+        assertEquals("hello-tar", Files.readString(blobStore.pathFor("my-image")));
+        assertEquals(digest, blobStore.pinnedSha256("my-image"));
 
         OciImageBlobIngestService.Result bad = ingest.ingest(
                 "my-image", "env", "n", new ByteArrayInputStream(body), "tok", "not-a-digest");
         assertEquals(400, bad.httpStatus());
         assertEquals("Error_BadDigest", bad.body().get("errorCode"));
+    }
+
+    @Test
+    void ingest_withoutExpectedDigest_stillPinsSha256_whenRequired() throws Exception {
+        StatefulRuntimeProperties props = new StatefulRuntimeProperties();
+        props.setBlobStore(tmp.resolve("blobs-required").toString());
+        props.setUploadToken("tok");
+        OciImageBlobStore blobStore = new OciImageBlobStore(props, true);
+        StatefulInstanceManager manager = mock(StatefulInstanceManager.class);
+        when(manager.loadImage(any(), any(), any())).thenReturn(
+                new StatefulInstanceManager.LoadResult("img:req", "sha256:abc", StatefulStatus.LOADED));
+        OciImageBlobIngestService ingest =
+                new OciImageBlobIngestService(props, blobStore, manager, mock(OciImageDigestReporter.class), true);
+        byte[] body = "required-tar".getBytes(StandardCharsets.UTF_8);
+        OciImageBlobIngestService.Result ok = ingest.ingest(
+                "img:req", "env", "n", new ByteArrayInputStream(body), "tok");
+        assertEquals(200, ok.httpStatus());
+        assertEquals(sha256(body), blobStore.pinnedSha256("img:req"));
     }
 
     private static String sha256(byte[] body) throws Exception {

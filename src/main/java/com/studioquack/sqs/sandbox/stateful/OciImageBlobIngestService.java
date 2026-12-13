@@ -47,7 +47,7 @@ public class OciImageBlobIngestService {
                                      OciImageBlobStore blobStore,
                                      StatefulInstanceManager manager,
                                      OciImageDigestReporter digestReporter,
-                                     @Value("${sqs.oci.ingest.require-digest:false}") boolean requireDigest) {
+                                     @Value("${sqs.oci.ingest.require-digest:true}") boolean requireDigest) {
         this.props = props;
         this.blobStore = blobStore;
         this.manager = manager;
@@ -103,17 +103,21 @@ public class OciImageBlobIngestService {
             log.warn("oci-image upload rejected reason=invalid_token ref={}", ref);
             return error(401, "Error_InvalidToken", "Invalid upload token.");
         }
-        if (requireDigest && (expectedSha256 == null || expectedSha256.isBlank())) {
-            return error(400, "Error_MissingDigest", "X-SQ-Expected-Sha256 is required.");
-        }
-
-        // 2) Stream the tarball to the blob store (512 MiB ceiling), then podman load.
+        // 2) Stream the tarball to the blob store (512 MiB ceiling). The SHA-256 pin is written
+        // before the bytes replace any previous tarball.
         OciImageBlobStore.StoredBlob stored;
         try (InputStream in = body) {
-            stored = blobStore.store(ref, in);
+            stored = (expectedSha256 == null || expectedSha256.isBlank())
+                    ? blobStore.store(ref, in)
+                    : blobStore.store(ref, in, expectedSha256);
         } catch (OciImageBlobStore.TooLarge e) {
             log.warn("oci-image upload rejected reason=too_large ref={}: {}", ref, e.getMessage());
             return error(413, "Error_RequestBodyTooLarge", e.getMessage());
+        } catch (OciImageBlobStore.BadDigest e) {
+            return error(400, "Error_BadDigest", e.getMessage());
+        } catch (OciImageBlobStore.DigestMismatch e) {
+            log.warn("oci-image upload rejected reason=digest_mismatch ref={}", ref);
+            return error(400, "Error_DigestMismatch", e.getMessage());
         } catch (Exception e) {
             log.warn("oci-image upload stream failed ref={}: {}", ref, e.toString());
             return error(500, "Error_UploadFailed", "Failed to store the uploaded image blob.");
@@ -121,34 +125,9 @@ public class OciImageBlobIngestService {
         if (stored.bytes() <= 0) {
             return error(400, "Error_EmptyUpload", "The uploaded image blob was empty.");
         }
-        if (expectedSha256 != null && !expectedSha256.isBlank()) {
-            String expected = normalizeSha256(expectedSha256);
-            if (expected == null) {
-                deleteQuietly(stored.path());
-                return error(400, "Error_BadDigest", "Expected SHA-256 must be 64 hex characters.");
-            }
-            String actual;
-            try {
-                actual = sha256Hex(stored.path());
-            } catch (IOException e) {
-                deleteQuietly(stored.path());
-                log.warn("oci-image upload digest failed ref={}: {}", ref, e.toString());
-                return error(500, "Error_UploadFailed", "Failed to hash the uploaded image blob.");
-            }
-            if (!MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
-                    actual.getBytes(StandardCharsets.UTF_8))) {
-                deleteQuietly(stored.path());
-                log.warn("oci-image upload rejected reason=digest_mismatch ref={}", ref);
-                return error(400, "Error_DigestMismatch",
-                        "Uploaded blob does not match the expected SHA-256.");
-            }
-            try {
-                blobStore.pinSha256(ref, expected);
-            } catch (IOException e) {
-                deleteQuietly(stored.path());
-                log.warn("oci-image upload digest pin failed ref={}: {}", ref, e.toString());
-                return error(500, "Error_UploadFailed", "Failed to record the expected SHA-256.");
-            }
+        if (requireDigest && blobStore.pinnedSha256(ref) == null) {
+            deleteQuietly(stored.path());
+            return error(500, "Error_UploadFailed", "Failed to record the SHA-256.");
         }
         if (expectedSha512 != null && !expectedSha512.isBlank()) {
             String expected = normalizeSha512(expectedSha512);
@@ -236,25 +215,6 @@ public class OciImageBlobIngestService {
             }
         }
         return value.toLowerCase(Locale.ROOT);
-    }
-
-    private static String sha256Hex(Path path) throws IOException {
-        MessageDigest digest;
-        try {
-            digest = MessageDigest.getInstance("SHA-256");
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256 unavailable", e);
-        }
-        try (InputStream in = Files.newInputStream(path)) {
-            byte[] buf = new byte[64 * 1024];
-            int n;
-            while ((n = in.read(buf)) >= 0) {
-                if (n > 0) {
-                    digest.update(buf, 0, n);
-                }
-            }
-        }
-        return HexFormat.of().formatHex(digest.digest());
     }
 
     private static String sha512Hex(Path path) throws IOException {

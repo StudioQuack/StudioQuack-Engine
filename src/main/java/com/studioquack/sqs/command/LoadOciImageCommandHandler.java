@@ -76,7 +76,7 @@ public class LoadOciImageCommandHandler implements DaemonCommandHandler {
             return DaemonCommandOutcome.failed("load-oci-image: platform-managed image ref refused");
         }
         try {
-            LoadResult result = manager.loadImage(envId, ref, displayName);
+            LoadResult result = manager.loadImage(envId, ref, displayName, text(payload, "expectedSha256"));
             return DaemonCommandOutcome.ok(objectMapper.writeValueAsString(result));
         } catch (Exception ex) {
             log.warn("load-oci-image.failed ref={}: {}", ref, ex.toString());

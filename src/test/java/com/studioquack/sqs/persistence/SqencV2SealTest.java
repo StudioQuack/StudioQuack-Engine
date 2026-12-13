@@ -17,6 +17,7 @@ class SqencV2SealTest {
     @BeforeEach
     @AfterEach
     void clear() {
+        SqencV2Seal.onInstalled(null);
         SqencV2Seal.install(null);
         SqencV2Aad.clear();
     }

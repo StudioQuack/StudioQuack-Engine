@@ -7,11 +7,14 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.Properties;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Refuse a release whose manifest time is earlier than the installed build. */
 class DaemonUpdateAntiRollbackTest {
@@ -110,6 +113,48 @@ class DaemonUpdateAntiRollbackTest {
     }
 
     @Test
+    void freshInstall_seedsMarkerFromTheRunningBuild(@TempDir Path tmp) throws Exception {
+        Path state = tmp.resolve("installed-version.state");
+        assertTrue(DaemonUpdateService.seedInstalledMarker(state, floor(V, T2)));
+        DaemonUpdateService.VersionState read = DaemonUpdateService.readVersionState(state);
+        assertEquals(V, read.version());
+        assertEquals(T2, read.builtAt());
+        assertFalse(DaemonUpdateService.seedInstalledMarker(state, floor(V, T3)));
+        assertEquals(T2, DaemonUpdateService.readVersionState(state).builtAt());
+        assertFalse(DaemonUpdateService.seedInstalledMarker(tmp.resolve("unstamped.state"),
+                new DaemonUpdateService.VersionState(V, null)));
+    }
+
+    @Test
+    void blankVersion_stillRefusesAnOlderBuiltAt(@TempDir Path tmp) throws Exception {
+        Path state = tmp.resolve("installed-version.state");
+        Files.writeString(state, "builtAt=" + T3 + "\nchannel=stable\n");
+        assertThrows(SecurityException.class, () -> verify(manifest(null, T1, "stable"), state, null));
+        verify(manifest(null, T3, "stable"), state, null);
+        verify(manifest(null, T1, "dev"), state, null);
+    }
+
+    @Test
+    void blankCandidateVersion_stillRefusesAnOlderBuiltAt(@TempDir Path tmp) throws Exception {
+        Path state = tmp.resolve("installed-version.state");
+        Files.writeString(state, "version=" + V + "\nbuiltAt=" + T3 + "\nchannel=stable\n");
+        assertThrows(SecurityException.class, () -> verify(manifest(null, T1, "stable"), state, null));
+    }
+
+    @Test
+    void expiresAt_isRequiredAfterTheCutoff() throws Exception {
+        var identity = floor(V, "2026-12-14T00:00:01Z");
+        assertThrows(SecurityException.class,
+                () -> verify(manifest(V, "2026-12-14T00:00:01Z", "stable"), null, identity));
+        String future = Instant.now().plusSeconds(86_400).toString();
+        String body = "{\"version\":\"" + V + "\",\"builtAt\":\"2026-12-14T00:00:01Z\",\"expiresAt\":\""
+                + future + "\"}";
+        DaemonUpdateService.verifyManifestFreshnessAndAntiRollback(OM.readTree(body), null, null, identity);
+        assertThrows(SecurityException.class, () -> DaemonUpdateService.verifyManifestFreshnessAndAntiRollback(
+                OM.readTree(manifest(V, T2, "stable")), null, null, floor(V, T2), Boolean.TRUE));
+    }
+
+    @Test
     void unresolvedStampTokens_areAbsent() {
         Properties properties = new Properties();
         properties.setProperty("version", "@sq.release.version@");
@@ -132,7 +177,22 @@ class DaemonUpdateAntiRollbackTest {
     }
 
     private static String manifest(String version, String builtAt, String channel) {
-        String channelField = channel == null ? "" : ",\"channel\":\"" + channel + "\"";
-        return "{\"version\":\"" + version + "\",\"builtAt\":\"" + builtAt + "\"" + channelField + "}";
+        StringBuilder body = new StringBuilder("{");
+        if (version != null) {
+            body.append("\"version\":\"").append(version).append("\"");
+        }
+        if (builtAt != null) {
+            if (body.length() > 1) {
+                body.append(',');
+            }
+            body.append("\"builtAt\":\"").append(builtAt).append("\"");
+        }
+        if (channel != null) {
+            if (body.length() > 1) {
+                body.append(',');
+            }
+            body.append("\"channel\":\"").append(channel).append("\"");
+        }
+        return body.append('}').toString();
     }
 }

@@ -271,6 +271,11 @@ public class StatefulInstanceManager {
      * content digest. The tarball is planted by the upload ingress at {@code <blobStore>/<safeRef>.tar}.
      */
     public LoadResult loadImage(String envId, String ref, String displayName) {
+        return loadImage(envId, ref, displayName, null);
+    }
+
+    /** {@code podman load} the blob-store tarball after its SHA-256 pin matches the bytes on disk. */
+    public LoadResult loadImage(String envId, String ref, String displayName, String expectedSha256) {
         String safeRef = HardeningArgs.requireSafeImageRef(ref);
         if (!cli.available()) {
             log.warn("load-oci-image ref={} — no container runtime available; reporting FAILED", safeRef);
@@ -282,20 +287,11 @@ public class StatefulInstanceManager {
                     safeRef, tar);
             return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
-        String pinned = blobStore.pinnedSha256(safeRef);
-        if (pinned == null) {
-            log.warn("load-oci-image ref={} has no pinned digest; loading the blob already on disk", safeRef);
-        } else {
-            try {
-                String actual = OciImageBlobStore.sha256Hex(tar);
-                if (!pinned.equalsIgnoreCase(actual)) {
-                    log.warn("load-oci-image ref={} digest mismatch", safeRef);
-                    return new LoadResult(safeRef, null, StatefulStatus.FAILED);
-                }
-            } catch (Exception e) {
-                log.warn("load-oci-image ref={} digest check failed: {}", safeRef, e.toString());
-                return new LoadResult(safeRef, null, StatefulStatus.FAILED);
-            }
+        try {
+            blobStore.verifyForLoad(safeRef, expectedSha256);
+        } catch (Exception e) {
+            log.warn("load-oci-image ref={} digest check failed: {}", safeRef, e.toString());
+            return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
         try {
             OciCli.Result r = cli.run(List.of(cli.cliPath(), "load", "-i", tar.toString()), lifecycleTimeout());

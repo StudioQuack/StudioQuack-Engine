@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * AES-256-GCM sealing for sensitive text columns. A value without the {@code sqenc:v2:} prefix is
@@ -25,6 +26,7 @@ public final class SqencV2Seal {
     private static final Base64.Decoder B64D = Base64.getUrlDecoder();
 
     private static volatile SecretKey key;
+    private static final AtomicReference<Runnable> ON_INSTALLED = new AtomicReference<>();
 
     private SqencV2Seal() {
     }
@@ -41,6 +43,19 @@ public final class SqencV2Seal {
         byte[] expanded = hkdfSha256(rawKey);
         key = new SecretKeySpec(expanded, "AES");
         Arrays.fill(expanded, (byte) 0);
+        Runnable hook = ON_INSTALLED.get();
+        if (hook != null) {
+            try {
+                hook.run();
+            } catch (RuntimeException ex) {
+                // The key stays installed. Column rewrite failures are logged by the hook.
+            }
+        }
+    }
+
+    /** Registers the callback that runs after a seal key is installed. */
+    public static void onInstalled(Runnable hook) {
+        ON_INSTALLED.set(hook);
     }
 
     public static boolean enabled() {
