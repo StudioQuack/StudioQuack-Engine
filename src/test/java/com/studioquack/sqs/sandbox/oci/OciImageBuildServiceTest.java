@@ -119,6 +119,12 @@ class OciImageBuildServiceTest {
             if (argv.contains("{{.Id}}")) {
                 return new OciCli.Result(0, "sha256:" + imageId, "", false);
             }
+            if (argv.contains("inspect")) {
+                return new OciCli.Result(0,
+                        "[{\"Id\":\"sha256:" + imageId + "\",\"Config\":{\"OnBuild\":null},"
+                                + "\"History\":[{\"created_by\":\"CMD [\\\"/bin/sh\\\"]\"}]}]",
+                        "", false);
+            }
             return new OciCli.Result(0, "sha256:abc", "", false);
         };
         java.util.concurrent.atomic.AtomicReference<java.time.Duration> pullBudget =

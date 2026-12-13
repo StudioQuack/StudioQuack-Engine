@@ -37,7 +37,7 @@ public final class BaseImageGuard {
 
     /**
      * Inspects each ref through {@code call}. A pull receives the time still left on the build.
-     * An id lookup keeps {@code inspectTimeout}.
+     * An inspect keeps {@code inspectTimeout}.
      */
     public static void refuseOnBuild(List<ImageAdmission.ImageRef> baseImages, String cliPath, long deadlineNanos,
                                       Duration inspectTimeout, ImageAdmission.RuntimeCall call,

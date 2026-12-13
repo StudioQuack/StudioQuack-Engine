@@ -112,6 +112,107 @@ class ImageAdmissionTest {
     }
 
     @Test
+    void temurinPassesWhenTheLocalImageStoreIsNotOnThisHost() throws Exception {
+        String image = "docker.io/library/eclipse-temurin:21-jdk-jammy";
+        String id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        Path parent = Files.createTempDirectory("sq-remote-store");
+        String absent = parent.resolve("graph-root").toString();
+        List<List<String>> calls = new ArrayList<>();
+        try {
+            OciCli cli = inspectCli(calls, cleanInspect(id), absent);
+            ImageAdmission.refuseOnBuild(cli, image, Duration.ofSeconds(5));
+            assertTrue(calls.stream().anyMatch(argv -> argv.contains("inspect")
+                    && argv.contains(image)
+                    && argv.stream().noneMatch(part -> part.contains("{{"))));
+            assertTrue(calls.stream().anyMatch(argv -> argv.contains("info")));
+            assertTrue(calls.stream().noneMatch(argv -> argv.stream().anyMatch(part -> part.contains("docker://"))));
+
+            calls.clear();
+            ImageAdmission.clearCheckedImagesForTests();
+            OciCli infoFails = inspectCli(calls, cleanInspect(id), absent);
+            ((RecordingCli) infoFails).infoExit = 125;
+            ImageAdmission.refuseOnBuild(infoFails, image, Duration.ofSeconds(5));
+        } finally {
+            deleteTree(parent);
+        }
+    }
+
+    @Test
+    void inspectOnBuildOrHistoryOnBuildIsRefused() throws Exception {
+        Path parent = Files.createTempDirectory("sq-remote-store");
+        String absent = parent.resolve("graph-root").toString();
+        String configId = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        String historyId = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        String lowerId = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        try {
+            OciCli config = inspectCli(new ArrayList<>(),
+                    inspectDocument(configId, "[\"RUN echo TRIGGERED\"]", "CMD [\"/bin/sh\"]"), absent);
+            IllegalStateException fromConfig = assertThrows(IllegalStateException.class,
+                    () -> ImageAdmission.refuseOnBuild(config, "example.com/onbuild:1", Duration.ofSeconds(5)));
+            assertTrue(fromConfig.getMessage().contains("carries ONBUILD instructions"));
+
+            ImageAdmission.clearCheckedImagesForTests();
+            OciCli history = inspectCli(new ArrayList<>(),
+                    inspectDocument(historyId, "null", "/bin/sh -c #(nop)  ONBUILD RUN echo hi"), absent);
+            IllegalStateException fromHistory = assertThrows(IllegalStateException.class,
+                    () -> ImageAdmission.refuseOnBuild(history, "example.com/history:1", Duration.ofSeconds(5)));
+            assertTrue(fromHistory.getMessage().contains("carries ONBUILD instructions"));
+
+            ImageAdmission.clearCheckedImagesForTests();
+            String lower = "[{\"Id\":\"sha256:" + lowerId + "\",\"config\":{\"OnBuild\":[\"RUN echo hi\"]},"
+                    + "\"history\":[{\"created_by\":\"CMD [\\\"/bin/sh\\\"]\"}]}]";
+            OciCli lowerConfig = inspectCli(new ArrayList<>(), lower, absent);
+            IllegalStateException fromLower = assertThrows(IllegalStateException.class,
+                    () -> ImageAdmission.refuseOnBuild(lowerConfig, "example.com/lower:1", Duration.ofSeconds(5)));
+            assertTrue(fromLower.getMessage().contains("carries ONBUILD instructions"));
+
+            ImageAdmission.clearCheckedImagesForTests();
+            OciCli near = inspectCli(new ArrayList<>(),
+                    inspectDocument(configId, "null", "RUN echo ONBUILDER"), absent);
+            ImageAdmission.refuseOnBuild(near, "example.com/near:1", Duration.ofSeconds(5));
+        } finally {
+            deleteTree(parent);
+        }
+    }
+
+    @Test
+    void readableGraphRootOnBuildIsRefused() throws Exception {
+        Path root = Files.createTempDirectory("sq-onbuild-local");
+        String id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        try {
+            plant(root, id, "{\"config\":{\"OnBuild\":[\"RUN echo from-blob\"]}}");
+            List<List<String>> calls = new ArrayList<>();
+            OciCli cli = inspectCli(calls, cleanInspect(id), root.toString());
+            IllegalStateException refused = assertThrows(IllegalStateException.class,
+                    () -> ImageAdmission.refuseOnBuild(cli, "example.com/blob:1", Duration.ofSeconds(5)));
+            assertTrue(refused.getMessage().contains("carries ONBUILD instructions"));
+            assertTrue(calls.stream().anyMatch(argv -> argv.contains("info")));
+        } finally {
+            deleteTree(root);
+        }
+    }
+
+    @Test
+    void dockerTransportPrefixIsStrippedBeforeLocalInspect() throws Exception {
+        String image = "docker://docker.io/library/eclipse-temurin:21-jdk-jammy";
+        String stripped = "docker.io/library/eclipse-temurin:21-jdk-jammy";
+        String id = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        Path parent = Files.createTempDirectory("sq-remote-store");
+        String absent = parent.resolve("graph-root").toString();
+        List<List<String>> calls = new ArrayList<>();
+        try {
+            OciCli cli = inspectCli(calls, cleanInspect(id), absent);
+            ImageAdmission.refuseOnBuild(cli, image, Duration.ofSeconds(5));
+            assertTrue(calls.stream().anyMatch(argv -> argv.contains("exists") && argv.contains(stripped)));
+            assertTrue(calls.stream().anyMatch(argv -> argv.contains("inspect") && argv.contains(stripped)
+                    && argv.stream().noneMatch(part -> part.contains("{{"))));
+            assertTrue(calls.stream().noneMatch(argv -> argv.stream().anyMatch(part -> part.contains("docker://"))));
+        } finally {
+            deleteTree(parent);
+        }
+    }
+
+    @Test
     void externalBasesOmitScratchAndStageAliases() {
         List<ImageAdmission.ImageRef> later = ContainerfilePolicy.externalBaseImages("""
                 FROM python:3.11-slim AS builder
@@ -392,9 +493,79 @@ class ImageAdmissionTest {
                 if (argv.contains("{{.Id}}")) {
                     return new Result(0, "sha256:" + id, "", false);
                 }
+                if (argv.contains("inspect")) {
+                    return new Result(0, cleanInspect(id), "", false);
+                }
                 return new Result(0, "", "", false);
             }
         };
+    }
+
+    private static String cleanInspect(String id) {
+        return inspectDocument(id, "null", "CMD [\"/bin/sh\"]");
+    }
+
+    private static String inspectDocument(String id, String onBuildJson, String createdBy) {
+        String escaped = createdBy.replace("\\", "\\\\").replace("\"", "\\\"");
+        return "[{\"Id\":\"sha256:" + id + "\",\"Config\":{\"OnBuild\":" + onBuildJson
+                + "},\"History\":[{\"created_by\":\"" + escaped + "\"}]}]";
+    }
+
+    private static void deleteTree(Path root) throws IOException {
+        if (root == null || !Files.exists(root)) {
+            return;
+        }
+        try (var walk = Files.walk(root)) {
+            walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException ignored) {
+                    // The assertion does not need the temp tree.
+                }
+            });
+        }
+    }
+
+    private static RecordingCli inspectCli(List<List<String>> calls, String inspectJson, String graphRoot) {
+        return new RecordingCli(calls, inspectJson, graphRoot);
+    }
+
+    private static final class RecordingCli implements OciCli {
+        private final List<List<String>> calls;
+        private final String inspectJson;
+        private final String graphRoot;
+        private int infoExit;
+
+        private RecordingCli(List<List<String>> calls, String inspectJson, String graphRoot) {
+            this.calls = calls;
+            this.inspectJson = inspectJson;
+            this.graphRoot = graphRoot;
+        }
+
+        @Override
+        public boolean available() {
+            return true;
+        }
+
+        @Override
+        public String cliPath() {
+            return "podman";
+        }
+
+        @Override
+        public Result run(List<String> argv, byte[] stdin, Duration timeout) {
+            calls.add(List.copyOf(argv));
+            if (argv.contains("exists")) {
+                return new Result(0, "", "", false);
+            }
+            if (argv.contains("info")) {
+                return new Result(infoExit, infoExit == 0 ? graphRoot : "", "info failed", false);
+            }
+            if (argv.contains("inspect")) {
+                return new Result(0, inspectJson, "", false);
+            }
+            return new Result(0, "", "", false);
+        }
     }
 
     private static OciCli recording(List<List<String>> calls, int existsExit, String onBuild) {

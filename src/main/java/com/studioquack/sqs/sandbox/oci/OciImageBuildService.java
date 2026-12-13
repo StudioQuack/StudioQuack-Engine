@@ -537,7 +537,7 @@ public class OciImageBuildService {
      */
     private OciBuildLogStreamer.Outcome streamBuild(String buildId, String ref, int wallSecs,
                                                     OciBuildLogStreamer.ChunkSink sink, boolean engineRecipe) {
-        // Refuse a base image whose stored config carries an ONBUILD trigger.
+        // Refuse a base image that carries an ONBUILD trigger.
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(Math.max(1, wallSecs));
         validateContainerfile(buildId, deadline, sink, engineRecipe);
         boolean caps = buildResourceCapsSupported();
