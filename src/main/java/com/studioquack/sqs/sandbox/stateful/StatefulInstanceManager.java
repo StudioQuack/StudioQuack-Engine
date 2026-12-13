@@ -282,6 +282,21 @@ public class StatefulInstanceManager {
                     safeRef, tar);
             return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
+        String pinned = blobStore.pinnedSha256(safeRef);
+        if (pinned == null) {
+            log.warn("load-oci-image ref={} has no pinned digest; loading the blob already on disk", safeRef);
+        } else {
+            try {
+                String actual = OciImageBlobStore.sha256Hex(tar);
+                if (!pinned.equalsIgnoreCase(actual)) {
+                    log.warn("load-oci-image ref={} digest mismatch", safeRef);
+                    return new LoadResult(safeRef, null, StatefulStatus.FAILED);
+                }
+            } catch (Exception e) {
+                log.warn("load-oci-image ref={} digest check failed: {}", safeRef, e.toString());
+                return new LoadResult(safeRef, null, StatefulStatus.FAILED);
+            }
+        }
         try {
             OciCli.Result r = cli.run(List.of(cli.cliPath(), "load", "-i", tar.toString()), lifecycleTimeout());
             if (!r.ok()) {
@@ -354,9 +369,8 @@ public class StatefulInstanceManager {
 
     /**
      * {@code podman build} a derived image from a generated Containerfile — used by daemon-managed
-     * platform side-cars (the Docling ASR layer) that extend an already-pulled upstream image. {@code
-     * --pull=missing}: the base ref is expected in the local store (the caller pulls it first); only
-     * the small helper images a {@code COPY --from} references may be fetched.
+     * platform side-cars that extend an already-pulled upstream image. {@code --pull=never}: a base
+     * image is inspected for {@code ONBUILD} and pulled, when the allow-list permits, before the build.
      */
     public LoadResult buildImage(String ref, Path containerFile, Duration timeout) {
         return buildImage(ref, containerFile, timeout, false);
@@ -371,6 +385,12 @@ public class StatefulInstanceManager {
      * Buildah rejects named networks.
      */
     public LoadResult buildImage(String ref, Path containerFile, Duration timeout, boolean useBuildNetwork) {
+        return buildImage(ref, containerFile, timeout, useBuildNetwork, false);
+    }
+
+    /** An engine recipe pulls a base the allow-list omits. */
+    public LoadResult buildImage(String ref, Path containerFile, Duration timeout, boolean useBuildNetwork,
+                                  boolean engineRecipe) {
         String safeRef = HardeningArgs.requireSafeImageRef(ref);
         if (containerFile == null) {
             return new LoadResult(safeRef, null, StatefulStatus.FAILED);
@@ -384,11 +404,18 @@ public class StatefulInstanceManager {
             return new LoadResult(safeRef, null, StatefulStatus.FAILED);
         }
         try {
+            Duration budget = timeout == null || timeout.isNegative() || timeout.isZero()
+                    ? Duration.ofSeconds(1200) : timeout;
+            long deadline = System.nanoTime() + budget.toNanos();
             boolean degraded = egressManager != null
                     && egressManager.readiness().state() == com.studioquack.sqs.sandbox.egress.EgressReadiness.State.DEGRADED;
             boolean rootless = !degraded && isRootlessRuntime();
             boolean attachBuildNet = useBuildNetwork && !degraded && !rootless;
-            List<String> argv = new ArrayList<>(List.of(cli.cliPath(), "build", "--pull=missing",
+            String recipe = Files.readString(containerFile);
+            com.studioquack.sqs.sandbox.oci.BaseImageGuard.refuseOnBuild(
+                    cli, com.studioquack.sqs.sandbox.oci.BaseImageGuard.plainFromImages(recipe), deadline, this::logPull,
+                    engineRecipe);
+            List<String> argv = new ArrayList<>(List.of(cli.cliPath(), "build", "--pull=never",
                     "-t", safeRef, "-f", containerFile.toString()));
             if (attachBuildNet) {
                 SandboxNetworkEnsure.ensure(cli.cliPath(), SandboxNetworks.BUILD, (cmd, t) -> {
@@ -406,7 +433,12 @@ public class StatefulInstanceManager {
             }
             argv.add(containerFile.getParent().toString());
             com.studioquack.sqs.sandbox.egress.SandboxNetworkGuard.validateBuildNetwork(argv, !attachBuildNet);
-            OciCli.Result r = cli.run(argv, timeout);
+            Duration left = com.studioquack.sqs.sandbox.oci.BaseImageGuard.remaining(deadline);
+            if (left.toMillis() < 1) {
+                log.warn("build-image ref={} could not be pulled in time", safeRef);
+                return new LoadResult(safeRef, null, StatefulStatus.FAILED);
+            }
+            OciCli.Result r = cli.run(argv, left);
             if (!r.ok()) {
                 // buildah prints progress and warnings first — the REAL error is at the end of
                 // stderr, so log the tail, not the first line.
@@ -470,11 +502,57 @@ public class StatefulInstanceManager {
             return false;
         }
         try {
-            return cli.run(List.of(cli.cliPath(), "image", "exists", "--", safeRef), lifecycleTimeout()).ok();
+            String admitted = com.studioquack.sqs.sandbox.oci.ImageAdmission.admit(safeRef);
+            return cli.run(List.of(cli.cliPath(), "image", "exists", "--", admitted), lifecycleTimeout()).ok();
         } catch (Exception e) {
             log.debug("image exists check failed ref={} (treating as absent): {}", safeRef, e.toString());
             return false;
         }
+    }
+
+    /** Pulls a missing registry image when the allow-list permits it. An engine-local name is not pulled. */
+    public void ensureImageLocal(String ref, Duration timeout) {
+        ensureImageLocal(ref, timeout, false);
+    }
+
+    /** An engine recipe pulls a base the allow-list omits. */
+    public void ensureImageLocal(String ref, Duration timeout, boolean engineRecipe) {
+        com.studioquack.sqs.sandbox.oci.ImageAdmission.ensureLocal(
+                cli, ref, null, timeout == null ? lifecycleTimeout() : timeout, this::logPull, engineRecipe);
+    }
+
+    private void logPull(String chunk) {
+        if (chunk == null) {
+            return;
+        }
+        String line = chunk.replace('\n', ' ').trim();
+        if (line.isEmpty()) {
+            return;
+        }
+        if (line.length() > 180) {
+            line = line.substring(0, 180);
+        }
+        log.info("image pull {}", line);
+    }
+
+    /** Caps recorded for a live or previously started {@code (env, image)} instance. */
+    public Optional<StatefulCaps> recordedCaps(String envId, String imageRef) {
+        StatefulInstance existing = byInstanceId.values().stream()
+                .filter(i -> i.key().equals(StatefulInstance.key(envId, imageRef)))
+                .findFirst().orElse(null);
+        return existing == null ? Optional.empty() : Optional.of(existing.caps());
+    }
+
+    private StatefulCaps capsFromSurvivor(String instanceId, String imageRef, JsonNode container) {
+        if (StatefulInstance.isBuiltinNodeLibrary(instanceId)) {
+            return StatefulCaps.uncapped();
+        }
+        StatefulCaps caps = StatefulCaps.fromInspectedContainer(container);
+        if (caps.cpu() <= 0 && caps.ramMb() <= 0) {
+            log.warn("stateful instance {} ref={} has no memory or cpu cap; leaving its current limits "
+                    + "in place until they are changed", instanceId, imageRef);
+        }
+        return caps;
     }
 
     /* ------------------------------------------------------------------ */
@@ -490,7 +568,9 @@ public class StatefulInstanceManager {
         String safeRef = HardeningArgs.requireSafeImageRef(ref);
         // Best-effort remove of any legacy blob-store tarball planted by the old upload flow.
         try {
-            Files.deleteIfExists(blobStore.pathFor(safeRef));
+            Path blob = blobStore.pathFor(safeRef);
+            blobStore.deletePin(blob);
+            Files.deleteIfExists(blob);
         } catch (Exception e) {
             log.warn("delete-oci-image ref={} — legacy blob cleanup failed: {}", safeRef, e.toString());
         }
@@ -554,6 +634,9 @@ public class StatefulInstanceManager {
     public StartResult start(String envId, String imageRef, boolean stateful, StatefulCaps caps,
                              String instanceIdHint, Integer hostPort, Integer containerPort,
                              Map<String, String> extraEnv, Integer reversePort) {
+        if (hardStop()) {
+            return new StartResult(null, null, StatefulStatus.FAILED, null, "hard stop");
+        }
         if (imageRef == null || imageRef.isBlank()) {
             return new StartResult(null, null, StatefulStatus.FAILED, null);
         }
@@ -708,6 +791,7 @@ public class StatefulInstanceManager {
         try {
             // Persistent (encrypted-intent) named volume — created once, reused across restarts.
             ensureVolume(inst.volumeName());
+            ensureImageLocal(imageRef, lifecycleTimeout());
             // Stateful network must exist before attach; fail loud (no silent bridge fallback). Driven through
             // OciCli so FakeOciCli unit tests stay deterministic (no real CliRunner).
             SandboxNetworkEnsure.ensure(cli.cliPath(), SandboxNetworks.STATEFUL, (argv, timeout) -> {
@@ -1220,6 +1304,9 @@ public class StatefulInstanceManager {
      * BuiltinNodeLibraryManager}).
      */
     public int healLostSandboxNetworks() {
+        if (hardStop()) {
+            return 0;
+        }
         int healed = 0;
         for (StatefulInstance inst : List.copyOf(byInstanceId.values())) {
             if (StatefulInstance.isBuiltinNodeLibrary(inst.instanceId()) || !sandboxNetworkLost(inst)) {
@@ -1730,10 +1817,7 @@ public class StatefulInstanceManager {
         List<String> podmanArgv = stripBareEnvFlags(args.toArgv(), containerEnv.keySet());
         if (inst != null && !inst.isPlatformManaged() && podmanArgv.size() >= 2) {
             StatefulCaps rawCaps = inst.caps();
-            StatefulCaps stampCaps = (rawCaps == null
-                    || (rawCaps.cpu() <= 0 && rawCaps.ramMb() <= 0 && rawCaps.diskMb() <= 0))
-                    ? StatefulCaps.defaults()
-                    : rawCaps;
+            StatefulCaps stampCaps = rawCaps == null ? StatefulCaps.defaults() : rawCaps;
             podmanArgv.add(2, StatefulCaps.CAPS_LABEL + "=" + stampCaps.toLabelValue());
             podmanArgv.add(2, "--label");
         }
@@ -2051,9 +2135,7 @@ public class StatefulInstanceManager {
                 if (containerName.isEmpty()) {
                     containerName = props.getContainerNamePrefix() + instanceId;
                 }
-                StatefulCaps restoredCaps = StatefulInstance.isBuiltinNodeLibrary(instanceId)
-                        ? StatefulCaps.uncapped()
-                        : StatefulCaps.fromLabelOrDefaults(labels.path(StatefulCaps.CAPS_LABEL).asText(""));
+                StatefulCaps restoredCaps = capsFromSurvivor(instanceId, imageRef, c);
                 StatefulInstance adopted = new StatefulInstance(instanceId, envId, imageRef,
                         containerName, props.getVolumeNamePrefix() + instanceId,
                         restoredCaps, true);
@@ -2142,6 +2224,18 @@ public class StatefulInstanceManager {
         return lastReconcile;
     }
 
+    private volatile com.studioquack.sqs.security.killswitch.KillSwitchGuard killSwitch;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setKillSwitchGuard(com.studioquack.sqs.security.killswitch.KillSwitchGuard guard) {
+        this.killSwitch = guard;
+    }
+
+    private boolean hardStop() {
+        com.studioquack.sqs.security.killswitch.KillSwitchGuard guard = killSwitch;
+        return guard != null && guard.hardStopActive();
+    }
+
     /**
      * Reconciles the in-memory instance registry against the containers actually present on the host
      * ({@code studioquack.sqs.stateful=1}, any state). Runs once per daemon boot — the registry is
@@ -2150,6 +2244,12 @@ public class StatefulInstanceManager {
      * tracked" while the customer's container kept running.
      */
     public StatefulReconcileReport reconcileWithHost() {
+        if (hardStop()) {
+            StatefulReconcileReport report = StatefulReconcileReport.of(
+                    java.time.Instant.now().toString(), java.util.List.of());
+            lastReconcile = report;
+            return report;
+        }
         if (!cli.available()) {
             StatefulReconcileReport report = StatefulReconcileReport.noRuntime(java.time.Instant.now().toString());
             lastReconcile = report;
@@ -2299,9 +2399,7 @@ public class StatefulInstanceManager {
             // ADOPT: rebuild the registry record from container labels so stop/status/dispatch and
             // the refuse-second-start guard work again. Restore user caps from CAPS_LABEL (or defaults
             // for legacy unlabeled user containers); uncapped is reserved strictly for sq-builtin-node-library.
-            StatefulCaps restoredCaps = StatefulInstance.isBuiltinNodeLibrary(instanceId)
-                    ? StatefulCaps.uncapped()
-                    : StatefulCaps.fromLabelOrDefaults(labels.path(StatefulCaps.CAPS_LABEL).asText(""));
+            StatefulCaps restoredCaps = capsFromSurvivor(instanceId, imageRef, c);
             StatefulInstance adopted = new StatefulInstance(instanceId, envId, imageRef,
                     containerName.isEmpty() ? props.getContainerNamePrefix() + instanceId : containerName,
                     props.getVolumeNamePrefix() + instanceId, restoredCaps, true);

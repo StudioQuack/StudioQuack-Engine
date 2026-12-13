@@ -9,6 +9,7 @@ import com.studioquack.sqs.sandbox.egress.SandboxEgressManager;
 import com.studioquack.sqs.sandbox.helperchan.HelperPipeChannel;
 import com.studioquack.sqs.sandbox.helperchan.HelperRequestRouter;
 import com.studioquack.sqs.sandbox.oci.HardeningArgs;
+import com.studioquack.sqs.sandbox.oci.ImageAdmission;
 import com.studioquack.sqs.sandbox.oci.HelperBroker;
 import com.studioquack.sqs.sandbox.oci.ImageInspection;
 import com.studioquack.sqs.sandbox.oci.NodeRunner;
@@ -313,6 +314,15 @@ public final class OciWarmer implements Warmer {
         }
         List<String> argv = b.build().toArgv();
         CliRunner.Result r = CliRunner.run(argv, SPAWN_TIMEOUT);
+        if (!r.ok() && ImageAdmission.reportsImageMissing(r.stderr())) {
+            try {
+                ImageAdmission.pullMissingProcess(cli, spec.imageRef(), SPAWN_TIMEOUT);
+            } catch (RuntimeException e) {
+                throw new WarmException(e.getMessage() == null
+                        ? "image could not be pulled in time" : e.getMessage());
+            }
+            r = CliRunner.run(argv, SPAWN_TIMEOUT);
+        }
         if (!r.ok()) {
             String stderr = firstLine(r.stderr());
             // Post-sleep WSL/Podman recovery (Windows only): if the spawn failure looks like a broken

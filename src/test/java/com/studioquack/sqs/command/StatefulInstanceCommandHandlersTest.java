@@ -137,7 +137,7 @@ class StatefulInstanceCommandHandlersTest {
     }
 
     @Test
-    void start_returns_running_with_instance_and_container_ids_and_starts_uncapped() throws Exception {
+    void start_returns_running_and_caps_a_new_instance() throws Exception {
         DaemonCommandOutcome outcome = start.handle(cmd("start-stateful-instance",
                 "{\"envId\":\"env-1\",\"imageRef\":\"myenv/pg:1\",\"stateful\":true,"
                         + "\"caps\":{\"cpu\":2,\"ramMb\":1024,\"diskMb\":4096,\"gpu\":1}}"));
@@ -150,9 +150,10 @@ class StatefulInstanceCommandHandlersTest {
 
         List<String> run = cli.firstCallWith("run");
         assertNotNull(run);
-        for (String flag : List.of("--memory", "--memory-swap", "--cpus", "--storage-opt", "--gpus")) {
-            assertFalse(run.contains(flag), flag + " must not be emitted on stateful instances");
-        }
+        assertTrue(run.contains("--memory"), "a new instance takes a memory cap");
+        assertTrue(run.contains("--cpus"), "a new instance takes a cpu cap");
+        assertFalse(run.contains("--gpus"), "a payload gpu value is ignored");
+        assertFalse(run.contains("--storage-opt"), "disk cap is omitted when the store is not XFS");
     }
 
     @Test

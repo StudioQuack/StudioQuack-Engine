@@ -12,6 +12,7 @@ import java.util.HexFormat;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -126,6 +127,7 @@ class OciImageBlobIngestServiceTest {
         OciImageBlobIngestService.Result ok = ingest.ingest(
                 "my-image", "env", "n", new ByteArrayInputStream(body), "tok", "sha256:" + digest);
         assertEquals(200, ok.httpStatus());
+        assertEquals(digest, blobStore.pinnedSha256("my-image"));
         verify(manager).loadImage(eq("env"), eq("my-image"), eq("n"));
 
         OciImageBlobIngestService.Result mismatch = ingest.ingest(
@@ -134,6 +136,7 @@ class OciImageBlobIngestServiceTest {
         assertEquals("Error_DigestMismatch", mismatch.body().get("errorCode"));
         verify(manager, times(1)).loadImage(any(), any(), any());
         assertFalse(Files.exists(blobStore.pathFor("my-image")));
+        assertNull(blobStore.pinnedSha256("my-image"));
 
         OciImageBlobIngestService.Result bad = ingest.ingest(
                 "my-image", "env", "n", new ByteArrayInputStream(body), "tok", "not-a-digest");

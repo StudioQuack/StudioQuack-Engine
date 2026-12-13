@@ -57,6 +57,8 @@
         <log4j2.version>2.25.6</log4j2.version>
         <micrometer.version>1.15.12</micrometer.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <sq.release.version></sq.release.version>
+        <sq.release.builtAt></sq.release.builtAt>
     </properties>
 
     <dependencyManagement>
@@ -261,6 +263,22 @@
     </repositories>
 
     <build>
+        <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+                <filtering>false</filtering>
+                <excludes>
+                    <exclude>release-identity.properties</exclude>
+                </excludes>
+            </resource>
+            <resource>
+                <directory>src/main/resources</directory>
+                <filtering>true</filtering>
+                <includes>
+                    <include>release-identity.properties</include>
+                </includes>
+            </resource>
+        </resources>
         <plugins>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

@@ -1,6 +1,8 @@
 package com.studioquack.sqs.sandbox.warmpool;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.studioquack.sqs.config.HostAllowlists;
+import com.studioquack.sqs.sandbox.EgressPolicy;
 import com.studioquack.sqs.sandbox.IsolationTier;
 import com.studioquack.sqs.sandbox.egress.StubSandboxEgressManager;
 import com.studioquack.sqs.sandbox.oci.SandboxOwnership;
@@ -293,6 +295,105 @@ class OciWarmerCapsArgvTest {
                 IsolationTier.INTERMEDIATE, IsolationTier.INTERMEDIATE, "", "");
         ((AtomicReference<CapabilityReport>) ReflectionTestUtils.getField(rt, "report")).set(pinned);
         return rt;
+    }
+
+    @Test
+    void warm_of_a_local_image_does_not_probe_or_pull() throws Exception {
+        Path log = tempDir.resolve("warm-local.log");
+        Path fakeCli = installFakePodman(tempDir, log);
+        OciWarmer warmer = warmer(fakeCli);
+
+        WarmSlot slot = warmer.warm(new Warmer.WarmSpec("python:3.11-slim", "python", 1, 128, 64),
+                EgressPolicy.NONE);
+
+        assertTrue(slot.hasContainer());
+        String text = Files.readString(log);
+        assertEquals(1, text.lines().filter(line -> line.startsWith("run")).count(), text);
+        assertTrue(text.lines().noneMatch(line -> line.startsWith("image") || line.startsWith("pull")), text);
+    }
+
+    @Test
+    void warm_of_a_missing_image_pulls_once_and_retries() throws Exception {
+        Path log = tempDir.resolve("warm-missing.log");
+        Path fakeCli = installMissingOncePodman(tempDir, log);
+        OciWarmer warmer = warmer(fakeCli);
+
+        WarmSlot slot = warmer.warm(new Warmer.WarmSpec("python:3.11-slim", "python", 1, 128, 64),
+                EgressPolicy.NONE);
+
+        assertTrue(slot.hasContainer());
+        String text = Files.readString(log);
+        assertEquals(2, text.lines().filter(line -> line.startsWith("run")).count(), text);
+        assertEquals(1, text.lines().filter(line -> line.startsWith("pull")).count(), text);
+    }
+
+    @Test
+    void warm_refused_pull_is_a_warm_exception() throws Exception {
+        HostAllowlists.setForTests("", "quay.io");
+        try {
+            Path log = tempDir.resolve("warm-refused.log");
+            Path fakeCli = installMissingOncePodman(tempDir, log);
+            OciWarmer warmer = warmer(fakeCli);
+
+            Warmer.WarmException failed = assertThrows(Warmer.WarmException.class,
+                    () -> warmer.warm(new Warmer.WarmSpec("python:3.11-slim", "python", 1, 128, 64),
+                            EgressPolicy.NONE));
+            assertTrue(failed.getMessage().contains("not allowed"), failed.getMessage());
+            assertTrue(Files.readString(log).lines().noneMatch(line -> line.startsWith("pull")));
+        } finally {
+            HostAllowlists.clearForTests();
+        }
+    }
+
+    private OciWarmer warmer(Path fakeCli) {
+        return new OciWarmer(
+                pinnedRuntime(fakeCli),
+                "",
+                null,
+                false,
+                120,
+                null,
+                false,
+                10,
+                SandboxOwnership.of("owner-caps", "boot-caps"),
+                image -> "python",
+                0.0,
+                0);
+    }
+
+    private static Path installMissingOncePodman(Path dir, Path log) throws Exception {
+        Path cli = dir.resolve("fake-podman-missing");
+        Path count = dir.resolve("warm-run-count");
+        String script = """
+                #!/bin/sh
+                LOG="%s"
+                COUNT="%s"
+                sub="$1"
+                {
+                  printf '%%s' "$1"
+                  shift
+                  for a in "$@"; do printf '\\t%%s' "$a"; done
+                  printf '\\n'
+                } >> "$LOG"
+                case "$sub" in
+                  run)
+                    n=0
+                    [ -f "$COUNT" ] && n=$(cat "$COUNT")
+                    n=$((n + 1))
+                    printf '%%s' "$n" > "$COUNT"
+                    if [ "$n" -eq 1 ]; then
+                      echo 'Error: image not known' >&2
+                      exit 125
+                    fi
+                    printf 'warmciddeadbeef\\n'
+                    exit 0
+                    ;;
+                  *) exit 0 ;;
+                esac
+                """.formatted(log.toAbsolutePath(), count.toAbsolutePath());
+        Files.writeString(cli, script, StandardCharsets.UTF_8);
+        assertTrue(cli.toFile().setExecutable(true), "fake CLI must be executable");
+        return cli;
     }
 
     private static List<String> firstRunArgv(Path log) throws Exception {

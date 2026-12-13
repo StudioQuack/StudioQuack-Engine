@@ -372,7 +372,8 @@ public class SqsChannelBootstrap {
                     identity != null && identity.isEnrolled());
         } else {
             EnrollmentClient enrollment = new EnrollmentClient(
-                    environmentBase, props.getEnvId(), props.getBearer(), identity, httpClients, mapper);
+                    environmentBase, props.getEnvId(), props.getBearer(), identity, httpClients, mapper,
+                    requireSecretCustody);
             result = enrollment.enroll(
                     new EnrollmentClient.Params(null, null, null), props.getAgentVersion(), null);
         }

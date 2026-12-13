@@ -183,7 +183,13 @@ public class RunStatusEventBridge {
                     return;
                 }
                 boolean logsDurable = handOffLogs(businessKey);
-                reportRun(businessKey, status, "engine event " + event.getType(), logsDurable,
+                String detail = "engine event " + event.getType();
+                if (event instanceof org.activiti.engine.delegate.event.ActivitiCancelledEvent cancelled
+                        && com.studioquack.sqs.security.killswitch.KillSwitchGuard.KILL_REASON.equals(
+                                cancelled.getCause())) {
+                    detail = com.studioquack.sqs.security.killswitch.KillSwitchGuard.KILL_REASON;
+                }
+                reportRun(businessKey, status, detail, logsDurable,
                         null, false, processDefinitionIdOf(event));
                 // The run is over: drop its log-mode entry so the registry stays bounded.
                 if (runLogModeRegistry != null) {

@@ -4,6 +4,7 @@ import com.studioquack.sqs.sandbox.SandboxLanguage;
 import com.studioquack.sqs.sandbox.runtime.ContainerRuntime;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -52,7 +53,8 @@ public class WarmPoolConfig {
                              @Value("${sqs.sandbox.node-runner.enabled:true}") boolean nodeRunnerEnabled,
                              @Value("${sqs.sandbox.node-runner.ready-timeout-sec:120}") int nodeRunnerReadyTimeoutSec,
                              @Value("${sqs.sandbox.helper-broker.enabled:true}") boolean helperBrokerEnabled,
-                             @Value("${sqs.sandbox.helper-broker.ready-timeout-sec:10}") int helperBrokerReadyTimeoutSec) {
+                             @Value("${sqs.sandbox.helper-broker.ready-timeout-sec:10}") int helperBrokerReadyTimeoutSec,
+                             ObjectProvider<com.studioquack.sqs.security.killswitch.KillSwitchGuard> killSwitch) {
         // Script-mode image → language map: effective image = property override else enum default.
         // OciWarmer uses this to decide bootstrap (runner/broker/dep-cache) vs entrypoint mode.
         Map<String, String> scriptModeImages = new LinkedHashMap<>();
@@ -101,6 +103,7 @@ public class WarmPoolConfig {
             return t;
         });
         this.pool = new WarmPool(warmer, targets, refillExecutor, ownership);
+        pool.setKillSwitchGuard(killSwitch.getIfAvailable());
         this.shutdownGrace = Duration.ofMillis(Math.max(0L, shutdownGraceMs));
 
         // Seed status rows for the four warmable languages' effective images (factory defaults).

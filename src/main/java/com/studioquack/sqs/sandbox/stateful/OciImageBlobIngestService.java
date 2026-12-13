@@ -142,6 +142,13 @@ public class OciImageBlobIngestService {
                 return error(400, "Error_DigestMismatch",
                         "Uploaded blob does not match the expected SHA-256.");
             }
+            try {
+                blobStore.pinSha256(ref, expected);
+            } catch (IOException e) {
+                deleteQuietly(stored.path());
+                log.warn("oci-image upload digest pin failed ref={}: {}", ref, e.toString());
+                return error(500, "Error_UploadFailed", "Failed to record the expected SHA-256.");
+            }
         }
         if (expectedSha512 != null && !expectedSha512.isBlank()) {
             String expected = normalizeSha512(expectedSha512);
@@ -275,6 +282,7 @@ public class OciImageBlobIngestService {
         }
         try {
             Files.deleteIfExists(path);
+            Files.deleteIfExists(Path.of(path.toString() + ".sha256"));
         } catch (IOException ignored) {
             // The mismatch is already refused; a leftover file must not be loaded later.
         }

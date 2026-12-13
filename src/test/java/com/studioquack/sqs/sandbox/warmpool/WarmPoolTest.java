@@ -618,4 +618,25 @@ class WarmPoolTest {
         org.junit.jupiter.api.Assertions.assertNotEquals("sc1", secondSlot.containerId(),
                 "leased container must never be re-queued into idle by a racing reconcile()");
     }
+
+    @Test
+    void hardStopDoesNotWarmAndReleaseRefills() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("ks-warm");
+        byte[] key = new byte[16];
+        key[0] = 7;
+        com.studioquack.sqs.security.killswitch.KillSwitchGuard guard =
+                new com.studioquack.sqs.security.killswitch.KillSwitchGuard(
+                        dir, key,
+                        com.studioquack.sqs.security.killswitch.KillSwitchGuard.JobAcquisition.NOOP,
+                        com.studioquack.sqs.security.killswitch.KillSwitchGuard.Containment.NOOP);
+        guard.engage("HARD_STOP", 1, "stop", Instant.now());
+        FakeWarmer warmer = new FakeWarmer();
+        WarmPool pool = pool(warmer, Map.of(PYTHON_IMG, 2));
+        pool.setKillSwitchGuard(guard);
+        pool.reconcile();
+        assertEquals(0, warmer.spawns.get());
+        guard.release(2);
+        pool.reconcile();
+        assertEquals(2, warmer.spawns.get());
+    }
 }

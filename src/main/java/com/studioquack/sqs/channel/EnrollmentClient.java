@@ -37,16 +37,28 @@ public class EnrollmentClient {
     private final MtlsIdentity identity;
     private final ChannelHttpClients httpClients;
     private final ObjectMapper mapper;
+    private final boolean requireCustody;
     private final Duration timeout = Duration.ofSeconds(20);
 
     public EnrollmentClient(String environmentBase, String envId, String bearer,
                             MtlsIdentity identity, ChannelHttpClients httpClients, ObjectMapper mapper) {
+        this(environmentBase, envId, bearer, identity, httpClients, mapper, false);
+    }
+
+    /**
+     * {@code requireCustody} refuses a bearer-derived key when {@code enrol-hybrid} is missing.
+     * A control plane that serves the endpoint never takes that branch.
+     */
+    public EnrollmentClient(String environmentBase, String envId, String bearer,
+                            MtlsIdentity identity, ChannelHttpClients httpClients, ObjectMapper mapper,
+                            boolean requireCustody) {
         this.environmentBase = environmentBase;
         this.envId = envId;
         this.bearer = bearer;
         this.identity = identity;
         this.httpClients = httpClients;
         this.mapper = mapper;
+        this.requireCustody = requireCustody;
     }
 
     /**
@@ -90,6 +102,9 @@ public class EnrollmentClient {
                 log.info("channel/enroll: hybrid KEM IKM derived (X25519 + ML-KEM-768) env={}", envId);
             } catch (EnrollmentException ex) {
                 if (isUnsupportedHybridStatus(ex.statusCode())) {
+                    if (requireCustody) {
+                        throw ex;
+                    }
                     ikm = EnvelopeCrypto.ikmFromBearer(bearer);
                     hybrid = false;
                     log.info("channel/enroll: hybrid enrol unsupported on control plane (HTTP {}); "

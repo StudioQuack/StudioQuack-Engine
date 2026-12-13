@@ -78,6 +78,7 @@ public class ConversationMessageEntity {
      * The turn's thinking sections as a JSON array of {@code {nodeId, nodeLabel, text}}, persisted
      * with the assistant answer they belong to.
      */
+    @Convert(converter = SqencV2Converter.ConversationThinking.class)
     @Column(name = "thinking_json", columnDefinition = "text")
     private String thinkingJson;
 

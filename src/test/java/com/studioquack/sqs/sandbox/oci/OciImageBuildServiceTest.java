@@ -64,6 +64,7 @@ class OciImageBuildServiceTest {
         assertEquals(List.of(
                 "/usr/bin/podman",
                 "build",
+                "--pull=never",
                 "--memory", OciImageBuildService.BUILD_MEMORY,
                 // podman build has no --cpus; CFS period/quota = 2 vCPU.
                 "--cpu-period", OciImageBuildService.BUILD_CPU_PERIOD,
@@ -93,6 +94,62 @@ class OciImageBuildServiceTest {
                 "-t", "sq-local/app:1",
                 ctx.toAbsolutePath().normalize().toString()
         ), argv);
+    }
+
+    @Test
+    void slowPullWithinTheBuildBudgetSucceedsAndReachesTheLog() throws Exception {
+        String buildId = "build-slow-pull-1";
+        OciBuildContextStore store = new OciBuildContextStore(tempDir);
+        store.writeFile(buildId, "Dockerfile", "FROM python:3.11-slim\n".getBytes(StandardCharsets.UTF_8));
+        executor = Executors.newSingleThreadExecutor();
+        FakeOciCli cli = new FakeOciCli();
+        Path graph = tempDir.resolve("graph");
+        String imageId = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        Path blobDir = graph.resolve("overlay-images").resolve(imageId);
+        Files.createDirectories(blobDir);
+        Files.writeString(blobDir.resolve("=" + java.util.Base64.getEncoder().encodeToString(
+                ("sha256:" + imageId).getBytes(StandardCharsets.US_ASCII))), "{\"config\":{}}");
+        cli.responder = argv -> {
+            if (argv.contains("exists")) {
+                return new OciCli.Result(1, "", "", false);
+            }
+            if (argv.contains("info")) {
+                return new OciCli.Result(0, graph.toString(), "", false);
+            }
+            if (argv.contains("{{.Id}}")) {
+                return new OciCli.Result(0, "sha256:" + imageId, "", false);
+            }
+            return new OciCli.Result(0, "sha256:abc", "", false);
+        };
+        java.util.concurrent.atomic.AtomicReference<java.time.Duration> pullBudget =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        OciImageBuildService service = new OciImageBuildService(
+                cli, store, mock(OciImageBuildProgressReporter.class), mock(OciImageDigestReporter.class), executor,
+                (argv, wall, sink) -> {
+                    if (argv.contains("pull")) {
+                        pullBudget.set(wall);
+                        try {
+                            sink.onChunk("Copying blob sha256:abc\n");
+                        } catch (Exception ignored) {
+                            // The assertion below reads the captured log.
+                        }
+                        try {
+                            Thread.sleep(1200);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    return new OciBuildLogStreamer.Outcome(0, false, null);
+                });
+
+        OciImageBuildService.SyncBuildResult result =
+                service.buildSync("env-1", buildId, "sq-local/lib:1", 90);
+        assertTrue(result.success(), () -> result.error() + "\n" + result.log());
+        assertNotNull(pullBudget.get());
+        assertTrue(pullBudget.get().getSeconds() >= 70, () -> "pull budget " + pullBudget.get());
+        assertTrue(pullBudget.get().getSeconds() <= 90, () -> "pull budget " + pullBudget.get());
+        assertTrue(result.log().contains("pulling python:3.11-slim"), result.log());
+        assertTrue(result.log().contains("Copying blob"), result.log());
     }
 
     /**

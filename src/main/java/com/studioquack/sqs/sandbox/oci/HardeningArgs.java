@@ -317,8 +317,10 @@ public final class HardeningArgs {
 
         // Image + command. Capture the image index so the network guard can tell the daemon's
         // own pre-image flags (trusted) from the attacker-controlled command tail (not).
+        // Refuse a local image transport.
+        a.add("--pull=never");
         int imageIndex = a.size();
-        a.add(requireSafeImageRef(spec.image));
+        a.add(ImageAdmission.admit(spec.image));
         a.addAll(spec.containerCommand);
         // Hard refusal of host-network / self-selected-network / non-loopback publish, and refusal of a
         // tail-injected --dns override. Scans the full argv including any attacker-controlled

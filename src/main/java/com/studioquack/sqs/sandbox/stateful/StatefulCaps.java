@@ -85,9 +85,15 @@ public record StatefulCaps(int cpu, int ramMb, int diskMb, Integer gpu) {
             return defaults();
         }
         try {
-            int cpu = Math.max(1, Math.min(64, Integer.parseInt(parts[0])));
-            int ram = Math.max(1, Math.min(262_144, Integer.parseInt(parts[1])));
-            int disk = Math.max(1, Math.min(524_288, Integer.parseInt(parts[2])));
+            int cpuRaw = Integer.parseInt(parts[0]);
+            int ramRaw = Integer.parseInt(parts[1]);
+            int diskRaw = Integer.parseInt(parts[2]);
+            if (cpuRaw == 0 && ramRaw == 0 && diskRaw == 0) {
+                return uncapped();
+            }
+            int cpu = Math.max(1, Math.min(64, cpuRaw));
+            int ram = Math.max(1, Math.min(262_144, ramRaw));
+            int disk = Math.max(1, Math.min(524_288, diskRaw));
             Integer gpu = parts.length >= 4 && !parts[3].isBlank()
                     ? Math.max(0, Math.min(8, Integer.parseInt(parts[3])))
                     : null;
@@ -95,5 +101,40 @@ public record StatefulCaps(int cpu, int ramMb, int diskMb, Integer gpu) {
         } catch (NumberFormatException ignored) {
             return defaults();
         }
+    }
+
+    /**
+     * Caps a running container is actually enforcing. A zero memory and CPU limit stays uncapped.
+     * When the inspect document has no {@code HostConfig.Memory}, the container label is used.
+     */
+    public static StatefulCaps fromInspectedContainer(JsonNode container) {
+        if (container == null || container.isMissingNode()) {
+            return defaults();
+        }
+        JsonNode host = container.path("HostConfig");
+        if (host.has("Memory")) {
+            long memory = host.path("Memory").asLong(0);
+            long nano = host.has("NanoCpus") ? host.path("NanoCpus").asLong(0) : 0;
+            if (memory <= 0 && nano <= 0) {
+                return uncapped();
+            }
+            int ram = memory > 0 ? (int) Math.min(262_144L, memory / (1024L * 1024L)) : 0;
+            int cpu = nano > 0
+                    ? (int) Math.min(64L, Math.max(1L, (nano + 999_999_999L) / 1_000_000_000L))
+                    : 0;
+            String label = container.path("Config").path("Labels").path(CAPS_LABEL).asText("");
+            StatefulCaps labeled = fromLabelOrDefaults(label);
+            if (ram <= 0) {
+                ram = labeled.ramMb();
+            }
+            if (cpu <= 0) {
+                cpu = labeled.cpu();
+            }
+            if (ram <= 0 && cpu <= 0) {
+                return uncapped();
+            }
+            return new StatefulCaps(Math.max(1, cpu), Math.max(1, ram), labeled.diskMb(), labeled.gpu());
+        }
+        return fromLabelOrDefaults(container.path("Config").path("Labels").path(CAPS_LABEL).asText(""));
     }
 }

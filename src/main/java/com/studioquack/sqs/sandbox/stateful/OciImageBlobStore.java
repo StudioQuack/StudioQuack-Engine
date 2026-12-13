@@ -113,6 +113,66 @@ public class OciImageBlobStore {
         return new StoredBlob(target, n);
     }
 
+    /** Writes the digest pinned for {@code ref}. A later load refuses a blob that no longer matches. */
+    public void pinSha256(String ref, String hex) throws IOException {
+        if (hex == null || hex.isBlank()) {
+            return;
+        }
+        Path blob = pathFor(ref);
+        Files.writeString(sidecar(blob), hex.trim().toLowerCase(java.util.Locale.ROOT), StandardCharsets.UTF_8);
+    }
+
+    /** The digest pinned beside {@code ref}'s tarball, or {@code null} when this blob was stored without one. */
+    public String pinnedSha256(String ref) {
+        Path blob = pathFor(ref);
+        Path side = sidecar(blob);
+        if (!Files.isRegularFile(side)) {
+            return null;
+        }
+        try {
+            String value = Files.readString(side).trim();
+            return value.isEmpty() ? null : value;
+        } catch (IOException e) {
+            log.warn("oci-blob digest sidecar unreadable ref={}: {}", ref, e.toString());
+            return null;
+        }
+    }
+
+    public void deletePin(Path blob) {
+        if (blob == null) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(sidecar(blob));
+        } catch (IOException ignored) {
+            // The tarball delete is the caller's concern.
+        }
+    }
+
+    private static Path sidecar(Path blob) {
+        return Path.of(blob.toString() + ".sha256");
+    }
+
+    /** SHA-256 hex of a stored tarball. */
+    public static String sha256Hex(Path path) throws IOException {
+        java.security.MessageDigest digest;
+        try {
+            digest = java.security.MessageDigest.getInstance("SHA-256");
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+        try (InputStream in = Files.newInputStream(path)) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) {
+                    digest.update(buf, 0, n);
+                }
+            }
+        }
+        return java.util.HexFormat.of().formatHex(digest.digest());
+    }
+
     /** Hard ceiling on an OCI tarball ingest. */
     public static final long MAX_BLOB_BYTES = 512L * 1024 * 1024;
 

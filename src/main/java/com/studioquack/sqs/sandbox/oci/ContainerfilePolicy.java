@@ -49,6 +49,20 @@ public final class ContainerfilePolicy {
 
     /** @throws Violation when a RUN flag is outside the allow-list, or a heredoc is unterminated */
     public static void validate(String content) {
+        parse(content, null);
+    }
+
+    /**
+     * External {@code FROM} images after a successful {@link #validate(String)}. {@code scratch} and
+     * an earlier stage name are omitted. A local transport fails the parse.
+     */
+    public static List<ImageAdmission.ImageRef> externalBaseImages(String content) {
+        List<ImageAdmission.ImageRef> bases = new ArrayList<>();
+        parse(content, bases);
+        return List.copyOf(bases);
+    }
+
+    private static void parse(String content, List<ImageAdmission.ImageRef> bases) {
         if (content == null) {
             throw new Violation(1, "Containerfile is missing");
         }
@@ -131,7 +145,7 @@ public final class ContainerfilePolicy {
                 break;
             }
             String instruction = logical.toString();
-            checkInstruction(instruction, startLine, stages);
+            checkInstruction(instruction, startLine, stages, bases);
             heredocs.addAll(findHeredocs(instruction, startLine));
         }
         if (!heredocs.isEmpty()) {
@@ -175,7 +189,8 @@ public final class ContainerfilePolicy {
     private static final Set<String> COPY_FLAGS = Set.of(
             "--from", "--chown", "--chmod", "--link", "--parents", "--exclude", "--checksum");
 
-    private static void checkInstruction(String instruction, int line, StageBook stages) {
+    private static void checkInstruction(String instruction, int line, StageBook stages,
+                                          List<ImageAdmission.ImageRef> bases) {
         List<Tok> tokens = tokens(instruction, line);
         if (tokens.isEmpty()) {
             return;
@@ -185,7 +200,14 @@ public final class ContainerfilePolicy {
             throw new Violation(line, "instruction " + bound(op) + " is not allowed");
         }
         switch (op) {
-            case "FROM" -> stages.open(parseFrom(tokens, line));
+            case "FROM" -> {
+                FromRef from = parseFrom(tokens, line);
+                // A FROM that names an earlier stage is not an image reference.
+                if (bases != null && !ImageAdmission.scratch(from.image()) && !stages.earlierStage(from.image())) {
+                    bases.add(new ImageAdmission.ImageRef(from.image(), from.platform()));
+                }
+                stages.open(from.alias());
+            }
             case "RUN" -> parseRun(tokens, line);
             case "COPY" -> parseCopy(tokens, line, stages);
             default -> {
@@ -194,15 +216,25 @@ public final class ContainerfilePolicy {
         }
     }
 
-    private static String parseFrom(List<Tok> tokens, int line) {
+    private record FromRef(String image, String alias, String platform) {
+    }
+
+    private static FromRef parseFrom(List<Tok> tokens, int line) {
         int idx = 1;
+        String platform = null;
         while (idx < tokens.size() && tokens.get(idx).text.startsWith("-")) {
             Tok flag = tokens.get(idx);
             if (flag.tainted || !(flag.text.equals("--platform") || flag.text.startsWith("--platform="))) {
                 throw new Violation(line, "FROM flag " + bound(flag.text) + " is not allowed");
             }
-            if (!flag.text.contains("=")) {
+            if (flag.text.startsWith("--platform=")) {
+                platform = flag.text.substring("--platform=".length());
+            } else {
                 idx++;
+                if (idx >= tokens.size() || tokens.get(idx).tainted || tokens.get(idx).text.isBlank()) {
+                    throw new Violation(line, "FROM flag --platform is not allowed");
+                }
+                platform = tokens.get(idx).text;
             }
             idx++;
         }
@@ -213,13 +245,13 @@ public final class ContainerfilePolicy {
         if (imageTok.tainted) {
             throw new Violation(line, "FROM image is not allowed");
         }
-        String image = imageTok.text;
-        rejectInternalImage(line, image);
+        String image;
         try {
-            HardeningArgs.requireSafeImageRef(image);
+            image = ImageAdmission.admit(imageTok.text);
         } catch (IllegalArgumentException e) {
             throw new Violation(line, "FROM image is not allowed");
         }
+        rejectInternalImage(line, image);
         idx++;
         if (idx < tokens.size() && tokens.get(idx).text.equalsIgnoreCase("AS")) {
             if (idx + 1 >= tokens.size() || tokens.get(idx + 1).tainted || tokens.get(idx + 1).text.isBlank()) {
@@ -229,9 +261,9 @@ public final class ContainerfilePolicy {
             if (alias.indexOf('/') >= 0 || alias.indexOf(':') >= 0 || alias.startsWith("-")) {
                 throw new Violation(line, "FROM stage alias is not allowed");
             }
-            return alias;
+            return new FromRef(image, alias, platform);
         }
-        return null;
+        return new FromRef(image, null, platform);
     }
 
     private static void parseRun(List<Tok> tokens, int line) {
@@ -608,6 +640,31 @@ public final class ContainerfilePolicy {
                 }
             }
             return false;
+        }
+
+        /** {@code true} when {@code ref} names a stage this file has already opened, including the current one. */
+        boolean earlierStage(String ref) {
+            if (ref == null || ref.isBlank()) {
+                return false;
+            }
+            if (currentAlias != null && currentAlias.equals(ref)) {
+                return true;
+            }
+            if (priorAlias(ref)) {
+                return true;
+            }
+            if (ref.length() > 1 && ref.charAt(0) == '0') {
+                return false;
+            }
+            if (!ref.chars().allMatch(Character::isDigit)) {
+                return false;
+            }
+            try {
+                int index = Integer.parseInt(ref);
+                return index >= 0 && index < count;
+            } catch (NumberFormatException e) {
+                return false;
+            }
         }
 
         boolean priorIndex(int index) {

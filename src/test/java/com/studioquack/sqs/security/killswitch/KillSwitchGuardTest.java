@@ -1,13 +1,30 @@
 package com.studioquack.sqs.security.killswitch;
 
+import com.studioquack.sqs.builtinlib.BuiltinNodeLibraryManager;
 import com.studioquack.sqs.channel.command.DaemonCommand;
 import com.studioquack.sqs.channel.command.DaemonCommandHandler;
 import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
+import com.studioquack.sqs.execution.crypto.ContextKeyProvider;
+import com.studioquack.sqs.runtime.DispatchExecutionRegistry;
+import com.studioquack.sqs.runtime.RunTerminationService;
+import com.studioquack.sqs.sandbox.helperchan.HelperRequestRouter;
+import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager;
+import com.studioquack.sqs.sandbox.warmpool.WarmPool;
+import org.activiti.engine.ProcessEngine;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.MapPropertySource;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.Base64;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -56,7 +73,6 @@ class KillSwitchGuardTest {
         paused.engage("SOFT_PAUSE", 1, "pause", Instant.parse("2026-12-05T00:00:00Z"));
         assertEquals(0, soft.kills);
         assertEquals(0, soft.revokes);
-        assertEquals(0, soft.zeroizes);
         assertFalse(paused.isCommandAdmitted("start-run"));
         assertTrue(paused.isEmergencyCommandAllowed("status"));
         assertTrue(paused.isEmergencyCommandAllowed("kill-switch-release"));
@@ -71,7 +87,8 @@ class KillSwitchGuardTest {
         stopped.engage("HARD_STOP", 1, "stop", Instant.parse("2026-12-05T00:00:00Z"));
         assertEquals(1, hard.kills);
         assertEquals(1, hard.revokes);
-        assertEquals(0, hard.zeroizes);
+        stopped.release(2);
+        assertEquals(1, hard.kills, "a release does not stop sandboxes again");
         assertTrue(stopped.isCommandAdmitted("reinstall"));
 
         ContainmentProbe isolate = new ContainmentProbe();
@@ -79,7 +96,6 @@ class KillSwitchGuardTest {
         isolated.engage("ISOLATE_AND_ZEROIZE", 1, "isolate", Instant.parse("2026-12-05T00:00:00Z"));
         assertEquals(1, isolate.kills);
         assertEquals(1, isolate.revokes);
-        assertEquals(1, isolate.zeroizes);
         assertTrue(isolated.isEmergencyCommandAllowed("status"));
         assertFalse(isolated.isCommandAdmitted("status"));
         assertFalse(isolated.isCommandAdmitted("uninstall"));
@@ -161,6 +177,80 @@ class KillSwitchGuardTest {
         assertEquals(1, runCount.get());
     }
 
+    @Test
+    void restartWithAnActiveLatchStopsOnlyAfterReady() {
+        byte[] key = key();
+        Path dir = dataDir.resolve("restart");
+        ContainmentProbe firstProbe = new ContainmentProbe();
+        KillSwitchGuard first = new KillSwitchGuard(dir, key, new RecordingJobs(), firstProbe);
+        first.engage("HARD_STOP", 1, "stop", Instant.parse("2026-12-05T00:00:00Z"));
+        assertEquals(1, firstProbe.kills);
+
+        ContainmentProbe secondProbe = new ContainmentProbe();
+        KillSwitchGuard second = new KillSwitchGuard(dir, key, new RecordingJobs(), secondProbe);
+        assertTrue(second.hardStopActive());
+        assertTrue(second.isCommandAdmitted("status"));
+        assertTrue(second.isCommandAdmitted("kill-switch-release"));
+        assertFalse(second.isCommandAdmitted("start-run"));
+        assertEquals(0, secondProbe.kills);
+        second.containNow();
+        assertEquals(1, secondProbe.kills);
+        assertEquals(1, secondProbe.revokes);
+    }
+
+    @Test
+    void unreadableLatchFinishesStarting() throws Exception {
+        Path dir = dataDir.resolve("unreadable");
+        Files.createDirectories(dir.resolve("config"));
+        Files.write(dir.resolve("config").resolve("kill-switch.aesgcm"), new byte[]{1, 2, 3, 4, 5});
+        ContainmentProbe probe = new ContainmentProbe();
+        KillSwitchGuard guard = new KillSwitchGuard(dir, key(), new RecordingJobs(), probe);
+        assertTrue(guard.hardStopActive());
+        assertTrue(guard.isCommandAdmitted("status"));
+        assertTrue(guard.isCommandAdmitted("kill-switch-release"));
+        assertEquals(0, probe.kills);
+        guard.containNow();
+        assertEquals(1, probe.kills);
+    }
+
+    @Test
+    void springContextStartsWhileAHardStopLatchIsActive() {
+        byte[] key = key();
+        Path dir = dataDir.resolve("spring");
+        new KillSwitchGuard(dir, key, KillSwitchGuard.JobAcquisition.NOOP, ContainmentProbe.noop())
+                .engage("HARD_STOP", 1, "stop", Instant.parse("2026-12-05T00:00:00Z"));
+        try (AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext()) {
+            ctx.getEnvironment().getPropertySources().addFirst(new MapPropertySource("latch",
+                    Map.of("sqs.channel.data-dir", dir.toString(),
+                            "sqs.killswitch.key", Base64.getEncoder().encodeToString(key))));
+            ctx.register(SpringLatch.class);
+            ctx.refresh();
+            KillSwitchGuard guard = ctx.getBean(KillSwitchGuard.class);
+            assertTrue(guard.hardStopActive());
+            assertTrue(guard.isCommandAdmitted("status"));
+            assertTrue(guard.isCommandAdmitted("kill-switch-release"));
+            assertFalse(guard.isCommandAdmitted("start-run"));
+        }
+    }
+
+    @Test
+    void hardStopStopsEachInFlightRunOnce() {
+        java.util.List<String> stopped = new java.util.ArrayList<>();
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        int n = KillSwitchGuard.stopInFlightRuns(() -> {
+            int call = calls.getAndIncrement();
+            if (call == 0) {
+                return new java.util.LinkedHashSet<>(java.util.List.of("a"));
+            }
+            if (call == 1) {
+                return new java.util.LinkedHashSet<>(java.util.List.of("a", "b"));
+            }
+            return java.util.Set.of();
+        }, stopped::add);
+        assertEquals(2, n);
+        assertEquals(java.util.Set.of("a", "b"), java.util.Set.copyOf(stopped));
+    }
+
     private static byte[] key() {
         byte[] key = new byte[32];
         for (int i = 0; i < key.length; i++) {
@@ -187,10 +277,8 @@ class KillSwitchGuardTest {
     static final class ContainmentProbe implements KillSwitchGuard.Containment {
         final AtomicInteger killCount = new AtomicInteger();
         final AtomicInteger revokeCount = new AtomicInteger();
-        final AtomicInteger zeroizeCount = new AtomicInteger();
         int kills;
         int revokes;
-        int zeroizes;
 
         static ContainmentProbe noop() {
             return new ContainmentProbe();
@@ -205,10 +293,27 @@ class KillSwitchGuardTest {
         public void revokeHelperTokens() {
             revokes = revokeCount.incrementAndGet();
         }
+    }
 
-        @Override
-        public void zeroizeChannelIkm() {
-            zeroizes = zeroizeCount.incrementAndGet();
+    @Configuration
+    static class SpringLatch {
+        @Bean
+        ContextKeyProvider contextKeyProvider(@Value("${sqs.killswitch.key}") String encoded) {
+            return () -> encoded;
+        }
+
+        @Bean
+        KillSwitchGuard killSwitchGuard(ObjectProvider<ProcessEngine> engines,
+                                        ObjectProvider<ContextKeyProvider> keys,
+                                        ObjectProvider<DispatchExecutionRegistry> runs,
+                                        ObjectProvider<RunTerminationService> termination,
+                                        ObjectProvider<WarmPool> warmPools,
+                                        ObjectProvider<StatefulInstanceManager> stateful,
+                                        ObjectProvider<HelperRequestRouter> helpers,
+                                        ObjectProvider<BuiltinNodeLibraryManager> libraries,
+                                        @Value("${sqs.channel.data-dir}") String dataDir) {
+            return new KillSwitchGuard(engines, keys, runs, termination, warmPools, stateful, helpers,
+                    libraries, dataDir);
         }
     }
 }

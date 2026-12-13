@@ -82,4 +82,25 @@ public abstract class SqencV2Converter implements AttributeConverter<String, Str
             super("sandbox_log", "error_message");
         }
     }
+
+    @Converter
+    public static final class SandboxAppliedInputs extends SqencV2Converter {
+        public SandboxAppliedInputs() {
+            super("sandbox_log", "applied_inputs_json");
+        }
+    }
+
+    @Converter
+    public static final class SandboxUnknownInputs extends SqencV2Converter {
+        public SandboxUnknownInputs() {
+            super("sandbox_log", "unknown_input_parameters_json");
+        }
+    }
+
+    @Converter
+    public static final class ConversationThinking extends SqencV2Converter {
+        public ConversationThinking() {
+            super("conversation_message", "thinking_json");
+        }
+    }
 }

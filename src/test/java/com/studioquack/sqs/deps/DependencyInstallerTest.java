@@ -375,6 +375,7 @@ class DependencyInstallerTest {
         List<String> argv = installer.buildContainerPipArgv("podman", "python:3.12-slim",
                 false, "sq-dep", env);
         assertEquals("podman", argv.get(0));
+        assertTrue(argv.contains("--pull=never"));
         assertTrue(pair(argv, "--network", "sqs-build") >= 0, argv.toString());
         assertFalse(argv.contains("bridge"));
         assertTrue(pair(argv, "--cap-drop", "ALL") >= 0);
@@ -450,6 +451,7 @@ class DependencyInstallerTest {
         List<String> argv = hardenedInstaller().buildContainerNpmArgv("podman", "node:22-slim",
                 "sq-dep", env);
         assertTrue(pair(argv, "--network", "sqs-build") >= 0);
+        assertTrue(argv.contains("--pull=never"));
         assertTrue(pair(argv, "--user", "65534:65534") >= 0);
         assertTrue(argv.contains("--read-only"));
         assertFalse(argv.contains("-v"));

@@ -174,4 +174,21 @@ class EnrollmentClientTest {
             assertFalse(legacyFallback.hybridIkm(), "404 unsupported endpoint falls back to v1 bearer-hash IKM");
         }
     }
+
+    @Test
+    void hybridEnrol_refusesBearerKeyWhenCustodyIsRequired() throws Exception {
+        for (int status : new int[]{404, 405, 501}) {
+            try (MockBackend be = new MockBackend()) {
+                String p = "/be/v1/sqvm/environments/" + ENV_ID;
+                be.stubJson(p + "/enroll", 200, "{\"status\":\"CREATED\"}");
+                be.stubJson(p + "/enrol-hybrid", status, "unsupported");
+                EnrollmentClient client = new EnrollmentClient(
+                        base(be), ENV_ID, BEARER, null, new ChannelHttpClients(null), MAPPER, true);
+                EnrollmentClient.EnrollmentException ex = org.junit.jupiter.api.Assertions.assertThrows(
+                        EnrollmentClient.EnrollmentException.class,
+                        () -> client.enroll(new EnrollmentClient.Params(null, null, null), "0.0.1"));
+                assertEquals(status, ex.statusCode());
+            }
+        }
+    }
 }

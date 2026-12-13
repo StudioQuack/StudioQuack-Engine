@@ -357,6 +357,9 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
      * owns the instance.
      */
     boolean supervise() {
+        if (hardStop()) {
+            return true;
+        }
         if (!pipelineRequired() || !usable || pipelineRunning.get()) {
             return true;
         }
@@ -420,8 +423,35 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
         }
     }
 
+    private volatile com.studioquack.sqs.security.killswitch.KillSwitchGuard killSwitch;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setKillSwitchGuard(com.studioquack.sqs.security.killswitch.KillSwitchGuard guard) {
+        this.killSwitch = guard;
+    }
+
+    private boolean hardStop() {
+        com.studioquack.sqs.security.killswitch.KillSwitchGuard guard = killSwitch;
+        return guard != null && guard.hardStopActive();
+    }
+
+    /** Schedules one supervision pass now that a hard stop has been released. */
+    public void resumeAfterHalt() {
+        if (hardStop() || !pipelineRequired()) {
+            return;
+        }
+        if (supervisor == null) {
+            startBootEnsure();
+            return;
+        }
+        schedulePass(Duration.ZERO);
+    }
+
     /** Package-visible so tests can drive the same submit path the boot hook uses. */
     void startBootEnsure() {
+        if (hardStop()) {
+            return;
+        }
         if (!pipelineRequired()) {
             usable = true;
             return;
@@ -734,7 +764,7 @@ public class BuiltinNodeLibraryManager implements SmartInitializingSingleton {
         log.info("builtin-lib: building {} from {} (this runs maven inside the image — several "
                 + "minutes on a fresh host)", imageRef, tarball.getFileName());
         OciImageBuildService.SyncBuildResult build =
-                buildService.buildSync(envId, BUILD_ID, imageRef, BUILD_WALL_CLOCK_SECONDS);
+                buildService.buildSync(envId, BUILD_ID, imageRef, BUILD_WALL_CLOCK_SECONDS, true);
         if (!build.success()) {
             // podman reports only "RUN mvn … exit status 1"; the reason (dependency
             // download, compile error, OOM) is in the build output and was dropped.

@@ -27,6 +27,9 @@ public class DoclingAsrImageBuilder {
     /** Local repository for the derived image. */
     static final String DERIVED_REPO = "localhost/sq-docling-serve-asr";
 
+    /** Copied into the derived image. Pulled only when it is not already local. */
+    static final String UV_IMAGE = "ghcr.io/astral-sh/uv:0.8.19";
+
     /**
      * Recipe revision — bump when the Containerfile below changes so existing hosts rebuild
      * instead of reusing a stale derived layer.
@@ -44,7 +47,7 @@ public class DoclingAsrImageBuilder {
             # so audio uploads fail with "whisper is not installed".
             FROM %s
             USER 0
-            COPY --from=ghcr.io/astral-sh/uv:0.8.19 /uv /usr/local/bin/uv
+            COPY --from=%s /uv /usr/local/bin/uv
             RUN uv pip install --python /opt/app-root/bin/python --no-cache --only-binary :all: \\
                     "openai-whisper==20250625" "imageio-ffmpeg==0.6.0" \\
                 && ln -sf "$(/opt/app-root/bin/python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" \\
@@ -88,12 +91,16 @@ public class DoclingAsrImageBuilder {
         try {
             dir = Files.createTempDirectory("sq-docling-asr-");
             Path containerFile = dir.resolve("Containerfile");
-            Files.writeString(containerFile, CONTAINERFILE.formatted(verifiedBase));
+            long deadline = System.nanoTime() + buildTimeout.toNanos();
+            statefulInstanceManager.ensureImageLocal(UV_IMAGE,
+                    com.studioquack.sqs.sandbox.oci.BaseImageGuard.remaining(deadline), true);
+            Files.writeString(containerFile, CONTAINERFILE.formatted(verifiedBase, UV_IMAGE));
             // hostNetwork: the build's RUN steps fetch from PyPI/OpenAI CDN, and a private build
             // namespace's DNS breaks on hosts with stub-resolver forwarding (DGX OS) even when the
             // host itself resolves fine. The Containerfile is daemon-fixed and trusted.
             StatefulInstanceManager.LoadResult build =
-                    statefulInstanceManager.buildImage(derivedRef, containerFile, buildTimeout, true);
+                    statefulInstanceManager.buildImage(derivedRef, containerFile,
+                            com.studioquack.sqs.sandbox.oci.BaseImageGuard.remaining(deadline), true, true);
             if (StatefulStatus.ACTIVE.equals(build.status())) {
                 log.info("docling: ASR layer image ready ref={} digest={}", derivedRef, build.digest());
                 return derivedRef;

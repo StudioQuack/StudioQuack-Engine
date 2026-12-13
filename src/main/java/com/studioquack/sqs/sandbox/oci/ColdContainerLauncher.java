@@ -164,6 +164,10 @@ public final class ColdContainerLauncher {
         List<String> argv = hardened.toArgv();
 
         CliRunner.Result r = CliRunner.run(argv, CREATE_TIMEOUT);
+        if (!r.ok() && ImageAdmission.reportsImageMissing(r.stderr())) {
+            ImageAdmission.pullMissingProcess(cli, image, CREATE_TIMEOUT);
+            r = CliRunner.run(argv, CREATE_TIMEOUT);
+        }
         if (!r.ok() && OciStorageRepair.isOverlayStorageCorruption(r.stderr())) {
             // Same orphaned-lower-layer corruption the warm pool heals: the warm self-heal runs on
             // a reconcile loop, so a host that only ever takes the cold path would spin exit=127

@@ -2,16 +2,26 @@ package com.studioquack.sqs.security.killswitch;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.studioquack.sqs.channel.ChannelKemIkm;
+import com.studioquack.sqs.builtinlib.BuiltinNodeLibraryManager;
 import com.studioquack.sqs.execution.crypto.ContextKeyProvider;
+import com.studioquack.sqs.runtime.DispatchExecutionRegistry;
+import com.studioquack.sqs.runtime.RunTerminationService;
+import com.studioquack.sqs.sandbox.helperchan.HelperRequestRouter;
+import com.studioquack.sqs.sandbox.stateful.StatefulInstance;
+import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager;
+import com.studioquack.sqs.sandbox.warmpool.WarmPool;
 import com.studioquack.sqs.secrets.OwnerOnlyFiles;
 import jakarta.annotation.PreDestroy;
 import org.activiti.engine.ProcessEngine;
 import org.activiti.engine.impl.asyncexecutor.AsyncExecutor;
 import org.activiti.engine.impl.cfg.ProcessEngineConfigurationImpl;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
 import javax.crypto.Cipher;
@@ -24,7 +34,9 @@ import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -35,6 +47,7 @@ public class KillSwitchGuard {
 
     public static final String STALE_REVISION = "Error_StaleKillSwitchRevision";
     public static final String HALTED = "Error_SystemKillSwitchActive";
+    public static final String KILL_REASON = "killed by a hard stop";
 
     private static final String AAD = "kill-switch";
     private static final int IV_BYTES = 12;
@@ -43,11 +56,15 @@ public class KillSwitchGuard {
             "status", "kill-switch-engage", "kill-switch-release", "uninstall", "reinstall");
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final Logger log = LoggerFactory.getLogger(KillSwitchGuard.class);
 
     private final Path file;
     private final Supplier<byte[]> keySupplier;
     private final JobAcquisition jobs;
     private final Containment containment;
+    private final ObjectProvider<WarmPool> warmPools;
+    private final ObjectProvider<BuiltinNodeLibraryManager> libraries;
+    private boolean containmentPending;
     private KillSwitchState state = KillSwitchState.inactive();
     private byte[] key;
     private boolean keyResolved;
@@ -55,19 +72,28 @@ public class KillSwitchGuard {
     @Autowired
     public KillSwitchGuard(ObjectProvider<ProcessEngine> engines,
                            ObjectProvider<ContextKeyProvider> keys,
-                           ObjectProvider<ChannelKemIkm> channelIkm,
+                           ObjectProvider<DispatchExecutionRegistry> runs,
+                           ObjectProvider<RunTerminationService> termination,
+                           ObjectProvider<WarmPool> warmPools,
+                           ObjectProvider<StatefulInstanceManager> stateful,
+                           ObjectProvider<HelperRequestRouter> helpers,
+                           ObjectProvider<BuiltinNodeLibraryManager> libraries,
                            @Value("${sqs.channel.data-dir:${sqs.data-dir:./data}}") String dataDir) {
         this(Path.of(dataDir == null || dataDir.isBlank() ? "./data" : dataDir),
                 () -> resolveKey(keys.getIfAvailable()),
                 jobs(engines),
-                containment(channelIkm.getIfAvailable()));
+                new RunningWork(runs, termination, warmPools, stateful, helpers),
+                warmPools,
+                libraries);
     }
 
     public KillSwitchGuard(Path dataDir, byte[] aesKey, JobAcquisition jobs, Containment containment) {
-        this(dataDir, () -> aesKey == null || aesKey.length == 0 ? null : aesKey.clone(), jobs, containment);
+        this(dataDir, () -> aesKey == null || aesKey.length == 0 ? null : aesKey.clone(), jobs, containment,
+                null, null);
     }
 
-    private KillSwitchGuard(Path dataDir, Supplier<byte[]> keySupplier, JobAcquisition jobs, Containment containment) {
+    private KillSwitchGuard(Path dataDir, Supplier<byte[]> keySupplier, JobAcquisition jobs, Containment containment,
+                            ObjectProvider<WarmPool> warmPools, ObjectProvider<BuiltinNodeLibraryManager> libraries) {
         if (dataDir == null) {
             throw new IllegalArgumentException("dataDir is required");
         }
@@ -75,6 +101,8 @@ public class KillSwitchGuard {
         this.keySupplier = keySupplier == null ? () -> null : keySupplier;
         this.jobs = jobs == null ? JobAcquisition.NOOP : jobs;
         this.containment = containment == null ? Containment.NOOP : containment;
+        this.warmPools = warmPools;
+        this.libraries = libraries;
         load();
     }
 
@@ -84,6 +112,11 @@ public class KillSwitchGuard {
 
     public synchronized boolean isHalted() {
         return state.active();
+    }
+
+    /** True while a hard stop is active, including isolation. */
+    public synchronized boolean hardStopActive() {
+        return state.active() && isHard(state.mode());
     }
 
     /** True for the recovery commands that stay reachable during pause and hard stop. */
@@ -104,31 +137,62 @@ public class KillSwitchGuard {
         return isEmergencyCommandAllowed(type);
     }
 
-    public synchronized KillSwitchState engage(String mode, long revision, String reason, Instant engagedAt) {
-        requireMode(mode);
-        if (revision <= state.revision()) {
-            throw new StaleKillSwitchRevisionException();
+    public KillSwitchState engage(String mode, long revision, String reason, Instant engagedAt) {
+        KillSwitchState result;
+        boolean contain;
+        synchronized (this) {
+            requireMode(mode);
+            if (revision <= state.revision()) {
+                throw new StaleKillSwitchRevisionException();
+            }
+            if (reason == null || reason.isBlank()) {
+                throw new IllegalArgumentException("kill switch reason is required");
+            }
+            KillSwitchState next = new KillSwitchState(true, mode, revision, reason.trim(),
+                    engagedAt == null ? Instant.now() : engagedAt);
+            persist(next);
+            state = next;
+            pauseJobs();
+            contain = isHard(next.mode());
+            containmentPending = contain;
+            result = state;
         }
-        if (reason == null || reason.isBlank()) {
-            throw new IllegalArgumentException("kill switch reason is required");
+        if (contain) {
+            containNow();
         }
-        KillSwitchState next = new KillSwitchState(true, mode, revision, reason.trim(),
-                engagedAt == null ? Instant.now() : engagedAt);
-        persist(next);
-        state = next;
-        apply(next);
-        return state;
+        return result;
     }
 
-    public synchronized KillSwitchState release(long revision) {
-        if (revision <= state.revision()) {
-            throw new StaleKillSwitchRevisionException();
+    public KillSwitchState release(long revision) {
+        KillSwitchState result;
+        boolean refill;
+        synchronized (this) {
+            if (revision <= state.revision()) {
+                throw new StaleKillSwitchRevisionException();
+            }
+            refill = state.active() && isHard(state.mode());
+            KillSwitchState next = new KillSwitchState(false, state.mode(), revision, state.reason(), state.engagedAt());
+            persist(next);
+            state = next;
+            containmentPending = false;
+            try {
+                jobs.resume();
+            } catch (RuntimeException ex) {
+                log.warn("kill switch: job acquisition was not resumed");
+            }
+            result = state;
         }
-        KillSwitchState next = new KillSwitchState(false, state.mode(), revision, state.reason(), state.engagedAt());
-        persist(next);
-        state = next;
-        jobs.resume();
-        return state;
+        if (refill) {
+            refillAfterRelease();
+        }
+        return result;
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    public void containAfterReady() {
+        Thread thread = new Thread(this::containNow, "kill-switch-contain");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     @PreDestroy
@@ -181,7 +245,8 @@ public class KillSwitchGuard {
                         ? null : Instant.parse(body.engagedAt);
                 state = new KillSwitchState(body.active, body.mode, body.revision, body.reason, engagedAt);
                 if (state.active()) {
-                    apply(state);
+                    pauseJobs();
+                    containmentPending = isHard(state.mode());
                 }
             } finally {
                 Arrays.fill(plain, (byte) 0);
@@ -193,7 +258,56 @@ public class KillSwitchGuard {
 
     private void failClosedUnreadable() {
         state = new KillSwitchState(true, "HARD_STOP", state.revision(), "unreadable", Instant.EPOCH);
-        apply(state);
+        pauseJobs();
+        containmentPending = true;
+    }
+
+    private void pauseJobs() {
+        try {
+            jobs.pause();
+        } catch (RuntimeException ex) {
+            log.warn("kill switch: job acquisition was not paused");
+        }
+    }
+
+    void containNow() {
+        synchronized (this) {
+            if (!containmentPending) {
+                return;
+            }
+            containmentPending = false;
+        }
+        containment.killContainers();
+        containment.revokeHelperTokens();
+    }
+
+    private void refillAfterRelease() {
+        Thread thread = new Thread(this::refill, "kill-switch-refill");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private void refill() {
+        WarmPool pool = warmPools == null ? null : warmPools.getIfAvailable();
+        if (pool != null) {
+            try {
+                pool.reconcile();
+            } catch (RuntimeException ex) {
+                log.warn("kill switch: warm pool did not refill");
+            }
+        }
+        BuiltinNodeLibraryManager library = libraries == null ? null : libraries.getIfAvailable();
+        if (library != null) {
+            try {
+                library.resumeAfterHalt();
+            } catch (RuntimeException ex) {
+                log.warn("kill switch: node library was not restarted");
+            }
+        }
+    }
+
+    private static boolean isHard(String mode) {
+        return "HARD_STOP".equals(mode) || "ISOLATE_AND_ZEROIZE".equals(mode);
     }
 
     private void persist(KillSwitchState next) {
@@ -225,20 +339,6 @@ public class KillSwitchGuard {
             if (plain != null) {
                 Arrays.fill(plain, (byte) 0);
             }
-        }
-    }
-
-    private void apply(KillSwitchState next) {
-        jobs.pause();
-        if (!next.active()) {
-            return;
-        }
-        if ("HARD_STOP".equals(next.mode()) || "ISOLATE_AND_ZEROIZE".equals(next.mode())) {
-            containment.killContainers();
-            containment.revokeHelperTokens();
-        }
-        if ("ISOLATE_AND_ZEROIZE".equals(next.mode())) {
-            containment.zeroizeChannelIkm();
         }
     }
 
@@ -299,16 +399,133 @@ public class KillSwitchGuard {
         return null;
     }
 
-    private static Containment containment(ChannelKemIkm ikm) {
-        return new Containment() {
-            @Override
-            public void zeroizeChannelIkm() {
-                if (ikm == null) {
-                    return;
+    /** Stops in-flight runs, warm sandboxes and stateful containers, and revokes helper bearers. */
+    static final class RunningWork implements Containment {
+        private final ObjectProvider<DispatchExecutionRegistry> runs;
+        private final ObjectProvider<RunTerminationService> termination;
+        private final ObjectProvider<WarmPool> warmPools;
+        private final ObjectProvider<StatefulInstanceManager> stateful;
+        private final ObjectProvider<HelperRequestRouter> helpers;
+        private int runsStopped;
+        private int warmStopped;
+        private int statefulStopped;
+
+        RunningWork(ObjectProvider<DispatchExecutionRegistry> runs,
+                    ObjectProvider<RunTerminationService> termination,
+                    ObjectProvider<WarmPool> warmPools,
+                    ObjectProvider<StatefulInstanceManager> stateful,
+                    ObjectProvider<HelperRequestRouter> helpers) {
+            this.runs = runs;
+            this.termination = termination;
+            this.warmPools = warmPools;
+            this.stateful = stateful;
+            this.helpers = helpers;
+        }
+
+        @Override
+        public void killContainers() {
+            runsStopped = 0;
+            warmStopped = 0;
+            statefulStopped = 0;
+            try {
+                DispatchExecutionRegistry registry = runs == null ? null : runs.getIfAvailable();
+                RunTerminationService terminator = termination == null ? null : termination.getIfAvailable();
+                if (registry != null && terminator != null) {
+                    runsStopped = stopInFlightRuns(registry::processInstancesInFlight,
+                            id -> terminator.terminate(id, KILL_REASON));
                 }
-                ikm.install(ikm.envId(), new byte[0]);
+            } catch (RuntimeException ex) {
+                log.warn("kill switch: in-flight runs were not stopped");
             }
-        };
+            WarmPool pool = warmPools == null ? null : warmPools.getIfAvailable();
+            if (pool != null) {
+                try {
+                    warmStopped = pool.drain();
+                } catch (RuntimeException ex) {
+                    log.warn("kill switch: warm sandboxes were not stopped");
+                }
+            }
+            StatefulInstanceManager manager = stateful == null ? null : stateful.getIfAvailable();
+            if (manager == null) {
+                return;
+            }
+            try {
+                Set<String> tracked = new HashSet<>();
+                for (StatefulInstance inst : manager.inventory()) {
+                    if (inst == null) {
+                        continue;
+                    }
+                    if (inst.containerName() != null) {
+                        tracked.add(inst.containerName());
+                    }
+                    if (inst.isRunning() || (inst.containerId() != null && !inst.containerId().isBlank())) {
+                        manager.stop(inst.envId(), inst.instanceId());
+                        statefulStopped++;
+                    }
+                }
+                for (StatefulInstanceManager.StatefulContainerView view : manager.listStatefulContainers()) {
+                    if (view == null || !view.running() || view.name() == null || view.name().isBlank()
+                            || tracked.contains(view.name())) {
+                        continue;
+                    }
+                    manager.stopByContainerName(view.name());
+                    statefulStopped++;
+                }
+            } catch (RuntimeException ex) {
+                log.warn("kill switch: stateful instances were not stopped");
+            }
+        }
+
+        @Override
+        public void revokeHelperTokens() {
+            int tokens = 0;
+            HelperRequestRouter router = helpers == null ? null : helpers.getIfAvailable();
+            if (router != null) {
+                try {
+                    tokens = router.revokeAll();
+                } catch (RuntimeException ex) {
+                    log.warn("kill switch: helper tokens were not revoked");
+                }
+            }
+            log.info("kill switch: stopped runs={} warmSandboxes={} statefulInstances={} helperTokens={}",
+                    runsStopped, warmStopped, statefulStopped, tokens);
+        }
+    }
+
+    static int stopInFlightRuns(Supplier<Set<String>> inflight, Consumer<String> terminate) {
+        int stopped = 0;
+        boolean failed = false;
+        Set<String> seen = new HashSet<>();
+        for (int pass = 0; pass < 3 && !failed; pass++) {
+            Set<String> ids;
+            try {
+                ids = inflight.get();
+            } catch (RuntimeException ex) {
+                failed = true;
+                break;
+            }
+            if (ids == null || ids.isEmpty()) {
+                break;
+            }
+            Set<String> pending = new HashSet<>(ids);
+            pending.removeAll(seen);
+            if (pending.isEmpty()) {
+                break;
+            }
+            for (String id : pending) {
+                seen.add(id);
+                try {
+                    terminate.accept(id);
+                    stopped++;
+                } catch (RuntimeException ex) {
+                    failed = true;
+                }
+            }
+        }
+        if (failed) {
+            log.warn("kill switch: in-flight runs were not stopped");
+        }
+        return stopped;
     }
 
     /** Pauses and resumes async job acquisition. */
@@ -337,9 +554,6 @@ public class KillSwitchGuard {
         }
 
         default void revokeHelperTokens() {
-        }
-
-        default void zeroizeChannelIkm() {
         }
     }
 

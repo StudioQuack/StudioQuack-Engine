@@ -263,6 +263,71 @@ class ColdContainerLauncherTest {
         return rt;
     }
 
+    @Test
+    void create_of_a_local_image_does_not_probe_or_pull() throws Exception {
+        Path log = tempDir.resolve("cold-local.log");
+        Path fakeCli = installFakePodman(tempDir, log);
+        ColdContainerLauncher launcher = new ColdContainerLauncher(pinnedRuntime(fakeCli), null, false, 10);
+
+        launcher.create(SandboxLanguage.PYTHON, "python:3.11-slim", IsolationTier.INTERMEDIATE,
+                EgressPolicy.NONE, SandboxLimits.unbounded(), 0, 0, null, null, 60_000L, false);
+
+        String text = Files.readString(log);
+        assertEquals(1, text.lines().filter(line -> line.startsWith("run")).count());
+        assertTrue(text.lines().noneMatch(line -> line.startsWith("image") || line.startsWith("pull")), text);
+    }
+
+    @Test
+    void create_of_a_missing_image_pulls_once_and_retries() throws Exception {
+        Path log = tempDir.resolve("cold-missing.log");
+        Path fakeCli = installMissingOncePodman(tempDir, log);
+        ColdContainerLauncher launcher = new ColdContainerLauncher(pinnedRuntime(fakeCli), null, false, 10);
+
+        ColdContainerLauncher.ColdContainer created = launcher.create(SandboxLanguage.PYTHON, "python:3.11-slim",
+                IsolationTier.INTERMEDIATE, EgressPolicy.NONE, SandboxLimits.unbounded(), 0, 0, null, null,
+                60_000L, false);
+
+        assertEquals("coldciddeadbeef", created.containerId());
+        String text = Files.readString(log);
+        assertEquals(2, text.lines().filter(line -> line.startsWith("run")).count(), text);
+        assertEquals(1, text.lines().filter(line -> line.startsWith("pull")).count(), text);
+    }
+
+    private static Path installMissingOncePodman(Path dir, Path log) throws Exception {
+        Path cli = dir.resolve("fake-podman-missing");
+        Path count = dir.resolve("run-count");
+        String script = """
+                #!/bin/sh
+                LOG="%s"
+                COUNT="%s"
+                sub="$1"
+                {
+                  printf '%%s' "$1"
+                  shift
+                  for a in "$@"; do printf '\\t%%s' "$a"; done
+                  printf '\\n'
+                } >> "$LOG"
+                case "$sub" in
+                  run)
+                    n=0
+                    [ -f "$COUNT" ] && n=$(cat "$COUNT")
+                    n=$((n + 1))
+                    printf '%%s' "$n" > "$COUNT"
+                    if [ "$n" -eq 1 ]; then
+                      echo 'Error: image not known' >&2
+                      exit 125
+                    fi
+                    printf 'coldciddeadbeef\\n'
+                    exit 0
+                    ;;
+                  *) exit 0 ;;
+                esac
+                """.formatted(log.toAbsolutePath(), count.toAbsolutePath());
+        Files.writeString(cli, script, StandardCharsets.UTF_8);
+        assertTrue(cli.toFile().setExecutable(true), "fake CLI must be executable");
+        return cli;
+    }
+
     private static List<String> firstRunArgv(Path log) throws Exception {
         assertTrue(Files.isRegularFile(log), "fake CLI never ran");
         for (String line : Files.readAllLines(log, StandardCharsets.UTF_8)) {

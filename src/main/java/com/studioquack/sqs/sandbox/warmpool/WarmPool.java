@@ -3,6 +3,7 @@ package com.studioquack.sqs.sandbox.warmpool;
 import com.studioquack.sqs.sandbox.EgressPolicy;
 import com.studioquack.sqs.sandbox.oci.HardeningArgs;
 import com.studioquack.sqs.sandbox.oci.SandboxOwnership;
+import com.studioquack.sqs.security.killswitch.KillSwitchGuard;
 import lombok.extern.slf4j.Slf4j;
 
 import java.time.Duration;
@@ -104,6 +105,16 @@ public final class WarmPool {
     private final String bootId;
     /** Set by {@link #shutdown()}: the pool is done and must never open another container. */
     private volatile boolean closed;
+    private volatile KillSwitchGuard killSwitch;
+
+    public void setKillSwitchGuard(KillSwitchGuard guard) {
+        this.killSwitch = guard;
+    }
+
+    private boolean hardStop() {
+        KillSwitchGuard guard = killSwitch;
+        return guard != null && guard.hardStopActive();
+    }
 
     public WarmPool(Warmer warmer, Map<String, Integer> targets) {
         this(warmer, targets, Runnable::run, SandboxOwnership.unowned());
@@ -392,8 +403,8 @@ public final class WarmPool {
     /** Warms one replacement slot for {@code imageRef} off-thread (the parallel FIFO refill). */
     private void scheduleRefill(String imageRef) {
         final String key = normaliseKey(imageRef);
-        if (closed || target(key) <= 0) {
-            return; // shut down, or the image isn't pre-warmed → nothing to refill
+        if (closed || hardStop() || target(key) <= 0) {
+            return; // shut down, halted, or the image isn't pre-warmed → nothing to refill
         }
         try {
             refillExecutor.execute(() -> refillOne(key));
@@ -404,6 +415,9 @@ public final class WarmPool {
 
     /** Warms a single slot when the reservoir (idle + in-flight) is below target; never throws. */
     private void refillOne(String key) {
+        if (hardStop()) {
+            return;
+        }
         synchronized (lock) {
             if (closed || size(key) + inFlight.getOrDefault(key, 0) >= target(key)) {
                 return;
@@ -474,7 +488,7 @@ public final class WarmPool {
 
     /** Self-heal pass. Safe to call on a schedule (every 30s after a 10s startup delay). */
     public ReconcileReport reconcile() {
-        if (closed) {
+        if (hardStop() || closed) {
             return new ReconcileReport(0, 0, 0, Map.of(), List.of());
         }
         int removed = 0;

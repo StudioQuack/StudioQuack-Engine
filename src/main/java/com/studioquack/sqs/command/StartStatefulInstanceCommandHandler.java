@@ -8,6 +8,7 @@ import com.studioquack.sqs.channel.command.DaemonCommandOutcome;
 import com.studioquack.sqs.channel.config.SqsChannelProperties;
 import com.studioquack.sqs.sandbox.oci.HardeningArgs;
 import com.studioquack.sqs.sandbox.stateful.StatefulCaps;
+import com.studioquack.sqs.sandbox.stateful.StatefulUserCaps;
 import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager;
 import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager.StartResult;
 import lombok.RequiredArgsConstructor;
@@ -17,11 +18,12 @@ import org.springframework.stereotype.Component;
 
 /**
  * Handles the BE-pushed {@code start-stateful-instance} command: bring up the env's single stateful instance
- * for an image ref (named container + named persistent volume, uncapped, NOT {@code --rm}) and report its
+ * for an image ref (named container + named persistent volume, NOT {@code --rm}) and report its
  * identity so the BE records {@code instanceId}/{@code containerId}. Wire contract (matches the BE
  * {@code StatefulInstanceServiceImpl} payload builder): payload: {envId, imageRef, stateful} result:
- * {instanceId, containerId, status, health} status RUNNING on success Stateful instances run uncapped (
- * {@link StatefulCaps#uncapped()}); any legacy {@code caps} object in older payloads is ignored.
+ * {instanceId, containerId, status, health} status RUNNING on success. A newly created instance takes
+ * host-sized caps. An instance that already exists keeps its current limits. A {@code caps}
+ * object in the payload is ignored.
  */
 @Slf4j
 @Component
@@ -38,9 +40,18 @@ public class StartStatefulInstanceCommandHandler implements DaemonCommandHandler
 
     private SqsChannelProperties channel;
 
+    private StatefulUserCaps userCaps = new StatefulUserCaps(0, 0, 0, 0);
+
     @Autowired(required = false)
     public void setChannelProperties(SqsChannelProperties channel) {
         this.channel = channel;
+    }
+
+    @Autowired(required = false)
+    public void setUserCaps(StatefulUserCaps userCaps) {
+        if (userCaps != null) {
+            this.userCaps = userCaps;
+        }
     }
 
     @Override
@@ -74,7 +85,12 @@ public class StartStatefulInstanceCommandHandler implements DaemonCommandHandler
             return DaemonCommandOutcome.failed("start-stateful-instance: " + badRef.getMessage());
         }
         boolean stateful = payload.path("stateful").asBoolean(true);
-        StatefulCaps caps = StatefulCaps.uncapped();
+        StatefulCaps recorded = manager.recordedCaps(envId, safeImageRef).orElse(null);
+        StatefulCaps caps = recorded != null ? recorded : userCaps.forNewInstance();
+        if (recorded != null && caps.cpu() <= 0 && caps.ramMb() <= 0) {
+            log.warn("start-stateful-instance env={} ref={} keeps its current limits with no memory "
+                    + "or cpu cap until they are changed", envId, safeImageRef);
+        }
         try {
             // One live instance per (env, imageRef). The manager enforces it by
 

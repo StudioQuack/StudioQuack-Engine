@@ -5,6 +5,7 @@ import com.studioquack.sqs.sandbox.stateful.StatefulInstance;
 import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager;
 import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager.StartResult;
 import com.studioquack.sqs.sandbox.stateful.StatefulStatus;
+import com.studioquack.sqs.security.killswitch.KillSwitchGuard;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -93,6 +94,17 @@ public class DoclingContainer {
     });
 
     /** Serialises ensureRunning so two concurrent Docling dispatches don't both try to start it. */
+    private volatile KillSwitchGuard killSwitch;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setKillSwitchGuard(KillSwitchGuard guard) {
+        this.killSwitch = guard;
+    }
+
+    private boolean hardStop() {
+        KillSwitchGuard guard = killSwitch;
+        return guard != null && guard.hardStopActive();
+    }
     private final ReentrantLock lock = new ReentrantLock();
 
     /** How often a long readiness wait reports progress, so it is never silent for minutes. */
@@ -263,6 +275,9 @@ public class DoclingContainer {
      * node failure rather than a silent pass-through
      */
     public void ensureRunning() {
+        if (hardStop()) {
+            throw new IllegalStateException("Docling stays stopped during a hard stop");
+        }
         if (ready && healthyCurrentInstance()) {
             publishOverlayAccess();
             return;
@@ -363,6 +378,9 @@ public class DoclingContainer {
      * cold image pull can take minutes, so reconciling synchronously there would stall.
      */
     public void reconcile(boolean enabled) {
+        if (enabled && hardStop()) {
+            return;
+        }
         reconcileExecutor.submit(() -> {
             try {
                 if (enabled) {

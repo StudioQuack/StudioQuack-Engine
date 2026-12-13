@@ -171,8 +171,7 @@ public class ContainerRuntime {
 
     /**
      * Fail-closed isolation gate. When enforcement is on and the host cannot deliver the floor, the
-     * job must be **rejected** instead of quietly running under a weaker sandbox — that silent degrade
-     * is finding F-10.
+     * job must be rejected instead of quietly running under a weaker sandbox.
      *
      * @return The reason dispatch must not proceed, or empty when it may.
      */

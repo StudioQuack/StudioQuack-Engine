@@ -4,6 +4,7 @@ import com.studioquack.sqs.sandbox.stateful.StatefulInstanceManager;
 import com.studioquack.sqs.sandbox.stateful.StatefulStatus;
 import org.junit.jupiter.api.Test;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 
@@ -28,7 +29,7 @@ class DoclingAsrImageBuilderTest {
         assertEquals("quay.io/docling-project/docling-serve-cpu:latest",
                 builder.resolveRuntimeImage("quay.io/docling-project/docling-serve-cpu:latest"));
         verify(manager, never()).imageExists(any());
-        verify(manager, never()).buildImage(any(), any(), any(), anyBoolean());
+        verify(manager, never()).buildImage(any(), any(), any(), anyBoolean(), anyBoolean());
     }
 
     @Test
@@ -38,7 +39,7 @@ class DoclingAsrImageBuilderTest {
         DoclingAsrImageBuilder builder = new DoclingAsrImageBuilder(manager, true, 900);
 
         assertEquals(derived, builder.resolveRuntimeImage("quay.io/docling-project/docling-serve-cpu:latest"));
-        verify(manager, never()).buildImage(any(), any(), any(), anyBoolean());
+        verify(manager, never()).buildImage(any(), any(), any(), anyBoolean(), anyBoolean());
     }
 
     @Test
@@ -48,7 +49,7 @@ class DoclingAsrImageBuilderTest {
         when(manager.imageExists(derived)).thenReturn(false);
         // eq(true): the daemon-trusted build runs on the host network — a private build
         // namespace's DNS breaks on stub-resolver hosts (DGX OS) while the host resolves fine.
-        when(manager.buildImage(eq(derived), any(Path.class), any(Duration.class), eq(true)))
+        when(manager.buildImage(eq(derived), any(Path.class), any(Duration.class), eq(true), eq(true)))
                 .thenAnswer(invocation -> {
                     Path containerFile = invocation.getArgument(1);
                     String content = Files.readString(containerFile);
@@ -72,7 +73,7 @@ class DoclingAsrImageBuilderTest {
         String base = "quay.io/docling-project/docling-serve-cpu:latest";
         String derived = DoclingAsrImageBuilder.derivedRefFor(base);
         when(manager.imageExists(derived)).thenReturn(false);
-        when(manager.buildImage(any(), any(), any(), anyBoolean()))
+        when(manager.buildImage(any(), any(), any(), anyBoolean(), anyBoolean()))
                 .thenReturn(new StatefulInstanceManager.LoadResult(derived, null, StatefulStatus.FAILED));
         DoclingAsrImageBuilder builder = new DoclingAsrImageBuilder(manager, true, 900);
 

@@ -710,10 +710,7 @@ public class MessageSenderExecutionListener implements ExecutionListener {
         }
 
         String isoTimestamp = OffsetDateTime.now(ZoneOffset.UTC).toString();
-        // Locally minted messageId + auditRef marker. The auditRef prefix "local-"
-        // signals the append to the F-02 audit chain has not been performed at this seam —
-        // MessageCorrelationService is expected to overwrite it with a real audit_event id in
-        // a follow-up change (phase D of the control plane impact report).
+        // The auditRef prefix "local-" means this seam has not appended an audit event yet.
         String messageId = "msg_" + UUID.randomUUID();
         String auditRef = "local-" + messageId;
         String effectiveDeliveryMode = StringUtils.isNotBlank(deliveryMode)

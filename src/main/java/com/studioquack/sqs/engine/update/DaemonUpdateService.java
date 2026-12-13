@@ -147,6 +147,7 @@ public class DaemonUpdateService {
      */
     @EventListener(ApplicationReadyEvent.class)
     void onReady() {
+        seedInstalledIdentity();
         try {
             Path jar = runningJar();
             Files.deleteIfExists(jar.resolveSibling(jar.getFileName() + ".new.part"));
@@ -548,11 +549,13 @@ public class DaemonUpdateService {
     record VersionState(String version, String builtAt) {
     }
 
-    /**
-     * Enforces optional {@code expiresAt} freshness (honored ONLY when present in the manifest) and
-     * SemVer anti-rollback against {@code <dataDir>/config/installed-version.state}.
-     */
+    /** Refuse a release older than the installed build unless the manifest sets allowRollback. */
     static void verifyManifestFreshnessAndAntiRollback(JsonNode root, JsonNode artifact, Path stateFile) {
+        verifyManifestFreshnessAndAntiRollback(root, artifact, stateFile, ReleaseIdentity.load());
+    }
+
+    static void verifyManifestFreshnessAndAntiRollback(JsonNode root, JsonNode artifact, Path stateFile,
+                                                       VersionState embedded) {
         String expiresAt = firstNonBlankText(artifact, root, "expiresAt");
         if (expiresAt != null) {
             Instant exp;
@@ -571,7 +574,7 @@ public class DaemonUpdateService {
         }
         String candidateVersion = firstNonBlankText(artifact, root, "version");
         String candidateBuiltAt = firstNonBlankText(artifact, root, "builtAt");
-        VersionState installed = readVersionState(stateFile);
+        VersionState installed = releaseFloor(readVersionState(stateFile), embedded);
         if (installed == null || installed.version() == null || candidateVersion == null) {
             return;
         }
@@ -593,6 +596,49 @@ public class DaemonUpdateService {
             } catch (Exception ignored) {
                 // Non-ISO informational build label — semver equality already verified.
             }
+        }
+    }
+
+    /** The higher of the marker and the identity stamped into this build. A null side is ignored. */
+    static VersionState releaseFloor(VersionState marker, VersionState embedded) {
+        if (marker == null || marker.version() == null) {
+            return embedded == null || embedded.version() == null ? null : embedded;
+        }
+        if (embedded == null || embedded.version() == null) {
+            return marker;
+        }
+        int cmp = compareSemver(marker.version(), embedded.version());
+        boolean markerNewer = cmp > 0 || (cmp == 0 && !instantBefore(marker.builtAt(), embedded.builtAt()));
+        VersionState primary = markerNewer ? marker : embedded;
+        VersionState secondary = markerNewer ? embedded : marker;
+        String builtAt = primary.builtAt() != null ? primary.builtAt() : secondary.builtAt();
+        return new VersionState(primary.version(), builtAt);
+    }
+
+    private static boolean instantBefore(String earlier, String later) {
+        if (earlier == null || later == null) {
+            return false;
+        }
+        try {
+            return Instant.parse(earlier).isBefore(Instant.parse(later));
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    private void seedInstalledIdentity() {
+        try {
+            VersionState embedded = ReleaseIdentity.load();
+            if (embedded == null || embedded.version() == null) {
+                return;
+            }
+            Path stateFile = UpdateDiskCheck.dataDir(runningJar()).resolve(INSTALLED_VERSION_STATE_REL);
+            if (readVersionState(stateFile) != null) {
+                return;
+            }
+            recordVersionState(stateFile, embedded);
+        } catch (Exception ex) {
+            log.warn("daemon-update: could not seed the installed version: {}", ex.toString());
         }
     }
 
@@ -620,12 +666,20 @@ public class DaemonUpdateService {
         if (candidateVersion == null) {
             return;
         }
-        String candidateBuiltAt = firstNonBlankText(artifact, root, "builtAt");
+        recordVersionState(stateFile, new VersionState(
+                candidateVersion,
+                firstNonBlankText(artifact, root, "builtAt")));
+    }
+
+    static void recordVersionState(Path stateFile, VersionState state) {
+        if (stateFile == null || state == null || state.version() == null) {
+            return;
+        }
         try {
             Properties p = new Properties();
-            p.setProperty("version", candidateVersion);
-            if (candidateBuiltAt != null) {
-                p.setProperty("builtAt", candidateBuiltAt);
+            p.setProperty("version", state.version());
+            if (state.builtAt() != null) {
+                p.setProperty("builtAt", state.builtAt());
             }
             p.setProperty("updatedAt", Instant.now().toString());
             ByteArrayOutputStream baos = new ByteArrayOutputStream();

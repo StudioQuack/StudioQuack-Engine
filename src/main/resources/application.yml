@@ -88,6 +88,10 @@ sqs:
     dep-cache-root: ${SQS_DEPS_DIR:${SQS_DATA_DIR:./data}/deps}
     max-cpus: ${SQS_SANDBOX_MAX_CPUS:1.0}
     max-ram-mb: ${SQS_SANDBOX_MAX_RAM_MB:0}
+    # Zero derives a new stateful instance cap from the host.
+    stateful-default-cpus: ${SQS_STATEFUL_DEFAULT_CPUS:0}
+    stateful-default-ram-mb: ${SQS_STATEFUL_DEFAULT_RAM_MB:0}
+    stateful-default-disk-mb: ${SQS_STATEFUL_DEFAULT_DISK_MB:0}
     pids-limit: ${SQS_SANDBOX_PIDS_LIMIT:1024}
     default-wall-ms: ${SQS_SANDBOX_DEFAULT_WALL_MS:86400000}
     edge-transform-wall-ms: ${SQS_EDGE_TRANSFORM_WALL_MS:30000}

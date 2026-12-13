@@ -342,8 +342,10 @@ public final class StatefulRunArgs {
         com.studioquack.sqs.sandbox.runtime.ContainerEnv.appendNameOnly(a, spec.env);
 
         // Image + (rarely) command override — the image entrypoint IS the user's app.
+        // Refuse a local image transport. A missing image is pulled before this argv is built.
+        a.add("--pull=never");
         int imageIndex = a.size();
-        a.add(HardeningArgs.requireSafeImageRef(spec.image));
+        a.add(com.studioquack.sqs.sandbox.oci.ImageAdmission.admit(spec.image));
         a.addAll(spec.containerCommand);
         // Hard refusal of host-network / self-selected-network / non-loopback publish, and refusal of a
         // tail-injected --dns override. Scans the full argv including any attacker-controlled

@@ -370,6 +370,17 @@ public class HelperRequestRouter {
         return Optional.ofNullable(job);
     }
 
+    /** Revokes every registered helper bearer. A hard stop uses this so a live sandbox cannot call back. */
+    public int revokeAll() {
+        int revoked = 0;
+        for (String token : List.copyOf(jobsByToken.keySet())) {
+            if (revoke(token).isPresent()) {
+                revoked++;
+            }
+        }
+        return revoked;
+    }
+
     /** @return the currently-registered job for a token (diagnostics/tests). */
     public Optional<HelperJob> lookup(String token) {
         return Optional.ofNullable(jobsByToken.get(token));

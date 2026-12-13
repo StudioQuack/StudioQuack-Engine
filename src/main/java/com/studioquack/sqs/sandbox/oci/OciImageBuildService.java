@@ -234,6 +234,12 @@ public class OciImageBuildService {
      * cannot starve {@code BuiltinNodeLibraryManager}.
      */
     public SyncBuildResult buildSync(String envId, String buildId, String ref, int wallClockSeconds) {
+        return buildSync(envId, buildId, ref, wallClockSeconds, false);
+    }
+
+    /** An engine recipe pulls a base the allow-list omits. */
+    public SyncBuildResult buildSync(String envId, String buildId, String ref, int wallClockSeconds,
+                                      boolean engineRecipe) {
         String safeRef = HardeningArgs.requireSafeImageRef(ref);
         log.debug("oci-build-sync envId={} buildId={} ref={}", envId, buildId, safeRef);
         if (!contextStore.contextExists(buildId)) {
@@ -259,7 +265,8 @@ public class OciImageBuildService {
         try {
             future = syncExecutor.submit(() -> {
                 try {
-                    outcomeRef.set(streamBuild(buildId, safeRef, wallSecs, chunk -> appendSyncLog(logBuf, chunk)));
+                    outcomeRef.set(streamBuild(buildId, safeRef, wallSecs,
+                            chunk -> appendSyncLog(logBuf, chunk), engineRecipe));
                 } catch (Exception ex) {
                     errorRef.set(message(ex));
                     log.warn("oci-build-sync exception envId={} buildId={} ref={}: {}",
@@ -332,6 +339,8 @@ public class OciImageBuildService {
         List<String> argv = new ArrayList<>(14);
         argv.add(cliPath);
         argv.add("build");
+        // Bases are pulled, when the allow-list permits, before this argv runs.
+        argv.add("--pull=never");
         if (resourceCaps) {
             argv.add("--memory");
             argv.add(BUILD_MEMORY);
@@ -527,26 +536,54 @@ public class OciImageBuildService {
      * supports them. Untrusted {@code podman build} output is never scraped to disable caps.
      */
     private OciBuildLogStreamer.Outcome streamBuild(String buildId, String ref, int wallSecs,
-                                                    OciBuildLogStreamer.ChunkSink sink) {
-        // One choke point, before podman build, on the file Buildah will compile. ONBUILD triggers inside
-        // a third-party base image are not visible here.
-        validateContainerfile(buildId);
+                                                    OciBuildLogStreamer.ChunkSink sink, boolean engineRecipe) {
+        // Refuse a base image whose stored config carries an ONBUILD trigger.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(Math.max(1, wallSecs));
+        validateContainerfile(buildId, deadline, sink, engineRecipe);
         boolean caps = buildResourceCapsSupported();
-        return streamer.run(prepareBuildArgv(buildId, ref, caps), Duration.ofSeconds(wallSecs), sink);
+        Duration left = BaseImageGuard.remaining(deadline);
+        if (left.toMillis() < 1) {
+            return new OciBuildLogStreamer.Outcome(-1, true, "build timed out");
+        }
+        return streamer.run(prepareBuildArgv(buildId, ref, caps), left, sink);
     }
 
     /**
      * Reject a Containerfile whose RUN flags can escape the build sandbox. Missing file fails closed:
      * podman would fail too, but only after the network is up.
      */
-    private void validateContainerfile(String buildId) {
+    private void validateContainerfile(String buildId, long deadlineNanos, OciBuildLogStreamer.ChunkSink sink,
+                                        boolean engineRecipe) {
         Path contextDir = contextStore.contextDir(buildId);
         Path file = ContainerfilePolicy.resolveBuildFile(contextDir);
         if (file == null) {
             throw new IllegalStateException("Containerfile: build context has no Containerfile or Dockerfile");
         }
         try {
-            ContainerfilePolicy.validate(java.nio.file.Files.readString(file));
+            String text = java.nio.file.Files.readString(file);
+            List<ImageAdmission.ImageRef> bases = ContainerfilePolicy.externalBaseImages(text);
+            BaseImageGuard.refuseOnBuild(bases, cli.cliPath(), deadlineNanos, INSPECT_TIMEOUT,
+                    (argv, timeout) -> {
+                        if (argv.size() > 1 && "pull".equals(argv.get(1))) {
+                            if (sink != null) {
+                                try {
+                                    sink.onChunk("pulling " + argv.get(argv.size() - 1) + "\n");
+                                } catch (Exception ignored) {
+                                    // A sink failure does not skip the pull.
+                                }
+                            }
+                            OciBuildLogStreamer.Outcome outcome = streamer.run(argv, timeout, sink);
+                            if (outcome == null) {
+                                return new ImageAdmission.CallResult(-1, false, "", "");
+                            }
+                            return new ImageAdmission.CallResult(
+                                    outcome.exitCode(), outcome.timedOut(), "", outcome.lastErrorLine());
+                        }
+                        OciCli.Result result = cli.run(argv, timeout);
+                        return new ImageAdmission.CallResult(
+                                result.exitCode(), result.timedOut(), result.stdout(), result.stderr());
+                    },
+                    null, engineRecipe);
         } catch (java.io.IOException e) {
             throw new IllegalStateException("Containerfile: could not read " + file.getFileName());
         }
@@ -584,7 +621,7 @@ public class OciImageBuildService {
             // succeeds with a different id.
             String previousImageId = resolveImageId(safeRef);
             OciBuildLogStreamer.Outcome outcome = streamBuild(buildId, safeRef, wallSecs,
-                    chunk -> progress.report(envId, buildId, safeRef, "streaming", chunk, null));
+                    chunk -> progress.report(envId, buildId, safeRef, "streaming", chunk, null), false);
 
             if (outcome != null && outcome.exitCode() == 0 && !outcome.timedOut()) {
                 String newImageId = resolveImageId(safeRef);

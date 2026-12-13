@@ -95,6 +95,7 @@ public class SandboxLogEntity {
     private String outputJson;
 
     /** The inputs actually applied to the sandbox, serialised as JSON. */
+    @Convert(converter = SqencV2Converter.SandboxAppliedInputs.class)
     @Column(name = "applied_inputs_json", columnDefinition = "text")
     private String appliedInputsJson;
 
@@ -102,6 +103,7 @@ public class SandboxLogEntity {
      * Dotted {@code portShortCode.paramName} entries dropped by inbound port-schema filtering
      * because they were outside the target port's declared schema — serialised as JSON array.
      */
+    @Convert(converter = SqencV2Converter.SandboxUnknownInputs.class)
     @Column(name = "unknown_input_parameters_json", columnDefinition = "text")
     private String unknownInputParametersJson;
 

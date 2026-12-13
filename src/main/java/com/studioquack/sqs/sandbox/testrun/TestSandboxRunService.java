@@ -242,6 +242,10 @@ public class TestSandboxRunService {
             HardeningArgs hardened = hardeningArgs(ref, childToken, callerEnvId, timeoutSeconds, caller, child);
             // Bearer values ride the container env-file, not -e NAME=value.
             OciCli.Result created = cli.run(hardened.toArgv(), null, CREATE_TIMEOUT, hardened.containerEnv());
+            if (!created.ok() && com.studioquack.sqs.sandbox.oci.ImageAdmission.reportsImageMissing(created.stderr())) {
+                com.studioquack.sqs.sandbox.oci.ImageAdmission.pullMissing(cli, ref, CREATE_TIMEOUT, null);
+                created = cli.run(hardened.toArgv(), null, CREATE_TIMEOUT, hardened.containerEnv());
+            }
             // `run -d` stderr is the runtime's own: a cgroup controller crun cannot open is
             // dropped and the create retried, at most once per controller.
             while (!created.ok() && CgroupCaps.noteDetachedStartFailure(created.stderr())) {

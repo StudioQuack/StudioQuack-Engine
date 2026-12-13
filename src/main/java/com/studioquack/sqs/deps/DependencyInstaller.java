@@ -546,16 +546,16 @@ public class DependencyInstaller {
             String cname = registerContainerName(key);
             String packageSpec = spec(name, version, python ? "==" : "@");
             Map<String, String> env = installEnv(packageSpec);
+            String image = imageFor(python ? SandboxLanguage.PYTHON : SandboxLanguage.JAVASCRIPT);
             List<String> argv = python
-                    ? buildContainerPipArgv(containerRuntime.cli(), imageFor(SandboxLanguage.PYTHON),
+                    ? buildContainerPipArgv(containerRuntime.cli(), image,
                             version == null || version.isEmpty(), cname, env)
-                    : buildContainerNpmArgv(containerRuntime.cli(), imageFor(SandboxLanguage.JAVASCRIPT),
-                            cname, env);
+                    : buildContainerNpmArgv(containerRuntime.cli(), image, cname, env);
             log.info("deps: installing {} name={} version={} mode=container", bucket, name,
                     version.isEmpty() ? "latest" : version);
             StageRunResult run = null;
             try {
-                run = executeStageInstall(argv, config.installTimeout(), env, stageDir);
+                run = executeStageInstall(argv, config.installTimeout(), env, stageDir, image);
             } finally {
                 boolean timedOut = run != null && run.cliResult() != null && run.cliResult().timedOut();
                 boolean extractFailed = run != null && run.extractError() != null;
@@ -598,14 +598,36 @@ public class DependencyInstaller {
     }
 
     private StageRunResult executeStageInstall(List<String> argv, Duration timeout,
-                                               Map<String, String> env, Path stageDir) {
+                                               Map<String, String> env, Path stageDir, String image) {
         if (runner != null) {
             return new StageRunResult(runner.run(argv, timeout, env), false, false, null);
         }
-        return runContainerToStageDir(argv, timeout, env, stageDir);
+        return runContainerToStageDir(argv, timeout, env, stageDir, image);
     }
 
     StageRunResult runContainerToStageDir(List<String> argv, Duration timeout,
+                                          Map<String, String> env, Path stageDir) {
+        return runContainerToStageDir(argv, timeout, env, stageDir, null);
+    }
+
+    StageRunResult runContainerToStageDir(List<String> argv, Duration timeout,
+                                          Map<String, String> env, Path stageDir, String image) {
+        StageRunResult first = streamInstall(argv, timeout, env, stageDir);
+        if (image != null && first.cliResult() != null && !first.cliResult().ok()
+                && com.studioquack.sqs.sandbox.oci.ImageAdmission.reportsImageMissing(first.cliResult().stderr())) {
+            try {
+                com.studioquack.sqs.sandbox.oci.ImageAdmission.pullMissingProcess(
+                        containerRuntime.cli(), image, timeout);
+            } catch (RuntimeException e) {
+                String message = e.getMessage() == null ? "image could not be pulled in time" : e.getMessage();
+                return new StageRunResult(new CliRunner.Result(1, "", message, false, 0), true, false, null);
+            }
+            return streamInstall(argv, timeout, env, stageDir);
+        }
+        return first;
+    }
+
+    private StageRunResult streamInstall(List<String> argv, Duration timeout,
                                           Map<String, String> env, Path stageDir) {
         AtomicReference<SafeTarExtractor.Summary> summary = new AtomicReference<>();
         CliRunner.StreamResult streamed = CliRunner.runWithStdoutConsumer(
@@ -785,7 +807,8 @@ public class DependencyInstaller {
         argv.add("--name");
         argv.add(containerName);
         appendInstallHardening(argv, env);
-        argv.add(image);
+        argv.add("--pull=never");
+        argv.add(com.studioquack.sqs.sandbox.oci.ImageAdmission.admit(image));
         argv.add("sh");
         argv.add("-c");
         argv.add(ShExec.plantAndExec(containerPipScript(upgrade), "sq_dep_pip"));
@@ -802,7 +825,8 @@ public class DependencyInstaller {
         argv.add("--name");
         argv.add(containerName);
         appendInstallHardening(argv, env);
-        argv.add(image);
+        argv.add("--pull=never");
+        argv.add(com.studioquack.sqs.sandbox.oci.ImageAdmission.admit(image));
         argv.add("sh");
         argv.add("-c");
         argv.add(ShExec.plantAndExec(containerNpmScript(), "sq_dep_npm"));
