@@ -30,6 +30,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -74,8 +75,11 @@ class BuiltinNodeLibraryManagerTest {
     /* fakes                                                               */
     /* ------------------------------------------------------------------ */
 
+    /** True once a recorded build has produced the local image. An engine-local name is not pulled. */
+    private final AtomicBoolean localImage = new AtomicBoolean(false);
+
     /** Records buildSync invocations; never runs a real podman build. */
-    private static class RecordingBuildService extends OciImageBuildService {
+    private class RecordingBuildService extends OciImageBuildService {
         private final AtomicReference<String> builtRef = new AtomicReference<>();
         private final AtomicInteger builds = new AtomicInteger();
         private boolean buildSucceeds = true;
@@ -86,8 +90,10 @@ class BuiltinNodeLibraryManagerTest {
             super(null, contextStore, null, null, executor, null);
         }
 
+        // Record the overload the library calls so a null runtime client is never used.
         @Override
-        public SyncBuildResult buildSync(String envId, String buildId, String ref, int wallClockSeconds) {
+        public SyncBuildResult buildSync(String envId, String buildId, String ref, int wallClockSeconds,
+                                          boolean engineRecipe) {
             builds.incrementAndGet();
             builtRef.set(ref);
             CountDownLatch gate = buildGate;
@@ -99,9 +105,11 @@ class BuiltinNodeLibraryManagerTest {
                     throw new RuntimeException(e);
                 }
             }
-            return buildSucceeds
-                    ? new SyncBuildResult(true, "built", "")
-                    : new SyncBuildResult(false, "", "boom");
+            if (!buildSucceeds) {
+                return new SyncBuildResult(false, "", "boom");
+            }
+            localImage.set(true);
+            return new SyncBuildResult(true, "built", "");
         }
     }
 
@@ -117,11 +125,12 @@ class BuiltinNodeLibraryManagerTest {
      * image-exists / default-ok otherwise so {@code freshInstall} and {@code alreadyCurrent} stay valid.
      */
     private FakeOciCli hostCli(boolean imagePresent) {
+        localImage.set(imagePresent);
         FakeOciCli cli = new FakeOciCli();
         AtomicInteger runIds = new AtomicInteger();
         cli.responder = argv -> {
             if (argv.contains("image") && argv.contains("exists")) {
-                return imagePresent
+                return localImage.get()
                         ? new OciCli.Result(0, "", "", false)
                         : new OciCli.Result(1, "", "no such image", false);
             }

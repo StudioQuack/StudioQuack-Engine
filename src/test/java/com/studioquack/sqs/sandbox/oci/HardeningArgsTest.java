@@ -66,10 +66,11 @@ class HardeningArgsTest {
                 "--memory-swap", "256m",
                 "--cpus", "1",
                 "--pids-limit", "512",
-                // working dir + env + image + command
+                // Working dir and env, then refuse a registry pull before the image and command.
                 "-w", "/sandbox",
                 "-e", "SQ_HELPER_SOCKET",
                 "-e", "SQ_HELPER_BEARER",
+                "--pull=never",
                 "python:3.11-slim",
                 "sh", "-c", "BOOT"),
                 argv);
