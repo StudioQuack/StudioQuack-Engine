@@ -127,7 +127,7 @@ public class UserTaskApprovalReporter {
                         if (!settled.contains(task.getId())) {
                             reportAsync(new ParkedUserTask(task.getId(), task.getProcessInstanceId(),
                                     task.getProcessDefinitionId(), task.getTaskDefinitionKey(), task.getName(),
-                                    engine.findBusinessKey(task.getProcessInstanceId())));
+                                    engine.findBusinessKey(task.getProcessInstanceId()), task.getCategory()));
                         }
                     }
                     if (page.size() < SWEEP_LIMIT) {
@@ -143,7 +143,7 @@ public class UserTaskApprovalReporter {
                     if (!settled.contains(task.getId())) {
                         reportAsync(new ParkedUserTask(task.getId(), task.getProcessInstanceId(),
                                 task.getProcessDefinitionId(), task.getTaskDefinitionKey(), task.getName(),
-                                engine.findBusinessKey(task.getProcessInstanceId())));
+                                engine.findBusinessKey(task.getProcessInstanceId()), task.getCategory()));
                     }
                 }
                 if (parked.size() < SWEEP_LIMIT) {
@@ -215,11 +215,30 @@ public class UserTaskApprovalReporter {
         report.put("nodeId", nodeId);
         report.put("workflowExecutionId", parked.businessKey());
         report.put("processInstanceId", parked.processInstanceId());
+        String bpmnType = approvalBpmnType(node, parked.category());
+        Map<String, Object> inputs = inbound.map(UserTaskIo.Inbound::inputVariables).orElse(Map.of());
+        String subject = param(node, "subject");
+        String message = param(node, "message");
+        if (UserTaskIo.isDuckbotApproval(bpmnType)) {
+            String subjectOverride = UserTaskIo.inputText(inputs, UserTaskIo.SUBJECT_FIELD);
+            String messageOverride = UserTaskIo.inputText(inputs, UserTaskIo.MESSAGE_FIELD);
+            if (subjectOverride != null) {
+                subject = subjectOverride;
+            }
+            if (messageOverride != null) {
+                message = messageOverride;
+            }
+            if (StringUtils.isBlank(subject)) {
+                subject = StringUtils.defaultIfBlank(StringUtils.trimToNull(parked.name()), "Approval requested");
+            }
+        }
         report.put("nodeLabel", cap(parked.name(), MAX_SUBJECT));
-        report.put("subject", cap(param(node, "subject"), MAX_SUBJECT));
-        report.put("message", cap(param(node, "message"), MAX_MESSAGE));
+        report.put("subject", cap(subject, MAX_SUBJECT));
+        report.put("message", cap(message, MAX_MESSAGE));
         report.put("assignees", cap(param(node, "assignees"), MAX_RECIPIENTS_FIELD));
         report.put("teams", cap(param(node, "teams"), MAX_RECIPIENTS_FIELD));
+        report.put("bpmnType", bpmnType);
+        report.put("webhookKeyRef", UserTaskIo.webhookKeyRef(node));
         Map<String, Object> values = inbound.map(i -> UserTaskIo.values(i.inputVariables())).orElse(Map.of());
         if (!values.isEmpty()) {
             if (serializedSize(values) <= MAX_VALUES_BYTES) {
@@ -331,8 +350,22 @@ public class UserTaskApprovalReporter {
         return value == null || value.length() <= max ? value : value.substring(0, max);
     }
 
+    static String approvalBpmnType(NodeDto node, String category) {
+        String fromNode = node == null || node.getData() == null ? null : node.getData().getBpmnType();
+        if (UserTaskIo.isDuckbotApproval(fromNode) || UserTaskIo.isDuckbotApproval(category)) {
+            return UserTaskIo.DUCKBOT_APPROVAL;
+        }
+        return UserTaskIo.USER_TASK;
+    }
+
     /** Visible for tests: whether this process has settled the task. */
     boolean isSettled(String taskId) {
         return settled.contains(taskId);
+    }
+
+    void forgetSettled(String taskId) {
+        if (taskId != null) {
+            settled.remove(taskId);
+        }
     }
 }

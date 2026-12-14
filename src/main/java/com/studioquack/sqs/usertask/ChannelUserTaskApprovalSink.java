@@ -21,6 +21,8 @@ import java.util.Map;
 public class ChannelUserTaskApprovalSink implements UserTaskApprovalSink {
 
     private static final Duration TIMEOUT = Duration.ofSeconds(15);
+    static final String USER_TASKS_PATH = "/user-tasks";
+    static final String DUCKBOT_APPROVALS_PATH = "/duckbot-approvals";
 
     private final SqsChannelProperties props;
     private final String backendBaseUrl;
@@ -49,7 +51,7 @@ public class ChannelUserTaskApprovalSink implements UserTaskApprovalSink {
         Object taskId = report.get("taskId");
         try {
             String url = outboundBaseHolder.currentEnvironmentBase(props.environmentBase(backendBaseUrl))
-                    + "/user-tasks";
+                    + approvalPath(report);
             HttpResponse<String> resp = ChannelHttp.postJson(httpClients.get(), url, props.getBearer(),
                     mapper.writeValueAsString(report), TIMEOUT);
             int status = resp.statusCode();
@@ -70,5 +72,13 @@ public class ChannelUserTaskApprovalSink implements UserTaskApprovalSink {
             log.warn("user-task.approval[channel]: announce failed task={}: {}", taskId, ex.toString());
             return Outcome.RETRY;
         }
+    }
+
+    static String approvalPath(Map<String, Object> report) {
+        Object kind = report == null ? null : report.get("bpmnType");
+        if (kind != null && UserTaskIo.DUCKBOT_APPROVAL.equalsIgnoreCase(kind.toString())) {
+            return DUCKBOT_APPROVALS_PATH;
+        }
+        return USER_TASKS_PATH;
     }
 }

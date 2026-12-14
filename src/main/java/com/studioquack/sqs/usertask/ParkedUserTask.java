@@ -14,5 +14,11 @@ package com.studioquack.sqs.usertask;
  * @param businessKey The run's businessKey; {@code null} for a keyless call-activity child
  */
 public record ParkedUserTask(String taskId, String processInstanceId, String processDefinitionId,
-                             String taskDefinitionKey, String name, String businessKey) {
+                             String taskDefinitionKey, String name, String businessKey,
+                             String category) {
+
+    public ParkedUserTask(String taskId, String processInstanceId, String processDefinitionId,
+                          String taskDefinitionKey, String name, String businessKey) {
+        this(taskId, processInstanceId, processDefinitionId, taskDefinitionKey, name, businessKey, null);
+    }
 }

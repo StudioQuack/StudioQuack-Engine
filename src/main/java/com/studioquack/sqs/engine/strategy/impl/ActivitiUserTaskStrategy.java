@@ -16,8 +16,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * {@code user.task} → an approval wait state. The node parks the token as a plain Activiti
- * {@link UserTask} — persisted, holding no thread, container or poll while it waits — and is
+ * {@code user.task} and {@code duckbot.approval} park the token as a plain Activiti
+ * {@link UserTask} — persisted, holding no thread, container or poll while it waits — and each is
  * released only by a decision delivered from the control plane ({@code correlate-message},
  * {@code eventKind=TASK}, see {@code MessageCorrelationService#decideUserTask}).
  *
@@ -41,12 +41,14 @@ public class ActivitiUserTaskStrategy implements ActivitiFlowNodeStrategy {
     static final String APPROVAL_LISTENER_DELEGATE = "${userTaskApprovalListener}";
     /** Activiti task-listener event fired once the task row exists (Activiti 9 has no constant for it). */
     static final String TASK_EVENT_CREATE = "create";
+    static final String USER_TASK = "user.task";
+    static final String DUCKBOT_APPROVAL = "duckbot.approval";
 
     private final ActivitiBoundaryEventHelper boundaryEventHelper;
 
     @Override
     public boolean supports(String bpmnType) {
-        return "user.task".equalsIgnoreCase(bpmnType);
+        return USER_TASK.equalsIgnoreCase(bpmnType) || DUCKBOT_APPROVAL.equalsIgnoreCase(bpmnType);
     }
 
     @Override
@@ -54,11 +56,17 @@ public class ActivitiUserTaskStrategy implements ActivitiFlowNodeStrategy {
         UserTask userTask = new UserTask();
         userTask.setId("node_" + node.getId());
         userTask.setName(nodeLabel);
+        userTask.setCategory(categoryOf(node));
         userTask.setTaskListeners(approvalListeners(userTask.getTaskListeners()));
         process.addFlowElement(userTask);
         boundaryEventHelper.attachConfiguredBoundaries(model, process, node,
                 userTask.getId(), userTask.getId());
         return GeneratedNode.single(userTask.getId());
+    }
+
+    private static String categoryOf(NodeDto node) {
+        String bpmnType = node == null || node.getData() == null ? null : node.getData().getBpmnType();
+        return DUCKBOT_APPROVAL.equalsIgnoreCase(bpmnType) ? DUCKBOT_APPROVAL : USER_TASK;
     }
 
     /** Appends the {@code create} listener that reports the parked approval to the control plane. */

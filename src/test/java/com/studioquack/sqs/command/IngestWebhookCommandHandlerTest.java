@@ -39,6 +39,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -151,6 +152,28 @@ class IngestWebhookCommandHandlerTest {
         assertEquals(401, resp.httpStatus());
         assertEquals("invalid_api_secret", resp.rejectionReason());
         assertEquals(1, telemetry.drain().get("webhook_key_auth"));
+        verify(bindingStore, never()).findByWebhookKeyRef(any());
+        verify(nodeInvoker, never()).invoke(any());
+    }
+
+    @Test
+    void verifyMethod_shortCircuitsAfterSecretCheck() {
+        when(keyStore.verify(REF_ID, KEY_ID, "URL_KEY", "good", EngineApiKeyScope.NODE_SCOPED))
+                .thenReturn(DaemonWebhookKeyStore.VerificationResult.ok(
+                        REF_ID, KEY_ID, EngineApiKeyScope.NODE_SCOPED));
+
+        IngestWebhookResponse resp = handler.process(request("VERIFY", "good", "", "application/json"));
+
+        assertTrue(resp.secretValid());
+        assertTrue(resp.isHandshake());
+        assertTrue(resp.providerSignatureValid());
+        assertTrue(resp.accepted());
+        assertEquals(200, resp.httpStatus());
+        assertEquals("application/json", resp.contentType());
+        assertEquals("{\"secretValid\":true}", resp.responseBody());
+        assertNull(resp.idempotencyKey());
+        assertEquals(0, resp.matchedCount());
+        assertNull(resp.rejectionReason());
         verify(bindingStore, never()).findByWebhookKeyRef(any());
         verify(nodeInvoker, never()).invoke(any());
     }

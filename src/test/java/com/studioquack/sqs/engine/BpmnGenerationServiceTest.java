@@ -1513,6 +1513,53 @@ class BpmnGenerationServiceTest {
     }
 
     @Test
+    void duckbot_approval_parks_as_a_user_task_and_keeps_gateway_route_conditions() {
+        NodeDto approval = node("approveN", "duckbot.approval", "custom-script-executor");
+        NodeDto userTask = node("approveN", "user.task", "custom-script-executor");
+        String duckbotXml = approvalGraph(approval);
+        String userXml = approvalGraph(userTask);
+
+        org.activiti.bpmn.model.UserTask duckbot = userTaskOf(duckbotXml, "node_approveN");
+        assertEquals("duckbot.approval", duckbot.getCategory());
+        assertTrue(duckbot.getTaskListeners().stream()
+                .anyMatch(l -> "${userTaskApprovalListener}".equals(l.getImplementation())));
+        assertNull(parseModel(duckbotXml).getMainProcess().getFlowElement("wait_approveN"));
+        assertFalse(duckbotXml.contains("scriptDispatchDelegate"), duckbotXml);
+        assertTrue(duckbotXml.contains("route__gwN == &#39;approvedN&#39;")
+                        || duckbotXml.contains("route__gwN == 'approvedN'"),
+                duckbotXml);
+        assertDeployableBpmn(duckbotXml);
+
+        org.activiti.bpmn.model.UserTask user = userTaskOf(userXml, "node_approveN");
+        assertEquals("user.task", user.getCategory());
+        assertFalse(userXml.contains("scriptDispatchDelegate"), userXml);
+        assertDeployableBpmn(userXml);
+    }
+
+    private String approvalGraph(NodeDto approval) {
+        NodeDto gateway = node("gwN", "exclusive.gateway", null);
+        NodeDto approved = node("approvedN", "end.event", null);
+        NodeDto rejected = node("rejectedN", "end.event", null);
+        EdgeDto approveEdge = edge("gwN", "approvedN");
+        EdgeDataDto approveData = new EdgeDataDto();
+        approveData.setCondition("@approveN.task_output.decision == 'approved'");
+        approveEdge.setData(approveData);
+        EdgeDto rejectEdge = edge("gwN", "rejectedN");
+        EdgeDataDto rejectData = new EdgeDataDto();
+        rejectData.setIsDefaultFlow(true);
+        rejectEdge.setData(rejectData);
+        return newService().generateBpmnXml("wfDA", "Approval",
+                List.of(node("startN", "start.event", null), approval, gateway, approved, rejected),
+                List.of(edge("startN", "approveN"), edge("approveN", "gwN"), approveEdge, rejectEdge));
+    }
+
+    private org.activiti.bpmn.model.UserTask userTaskOf(String xml, String elementId) {
+        FlowElement element = parseModel(xml).getMainProcess().getFlowElement(elementId);
+        assertTrue(element instanceof org.activiti.bpmn.model.UserTask, xml);
+        return (org.activiti.bpmn.model.UserTask) element;
+    }
+
+    @Test
     void user_task_and_sync_delegate_task_emit_their_authored_boundaries() {
         // Authored boundaries must not silently drop on node kinds without a synthesized wait
         // state: the user task IS the wait state; a sync delegate hosts them on itself.

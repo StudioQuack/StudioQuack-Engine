@@ -256,7 +256,8 @@ public class CorrelateMessageCommandHandler implements DaemonCommandHandler {
             MessageCorrelationOutcome outcome = correlationService.decideUserTask(
                     new MessageCorrelationService.UserTaskDecision(payload.taskId(), payload.activityId(),
                             payload.workflowId(), payload.correlationBusinessKey(),
-                            decision == null ? null : decision.toString()));
+                            decision == null ? null : decision.toString(),
+                            payload.webhookSecret()));
             log.info("correlate-message.task.{} envId={} taskId={} nodeId={}",
                     outcome.correlated() ? "done" : "no-match", payload.envId(), payload.taskId(),
                     payload.activityId());
@@ -287,7 +288,7 @@ public class CorrelateMessageCommandHandler implements DaemonCommandHandler {
                                    String businessKey, String eventKind, String activityId,
                                    Map<String, Object> variables, String sqEventType, String workflowId,
                                    String nodeId, Map<String, Object> msg, String taskId,
-                                   JsonNode apiKeyVerification) {
+                                   JsonNode apiKeyVerification, String webhookSecret) {
 
         /** The correlation key to resolve the parked run: prefer {@code businessKey}, then {@code correlationKey}. */
         String correlationBusinessKey() {

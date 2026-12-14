@@ -178,6 +178,13 @@ public class IngestWebhookCommandHandler implements DaemonCommandHandler {
             return IngestWebhookResponse.rejected(false, true, 401, verification.failureReason());
         }
 
+        if ("VERIFY".equalsIgnoreCase(req.method())) {
+            return new IngestWebhookResponse(
+                    true, true, true, true,
+                    200, "application/json", "{\"secretValid\":true}",
+                    null, 0, null);
+        }
+
         String verifiedRefId = verification.refId();
 
         // 2) Lookup active deployed bindings for this webhook key.

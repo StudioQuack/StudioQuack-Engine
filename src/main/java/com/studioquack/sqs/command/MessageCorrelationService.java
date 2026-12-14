@@ -104,6 +104,13 @@ public class MessageCorrelationService {
         this.nodeExecutionMeter = nodeExecutionMeter;
     }
 
+    private com.studioquack.sqs.webhook.DaemonWebhookKeyStore webhookKeyStore;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setWebhookKeyStore(com.studioquack.sqs.webhook.DaemonWebhookKeyStore webhookKeyStore) {
+        this.webhookKeyStore = webhookKeyStore;
+    }
+
     /**
      * Every start path (BE relay, mesh, intra-engine) refuses a new instance while the engine is
      * halted or monthly node quota is exhausted.
@@ -390,7 +397,11 @@ public class MessageCorrelationService {
      * @param decision {@code approved} or {@code rejected} (case-insensitive)
      */
     public record UserTaskDecision(String taskId, String nodeId, String workflowId, String instanceId,
-                                   String decision) {
+                                   String decision, String webhookSecret) {
+        public UserTaskDecision(String taskId, String nodeId, String workflowId, String instanceId,
+                                String decision) {
+            this(taskId, nodeId, workflowId, instanceId, decision, null);
+        }
     }
 
     /**
@@ -413,6 +424,7 @@ public class MessageCorrelationService {
         com.studioquack.sqs.usertask.UserTaskIo.Inbound inbound = userTaskIo.resolveInbound(
                 sqsEngine.getProcessVariable(task.getProcessInstanceId(), EngineVariableNames.STUDIOQUACK_REF),
                 nodeId).orElse(null);
+        refuseWebhookSecret(inbound == null ? null : inbound.node(), req.webhookSecret());
         List<InOutValueDto> outputs = List.of();
         if (inbound != null) {
             outputs = userTaskIo.publishDecision(inbound, decision);
@@ -425,6 +437,31 @@ public class MessageCorrelationService {
         log.info("task-decision.done taskId={} nodeId={} decision={} executionId={}",
                 task.getId(), nodeId, decision, task.getExecutionId());
         return MessageCorrelationOutcome.correlated(task.getExecutionId(), nodeId);
+    }
+
+    /** Refuse a presented webhook secret that does not match the node's active webhook key. */
+    private void refuseWebhookSecret(NodeDto node, String webhookSecret) {
+        String presented = StringUtils.trimToNull(webhookSecret);
+        if (presented == null) {
+            return;
+        }
+        String ref = com.studioquack.sqs.usertask.UserTaskIo.webhookKeyRef(node);
+        if (ref == null || webhookKeyStore == null) {
+            throw new IllegalArgumentException("webhook secret refused");
+        }
+        String keyId = null;
+        String secret = presented;
+        java.util.Optional<com.studioquack.common.dto.webhook.WebhookKeyFormat.ParsedWebhookKey> parsed =
+                com.studioquack.common.dto.webhook.WebhookKeyFormat.parse(presented);
+        if (parsed.isPresent()) {
+            keyId = parsed.get().keyId();
+            secret = parsed.get().secret();
+        }
+        com.studioquack.sqs.webhook.DaemonWebhookKeyStore.VerificationResult verdict = webhookKeyStore.verifySecret(
+                ref, keyId, secret, com.studioquack.common.dto.webhook.EngineApiKeyScope.NODE_SCOPED);
+        if (!verdict.valid()) {
+            throw new IllegalArgumentException("webhook secret refused");
+        }
     }
 
     /**

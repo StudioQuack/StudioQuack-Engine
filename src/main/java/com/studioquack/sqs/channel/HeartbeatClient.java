@@ -267,7 +267,8 @@ public class HeartbeatClient {
                 results.isEmpty() ? null : results,
                 wg.up() ? Boolean.TRUE : null,
                 wg.lastHandshakeUnix() > 0 ? wg.lastHandshakeUnix() : null,
-                tamperEvents.isEmpty() ? null : tamperEvents);
+                tamperEvents.isEmpty() ? null : tamperEvents,
+                Boolean.TRUE);
 
         // Resolve the base for THIS beat (overlay when repointed + healthy, else public).
         String url = environmentBaseSupplier.get() + "/heartbeat";
@@ -672,7 +673,8 @@ public class HeartbeatClient {
             List<DaemonCommandResult> commandResults,
             Boolean wgOverlayUp,
             Long wgLastHandshakeUnix,
-            List<TamperEventReporter.TamperEvent> tamperEvents) {
+            List<TamperEventReporter.TamperEvent> tamperEvents,
+            Boolean supportsDuckbotApproval) {
     }
 
     /**

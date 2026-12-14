@@ -41,7 +41,8 @@ public class UserTaskApprovalListener implements TaskListener {
             }
             ParkedUserTask parked = new ParkedUserTask(task.getId(), task.getProcessInstanceId(),
                     task.getProcessDefinitionId(), task.getTaskDefinitionKey(), task.getName(),
-                    task.getExecution() == null ? null : task.getExecution().getProcessInstanceBusinessKey());
+                    task.getExecution() == null ? null : task.getExecution().getProcessInstanceBusinessKey(),
+                    task.getCategory());
             TransactionContext tx = Context.getTransactionContext();
             if (tx == null) {
                 reporter.onParked(parked);

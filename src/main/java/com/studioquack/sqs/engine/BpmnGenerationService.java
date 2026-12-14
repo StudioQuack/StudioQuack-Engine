@@ -1212,7 +1212,7 @@ public class BpmnGenerationService {
     private String effectiveBpmnType(NodeDto node) {
         TemplateDto data = node.getData();
         String bpmnType = data == null ? null : data.getBpmnType();
-        if (hasSpecificStrategy(bpmnType)) {
+        if (isApprovalWait(bpmnType) || hasSpecificStrategy(bpmnType)) {
             return bpmnType;
         }
         if (bpmnType != null && UNSUPPORTED_STANDARD_TYPES.stream().anyMatch(bpmnType::equalsIgnoreCase)) {
@@ -1231,6 +1231,10 @@ public class BpmnGenerationService {
             return "exclusive.gateway";
         }
         return bpmnType; // no structural signal → sandbox ServiceTask fallback
+    }
+
+    private static boolean isApprovalWait(String bpmnType) {
+        return "user.task".equalsIgnoreCase(bpmnType) || "duckbot.approval".equalsIgnoreCase(bpmnType);
     }
 
     /**

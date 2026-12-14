@@ -4,7 +4,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.studioquack.common.dto.flow.EdgeDto;
 import com.studioquack.common.dto.flow.InOutValueDto;
 import com.studioquack.common.dto.flow.NodeDto;
+import com.studioquack.common.dto.flow.ParameterDto;
 import com.studioquack.common.dto.flow.ProcessContextRef;
+import com.studioquack.common.dto.webhook.WebhookKeyRefHelper;
 import com.studioquack.sqs.engine.delegate.ScriptDispatchDelegate;
 import com.studioquack.sqs.execution.context.ExecutionContext;
 import com.studioquack.sqs.execution.pipeline.PreparedInbound;
@@ -39,6 +41,10 @@ public class UserTaskIo {
     public static final String TASK_OUTPUT_PORT = "task_output";
     /** Field of Task Output carrying {@code approved} / {@code rejected}. */
     public static final String DECISION_FIELD = "decision";
+    public static final String USER_TASK = "user.task";
+    public static final String DUCKBOT_APPROVAL = "duckbot.approval";
+    public static final String SUBJECT_FIELD = "subject";
+    public static final String MESSAGE_FIELD = "message";
 
     private final ExecutionContextStore contextStore;
     private final TransformPipeline transformPipeline;
@@ -97,9 +103,12 @@ public class UserTaskIo {
         ctx.setNextNodeInputList(merged);
 
         PreparedInbound prepared = transformPipeline.prepareInbound(ctx);
+        Map<String, Object> unfiltered = prepared == null || prepared.inputVariables() == null
+                ? Map.of() : prepared.inputVariables();
         prepared = transformPipeline.filterInboundAgainstPortSchemas(ctx, prepared);
         Map<String, Object> inputVariables = prepared == null || prepared.inputVariables() == null
                 ? Map.of() : prepared.inputVariables();
+        inputVariables = withApprovalText(unfiltered, inputVariables);
         return Optional.of(new Inbound(ctx, graphNodes, graphEdges, inputVariables));
     }
 
@@ -121,6 +130,124 @@ public class UserTaskIo {
             }
         }
         return merged;
+    }
+
+    public static boolean isDuckbotApproval(String bpmnType) {
+        return DUCKBOT_APPROVAL.equalsIgnoreCase(bpmnType);
+    }
+
+    /** Last non-blank Task Input string for {@code field}, or null when no wire filled it. */
+    public static String inputText(Map<String, Object> inputVariables, String field) {
+        if (field == null) {
+            return null;
+        }
+        String winner = null;
+        for (Object message : messages(inputVariables)) {
+            if (!(message instanceof Map<?, ?> fields)) {
+                continue;
+            }
+            String filled = filledString(fields.get(field));
+            if (filled == null && fields.get(VALUES_FIELD) instanceof Map<?, ?> values) {
+                filled = filledString(values.get(field));
+            }
+            if (filled != null) {
+                winner = filled;
+            }
+        }
+        return winner;
+    }
+
+    /** {@code webhook_key} parameter's {@code $webhookKeyRef}, or null when the node has none. */
+    public static String webhookKeyRef(NodeDto node) {
+        if (node == null || node.getData() == null || node.getData().getConfigurationParameters() == null) {
+            return null;
+        }
+        ParameterDto param = node.getData().findParameterByShortCode("webhook_key");
+        if (param == null) {
+            return null;
+        }
+        return WebhookKeyRefHelper.extractWebhookKeyRef(param.getValue()).orElse(null);
+    }
+
+    /** Keeps Task Input subject and message when a port schema drops them, and keeps values. */
+    static Map<String, Object> withApprovalText(Map<String, Object> unfiltered, Map<String, Object> filtered) {
+        if (filtered == null) {
+            return Map.of();
+        }
+        Object restored = restoreMessages(
+                unfiltered == null ? null : unfiltered.get(TASK_INPUT_PORT),
+                filtered.get(TASK_INPUT_PORT));
+        if (restored == filtered.get(TASK_INPUT_PORT)) {
+            return filtered;
+        }
+        Map<String, Object> copy = new LinkedHashMap<>(filtered);
+        if (restored == null) {
+            copy.remove(TASK_INPUT_PORT);
+        } else {
+            copy.put(TASK_INPUT_PORT, restored);
+        }
+        return copy;
+    }
+
+    private static List<?> messages(Map<String, Object> inputVariables) {
+        Object port = inputVariables == null ? null : inputVariables.get(TASK_INPUT_PORT);
+        if (port instanceof List<?> list) {
+            return list;
+        }
+        return port == null ? List.of() : List.of(port);
+    }
+
+    private static Object restoreMessages(Object before, Object after) {
+        if (before instanceof List<?> beforeList && after instanceof List<?> afterList) {
+            return restoreList(beforeList, afterList);
+        }
+        if (!(before instanceof Map<?, ?> beforeMap) || !(after instanceof Map<?, ?> afterMap)) {
+            return after;
+        }
+        Map<String, Object> copy = copyMap(afterMap);
+        boolean changed = restoreText(beforeMap, copy, SUBJECT_FIELD);
+        changed = restoreText(beforeMap, copy, MESSAGE_FIELD) || changed;
+        return changed ? copy : after;
+    }
+
+    private static Object restoreList(List<?> beforeList, List<?> afterList) {
+        int limit = Math.min(beforeList.size(), afterList.size());
+        List<Object> copy = new ArrayList<>(afterList);
+        boolean changed = false;
+        for (int i = 0; i < limit; i++) {
+            Object restored = restoreMessages(beforeList.get(i), afterList.get(i));
+            if (restored != afterList.get(i)) {
+                copy.set(i, restored);
+                changed = true;
+            }
+        }
+        return changed ? copy : afterList;
+    }
+
+    private static boolean restoreText(Map<?, ?> before, Map<String, Object> after, String field) {
+        if (after.containsKey(field) || !(before.get(field) instanceof String text)) {
+            return false;
+        }
+        after.put(field, text);
+        return true;
+    }
+
+    private static Map<String, Object> copyMap(Map<?, ?> source) {
+        Map<String, Object> copy = new LinkedHashMap<>();
+        source.forEach((key, value) -> {
+            if (key != null) {
+                copy.put(key.toString(), value);
+            }
+        });
+        return copy;
+    }
+
+    private static String filledString(Object raw) {
+        if (!(raw instanceof String text)) {
+            return null;
+        }
+        String trimmed = text.trim();
+        return trimmed.isEmpty() ? null : trimmed;
     }
 
     /**

@@ -62,6 +62,7 @@ class HeartbeatClientTest {
             assertEquals("inst-1", body.get("instanceId"));
             assertEquals(7, ((Number) body.get("generation")).intValue());
             assertEquals("execution", body.get("instanceRole"));
+            assertEquals(Boolean.TRUE, body.get("supportsDuckbotApproval"));
             assertTrue(body.get("resources") instanceof Map, "resources snapshot present");
         }
     }

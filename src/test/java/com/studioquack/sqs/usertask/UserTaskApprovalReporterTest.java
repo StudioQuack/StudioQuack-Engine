@@ -26,6 +26,7 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -71,6 +72,9 @@ class UserTaskApprovalReporterTest {
         assertEquals("Please check the age.", report.get("message"));
         assertEquals("Jane Doe (jane@example.com)", report.get("assignees"));
         assertEquals("Finance", report.get("teams"));
+        assertEquals("user.task", report.get("bpmnType"));
+        assertNull(report.get("webhookKeyRef"));
+        assertEquals("/user-tasks", ChannelUserTaskApprovalSink.approvalPath(report));
         assertEquals(Map.of("customer_age", 18), report.get("values"), "the Task Input values wrapper");
     }
 
