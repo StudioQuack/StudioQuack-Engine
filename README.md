@@ -18,6 +18,19 @@ the workflow, runs the embedded BPMN engine, starts a Podman sandbox for every
 node, resolves secrets just-in-time, and streams logs and status back over a
 private WireGuard overlay.
 
+## Platform & Documentation Links
+
+StudioQuack Engine executes workflows for the platform described on these pages:
+
+- [StudioQuack AI-Powered Business Process Automation Platform](https://studioquack.com/)
+- [Enterprise Workflow Automation Platform](https://studioquack.com/workflow-automation)
+- [Business Process Automation Software](https://studioquack.com/business-process-automation)
+- [AI-Native BPMN 2.0 Workflow Engine](https://studioquack.com/bpmn-workflow-engine)
+- [Private Enterprise AI Assistants & DuckBot Workspace](https://studioquack.com/private-ai-assistants)
+- [Platform Architecture & Capabilities](https://studioquack.com/platform)
+- [Enterprise Automation Solutions & Use Cases](https://studioquack.com/solutions)
+- [Partner & On-Premise Reseller Program](https://studioquack.com/partners)
+
 ## What runs where
 
 | Component | Where it runs | Operated by |
