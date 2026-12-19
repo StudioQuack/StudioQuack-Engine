@@ -7,6 +7,7 @@ import com.studioquack.common.dto.flow.EdgeDto;
 import com.studioquack.common.dto.flow.EdgeTransformDto;
 import com.studioquack.common.dto.flow.NodeDto;
 import com.studioquack.common.dto.flow.ParameterDto;
+import com.studioquack.common.dto.flow.PortDto;
 import com.studioquack.common.dto.flow.SchemaItemDto;
 import com.studioquack.common.dto.flow.SpecListForNodeOutputDto;
 import com.studioquack.common.dto.flow.TemplateDto;
@@ -117,7 +118,8 @@ public class ConnectionBuilder {
             }
 
             connectionDetail.setConfigurationParameters(publicParameters);
-            connectionDetail.setPortDto(targetTemplate.findPortByPortName(targetPortName));
+            // Handles carry the port value (task_output), not the display name (Task Output).
+            connectionDetail.setPortDto(findPort(targetTemplate, targetPortName));
             connectionDetail.setBpmnType(targetTemplate.getBpmnType());
             connection.setNodeId(targetNode.getId());
             connection.setNodeType(targetTemplate.getNodeType());
@@ -125,13 +127,11 @@ public class ConnectionBuilder {
             connection.setJobType(targetTemplate.getJobType());
             connection.setPortName(sourcePortName);
 
-            String sourcePortValue = currentNode.findPortValueByPortName(sourcePortName);
-            connection.setPortValue(sourcePortValue);
+            connection.setPortValue(sourcePortValue(currentNode, sourcePortName));
             connection.setPortType(sourcePortType);
             connection.getConnectionDetailList().add(connectionDetail);
 
-            String nodeType = targetTemplate.getNodeType();
-            boolean isGatewayForTargetNode = StringUtils.isNotEmpty(nodeType) && nodeType.equals("gateway");
+            boolean isGatewayForTargetNode = isGateway(targetNode);
             if (isGatewayForTargetNode) {
                 // Remove only the gateway stub so sibling fan-out targets on the same port stay intact.
                 connection.getConnectionDetailList().remove(connectionDetail);
@@ -261,8 +261,7 @@ public class ConnectionBuilder {
             return;
         }
         String currentNodeId = currentNode.getId();
-        String nodeType = currentNode.getData().getNodeType();
-        boolean isGateway = StringUtils.isNotEmpty(nodeType) && nodeType.equals("gateway");
+        boolean isGateway = isGateway(currentNode);
         Map<String, List<EdgeTransformDto>> edgeTransformsForOutputMap = new HashMap<>();
 
         if (isGateway) {
@@ -332,5 +331,45 @@ public class ConnectionBuilder {
             log.warn("ConnectionBuilder: unknown PortType '{}' in handle '{}'", prefix, handle);
             return null;
         }
+    }
+
+    /** Edge handles name the port value. Display names ("Task Output") are only a fallback. */
+    private static PortDto findPort(TemplateDto template, String handleToken) {
+        if (template == null || template.getPorts() == null || StringUtils.isEmpty(handleToken)) {
+            return null;
+        }
+        PortDto byName = null;
+        for (PortDto port : template.getPorts()) {
+            if (port == null) {
+                continue;
+            }
+            if (handleToken.equals(port.getValue())) {
+                return port;
+            }
+            if (byName == null && handleToken.equals(port.getName())) {
+                byName = port;
+            }
+        }
+        return byName;
+    }
+
+    /** The value fan-out looks up. Never blank: an unresolved handle still keys the wire. */
+    private static String sourcePortValue(NodeDto node, String handleToken) {
+        PortDto port = node == null ? null : findPort(node.getData(), handleToken);
+        if (port != null && StringUtils.isNotEmpty(port.getValue())) {
+            return port.getValue();
+        }
+        return StringUtils.defaultString(handleToken);
+    }
+
+    private static boolean isGateway(NodeDto node) {
+        if (node == null || node.getData() == null) {
+            return false;
+        }
+        if ("gateway".equalsIgnoreCase(node.getData().getNodeType())) {
+            return true;
+        }
+        String bpmnType = node.getData().getBpmnType();
+        return bpmnType != null && bpmnType.toLowerCase(Locale.ROOT).contains("gateway");
     }
 }
