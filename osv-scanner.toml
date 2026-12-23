@@ -16,3 +16,33 @@ reason = "Spring Framework 7.0.9 fix only; Spring MVC fragment-rendering SSE vie
 id = "GHSA-pc63-qcmh-9cmg"
 effectiveUntil = 2027-03-01
 reason = "Spring Framework 7.0.9 fix only; XsltView is not used by this daemon."
+
+[[IgnoredVulns]]
+id = "GHSA-qrf8-rpgm-gx6r"
+effectiveUntil = 2027-03-01
+reason = "Spring Boot 4.0.10/4.1.3 fix only; EndpointRequest and PathRequest are not used by this daemon."
+
+[[IgnoredVulns]]
+id = "GHSA-cqhh-73qg-8434"
+effectiveUntil = 2027-03-01
+reason = "Spring Framework 7.0.9 fix only; Spring MVC functional SSE endpoints are not used by this daemon."
+
+[[IgnoredVulns]]
+id = "GHSA-96vf-qc2m-7q49"
+effectiveUntil = 2027-03-01
+reason = "Spring Framework 7.0.9 fix only; no @ModelAttribute property-path data binding is used by this daemon."
+
+[[IgnoredVulns]]
+id = "GHSA-53cv-4frm-9p27"
+effectiveUntil = 2027-03-01
+reason = "Spring Framework 7.0.9 fix only; WebFlux on Jetty 12 reactive adapter is not used by this daemon."
+
+[[IgnoredVulns]]
+id = "GHSA-vj7f-9q44-g5xv"
+effectiveUntil = 2027-03-01
+reason = "Spring Security 7.0.7/7.1.1 fix only; daemon authentication uses mTLS and explicit constant-time verification."
+
+[[IgnoredVulns]]
+id = "GHSA-jvvm-h938-83p5"
+effectiveUntil = 2027-03-01
+reason = "Spring Security 7.0.9/7.1.3 fix only; ELRequestMatcher is not used by this daemon."
