@@ -133,8 +133,6 @@ public class ConnectionBuilder {
 
             boolean isGatewayForTargetNode = isGateway(targetNode);
             if (isGatewayForTargetNode) {
-                // Remove only the gateway stub so sibling fan-out targets on the same port stay intact.
-                connection.getConnectionDetailList().remove(connectionDetail);
                 String gatewayId = targetNode.getId();
                 // Per-path visiting set breaks gateway cycles while still allowing diamond joins.
                 if (gatewayId != null && visitingGateways.add(gatewayId)) {
@@ -143,15 +141,22 @@ public class ConnectionBuilder {
                     } finally {
                         visitingGateways.remove(gatewayId);
                     }
+                    List<ConnectionDetailDto> expanded = new ArrayList<>();
                     List<ConnectionDto> gatewayConnections = targetNode.getConnectionList();
                     if (gatewayConnections != null) {
                         for (ConnectionDto gatewayConnection : gatewayConnections) {
                             if (gatewayConnection.getConnectionDetailList() != null) {
-                                connection.getConnectionDetailList().addAll(gatewayConnection.getConnectionDetailList());
+                                expanded.addAll(gatewayConnection.getConnectionDetailList());
                             }
                         }
                     }
+                    if (!expanded.isEmpty()) {
+                        // Replace only the gateway stub so sibling fan-out targets on the same port stay intact.
+                        connection.getConnectionDetailList().remove(connectionDetail);
+                        connection.getConnectionDetailList().addAll(expanded);
+                    }
                 } else {
+                    connection.getConnectionDetailList().remove(connectionDetail);
                     log.warn("ConnectionBuilder: cycle detected at gateway {} from node {} — breaking cycle",
                             gatewayId, currentNode.getId());
                 }
