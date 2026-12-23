@@ -53,6 +53,13 @@ public class RuntimeOciCli implements OciCli {
     }
 
     @Override
+    public Result runWithHostEnv(List<String> argv, Duration timeout,
+                                 java.util.Map<String, String> hostEnv) {
+        CliRunner.Result r = CliRunner.runWithHostEnv(argv, timeout, STREAM_CAP, STREAM_CAP, hostEnv);
+        return new Result(r.exitCode(), r.stdout(), r.stderr(), r.timedOut());
+    }
+
+    @Override
     public Result run(List<String> argv, byte[] stdin, Duration timeout, int stdoutCapBytes) {
         return run(argv, stdin, timeout, stdoutCapBytes, java.util.Map.of());
     }

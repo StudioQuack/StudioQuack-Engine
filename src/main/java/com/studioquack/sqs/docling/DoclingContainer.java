@@ -15,11 +15,14 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -109,6 +112,15 @@ public class DoclingContainer {
 
     /** How often a long readiness wait reports progress, so it is never silent for minutes. */
     private static final Duration PROGRESS_LOG_INTERVAL = Duration.ofSeconds(30);
+    private static final long CRASH_RETRY_BACKOFF_SECONDS = 60L;
+    private static final String PULL_MARKER_FILE = "docling-pull-in-progress";
+
+    private final Object reconcileStateLock = new Object();
+    private Future<?> activeReconcile;
+    private Boolean activeReconcileTarget;
+
+    @org.springframework.beans.factory.annotation.Value("${sqs.data-dir:}")
+    private String configuredDataDir;
 
     public int hostPort() {
         return hostPort;
@@ -164,12 +176,12 @@ public class DoclingContainer {
      */
     private final int gpus;
     /**
-     * Dedicated wall-clock budget for the one-time image pull (
-     * {@code sqs.docling.pull-timeout-seconds}, default 1800). The image is ~4.4 GB; the generic 120s
-     * lifecycle timeout killed the inline {@code podman run} pull at ~121s on every slow-link host
-     * (exit=-1, looping per reconcile) — the "Docling never comes up" defect.
+     * Optional wall-clock timeout for the one-time image pull
+     * ({@code sqs.docling.pull-timeout-seconds}, default 0 = no timeout).
      */
     private final Duration pullTimeout;
+    /** Target OCI platform resolved from the container runtime (e.g. {@code linux/arm64}). */
+    private final String platform;
     private final String healthUrl;
     /**
      * ASR layer builder — derives the whisper/ffmpeg image the side-car actually starts from.
@@ -217,9 +229,8 @@ public class DoclingContainer {
             @Value("${sqs.docling.device:}") String device,
             // -1 = auto (1 with the GPU image, else 0). >=0 is explicit operator intent.
             @Value("${sqs.docling.gpus:-1}") int gpus,
-            // WHY 1800: the image is ~4.4 GB; a 10 Mbps link needs ~60 min in the worst case, but
-            // 30 min covers the realistic slow-link envelope without parking a reconcile forever.
-            @Value("${sqs.docling.pull-timeout-seconds:1800}") long pullTimeoutSeconds,
+            // 0 (default) = no timeout so slow links never abort a multi-GB pull; >0 applies a cap.
+            @Value("${sqs.docling.pull-timeout-seconds:0}") long pullTimeoutSeconds,
             @Value("${sqs.docling.url:http://127.0.0.1:5001}") String baseUrl,
             DoclingImageResolver platformResolver,
             // Trailing + nullable: slice tests construct the container without the ASR layer.
@@ -240,15 +251,27 @@ public class DoclingContainer {
         this.caps = new StatefulCaps(Math.max(0, cpus), Math.max(0, ramMb), Math.max(0, diskMb), null);
         this.numThreads = Math.max(1, numThreads);
         this.workers = Math.max(1, workers);
-        this.pullTimeout = Duration.ofSeconds(Math.max(60, pullTimeoutSeconds));
-        DoclingImageResolver.DoclingPlatform platform = platformResolver.resolve(image, device, gpus);
-        this.image = platform.image();
-        this.device = platform.device();
-        this.gpus = platform.gpus();
-        log.info("docling: platform resolved image={} device={} gpus={} ({})",
-                this.image, this.device, this.gpus, platform.reason());
+        this.pullTimeout = pullTimeoutSeconds <= 0 ? Duration.ZERO : Duration.ofSeconds(pullTimeoutSeconds);
+        String rtPlatform = statefulInstanceManager != null
+                ? statefulInstanceManager.runtimePlatform()
+                : DoclingImageResolver.defaultPlatform();
+        String[] osArch = rtPlatform.split("/", 2);
+        String rtOs = osArch.length > 0 ? osArch[0] : "linux";
+        String rtArch = osArch.length > 1 ? osArch[1] : System.getProperty("os.arch", "");
+        DoclingImageResolver.DoclingPlatform resolved = platformResolver.resolve(image, device, gpus, rtOs, rtArch);
+        this.image = resolved.image();
+        this.device = resolved.device();
+        this.gpus = resolved.gpus();
+        this.platform = resolved.platform();
+        log.info("docling: platform resolved image={} platform={} device={} gpus={} ({})",
+                this.image, this.platform, this.device, this.gpus, resolved.reason());
         this.healthUrl = baseUrl.replaceAll("/+$", "") + "/health";
         this.asrImageBuilder = asrImageBuilder;
+    }
+
+    /** Resolved OCI platform passed to pulls (tests / diagnostics). */
+    String platform() {
+        return platform;
     }
 
     /** Applied {@code DOCLING_DEVICE} (tests / diagnostics). */
@@ -381,17 +404,44 @@ public class DoclingContainer {
         if (enabled && hardStop()) {
             return;
         }
-        reconcileExecutor.submit(() -> {
-            try {
-                if (enabled) {
-                    ensureRunning();
-                } else {
-                    stop();
+        synchronized (reconcileStateLock) {
+            if (activeReconcile != null && !activeReconcile.isDone()) {
+                if (Boolean.valueOf(enabled).equals(activeReconcileTarget)) {
+                    log.debug("docling: reconcile(enabled={}) coalesced into active task", enabled);
+                    return;
                 }
-            } catch (Exception e) {
-                log.warn("docling: reconcile(enabled={}) failed: {}", enabled, e.toString());
+                if (!enabled) {
+                    activeReconcile.cancel(true);
+                }
             }
-        });
+            activeReconcileTarget = enabled;
+            activeReconcile = reconcileExecutor.submit(() -> {
+                try {
+                    if (enabled) {
+                        if (hasInterruptedPullMarker()) {
+                            log.warn("docling: previous image pull did not exit cleanly — deferring retry {}s "
+                                    + "so the host stays reachable after restart", CRASH_RETRY_BACKOFF_SECONDS);
+                            TimeUnit.SECONDS.sleep(CRASH_RETRY_BACKOFF_SECONDS);
+                        }
+                        ensureRunning();
+                    } else {
+                        clearPullMarker();
+                        stop();
+                    }
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    log.info("docling: reconcile(enabled={}) interrupted", enabled);
+                } catch (Exception e) {
+                    log.warn("docling: reconcile(enabled={}) failed: {}", enabled, e.toString());
+                } finally {
+                    synchronized (reconcileStateLock) {
+                        if (Boolean.valueOf(enabled).equals(activeReconcileTarget)) {
+                            activeReconcileTarget = null;
+                        }
+                    }
+                }
+            });
+        }
     }
 
     private void start() {
@@ -458,24 +508,83 @@ public class DoclingContainer {
     }
 
     /**
-     * Pulls the side-car image BEFORE the start when it is not already in the local store, on the
-     * dedicated {@link #pullTimeout} budget. The generic 120s lifecycle timeout is correct for a warm
-     * {@code podman run} but was fatal for the inline pull of a ~4.4 GB image.
+     * Pulls the side-car image for {@link #platform} before starting when absent or built for a
+     * different OS/architecture. Unlimited timeout by default so slow links finish uninterrupted.
      */
     private void ensureImagePresent() {
-        if (statefulInstanceManager.imageExists(image)) {
+        if (statefulInstanceManager.imageExistsForPlatform(image, platform)) {
             return;
         }
-        log.info("docling: image {} not in the local store — pulling (budget {}s; the CPU variant is "
-                + "~4.4 GB, so a slow link needs the headroom)", image, pullTimeout.getSeconds());
-        StatefulInstanceManager.LoadResult pull =
-                statefulInstanceManager.pullImage(ENV_ID, image, "docling", pullTimeout);
-        if (!StatefulStatus.ACTIVE.equals(pull.status())) {
-            throw new IllegalStateException("could not pull the Docling image " + image + " within "
-                    + pullTimeout.getSeconds() + "s — check that quay.io is reachable from this host "
-                    + "(or pre-pull it: podman pull " + image + ")");
+        String headroomError = statefulInstanceManager.checkHostPullHeadroom(image);
+        if (headroomError != null) {
+            throw new IllegalStateException("cannot pull Docling image " + image + " (" + platform + "): "
+                    + headroomError);
         }
-        log.info("docling: image {} pulled (digest={})", image, pull.digest());
+        String budgetLabel = pullTimeout.isZero()
+                ? "no timeout"
+                : "timeout " + pullTimeout.getSeconds() + "s";
+        log.info("docling: image {} ({}) not in the local store — pulling ({}, serialised layers)",
+                image, platform, budgetLabel);
+        writePullMarker();
+        StatefulInstanceManager.PullResult pull;
+        try {
+            pull = statefulInstanceManager.pullImageForPlatform(ENV_ID, image, "docling", platform, pullTimeout);
+        } finally {
+            clearPullMarker();
+        }
+        if (!StatefulStatus.ACTIVE.equals(pull.status())) {
+            if (pull.timedOut()) {
+                throw new IllegalStateException("could not pull the Docling image " + image + " ("
+                        + platform + ") within " + pullTimeout.getSeconds() + "s — check that quay.io is "
+                        + "reachable from this host (or pre-pull it: podman pull --platform "
+                        + platform + " " + image + ")");
+            }
+            String detail = pull.error() == null || pull.error().isBlank()
+                    ? "check that quay.io is reachable from this host"
+                    : pull.error();
+            throw new IllegalStateException("could not pull the Docling image " + image + " ("
+                    + platform + "): " + detail + " (or pre-pull it: podman pull --platform "
+                    + platform + " " + image + ")");
+        }
+        log.info("docling: image {} ({}) pulled (digest={})", image, platform, pull.digest());
+    }
+
+    private Path pullMarkerPath() {
+        String dir = configuredDataDir;
+        if (dir == null || dir.isBlank()) {
+            return null;
+        }
+        return Path.of(dir.trim(), PULL_MARKER_FILE);
+    }
+
+    private boolean hasInterruptedPullMarker() {
+        Path marker = pullMarkerPath();
+        return marker != null && Files.isRegularFile(marker);
+    }
+
+    private void writePullMarker() {
+        Path marker = pullMarkerPath();
+        if (marker == null) {
+            return;
+        }
+        try {
+            Files.createDirectories(marker.getParent());
+            Files.writeString(marker, image + " " + platform + "\n");
+        } catch (Exception e) {
+            log.debug("docling: could not write pull marker {}: {}", marker, e.toString());
+        }
+    }
+
+    private void clearPullMarker() {
+        Path marker = pullMarkerPath();
+        if (marker == null) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(marker);
+        } catch (Exception e) {
+            log.debug("docling: could not clear pull marker {}: {}", marker, e.toString());
+        }
     }
 
     private void stop() {
@@ -662,6 +771,7 @@ public class DoclingContainer {
      */
     @PreDestroy
     void onShutdown() {
+        clearPullMarker();
         reconcileExecutor.shutdownNow();
         log.debug("docling: leaving the stateful instance running across daemon restart");
     }

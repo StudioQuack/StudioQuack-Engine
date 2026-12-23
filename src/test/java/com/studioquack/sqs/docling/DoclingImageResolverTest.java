@@ -87,4 +87,31 @@ class DoclingImageResolverTest {
         assertEquals(2, platform.gpus(), "an explicit sqs.docling.gpus is honoured as-is");
         assertEquals("cuda", platform.device());
     }
+
+    @Test
+    void arm64_and_amd64_normalize_for_runtime_platform() {
+        DoclingImageResolver resolver =
+                new DoclingImageResolver(probeReturning(true), DoclingImageResolver.DEFAULT_GPU_IMAGE);
+
+        DoclingImageResolver.DoclingPlatform arm = resolver.resolve("", "", -1, "linux", "aarch64");
+        assertEquals("linux/arm64", arm.platform());
+        assertEquals(DoclingImageResolver.DEFAULT_GPU_IMAGE, arm.image());
+        assertEquals("cuda", arm.device());
+
+        DoclingImageResolver.DoclingPlatform x86 = resolver.resolve("", "", -1, "linux", "x86_64");
+        assertEquals("linux/amd64", x86.platform());
+        assertEquals(DoclingImageResolver.DEFAULT_GPU_IMAGE, x86.image());
+    }
+
+    @Test
+    void unsupported_cuda_arch_falls_back_to_cpu_image() {
+        DoclingImageResolver resolver =
+                new DoclingImageResolver(probeReturning(true), DoclingImageResolver.DEFAULT_GPU_IMAGE);
+
+        DoclingImageResolver.DoclingPlatform p = resolver.resolve("", "", -1, "linux", "s390x");
+        assertEquals("linux/s390x", p.platform());
+        assertEquals(DoclingImageResolver.CPU_IMAGE, p.image());
+        assertEquals("cpu", p.device());
+        assertEquals(0, p.gpus());
+    }
 }

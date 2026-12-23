@@ -57,6 +57,10 @@ public final class CliRunner {
         return run(argv, stdin, timeout, stdoutCap, stderrCap, null);
     }
 
+    /** Allow-listed host CLI control variables applied directly to the runtime process environment. */
+    private static final java.util.Set<String> ALLOWED_HOST_CLI_ENV = java.util.Set.of(
+            "CONTAINERS_CONF_OVERRIDE", "TMPDIR");
+
     /**
      * {@code containerEnv} values are applied to the child process environment (and a 0600 env-file
      * for names that would retarget the podman client). They must already be name-only {@code -e NAME}
@@ -64,6 +68,23 @@ public final class CliRunner {
      */
     public static Result run(List<String> argv, byte[] stdin, Duration timeout,
                              int stdoutCap, int stderrCap, java.util.Map<String, String> containerEnv) {
+        return run(argv, stdin, timeout, stdoutCap, stderrCap, containerEnv, null);
+    }
+
+    /**
+     * Runs {@code argv} with allow-listed host CLI variables in the child process environment
+     * without rewriting argv into container {@code --env-file} flags.
+     */
+    public static Result runWithHostEnv(List<String> argv, Duration timeout,
+                                        int stdoutCap, int stderrCap,
+                                        java.util.Map<String, String> hostEnv) {
+        return run(argv, null, timeout, stdoutCap, stderrCap, null, hostEnv);
+    }
+
+    private static Result run(List<String> argv, byte[] stdin, Duration timeout,
+                              int stdoutCap, int stderrCap,
+                              java.util.Map<String, String> containerEnv,
+                              java.util.Map<String, String> hostEnv) {
         long start = System.nanoTime();
         Launched launched = launch(argv, containerEnv);
         if (launched.failure != null) {
@@ -71,6 +92,7 @@ public final class CliRunner {
             return new Result(-1, "", launched.failure, false, ms);
         }
         ProcessBuilder pb = launched.builder;
+        applyHostCliEnv(pb, hostEnv);
         Process proc;
         try {
             proc = pb.start();
@@ -358,6 +380,19 @@ public final class CliRunner {
         } catch (RuntimeException e) {
             String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
             return new Launched(null, null, "spawn failed: " + msg);
+        }
+    }
+
+    private static void applyHostCliEnv(ProcessBuilder pb, java.util.Map<String, String> hostEnv) {
+        if (hostEnv == null || hostEnv.isEmpty()) {
+            return;
+        }
+        for (java.util.Map.Entry<String, String> entry : hostEnv.entrySet()) {
+            String key = entry.getKey();
+            String val = entry.getValue();
+            if (ALLOWED_HOST_CLI_ENV.contains(key) && val != null && !val.isBlank()) {
+                pb.environment().put(key, val);
+            }
         }
     }
 

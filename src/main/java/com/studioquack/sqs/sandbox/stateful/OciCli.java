@@ -78,6 +78,11 @@ public interface OciCli {
         return run(argv, null, timeout);
     }
 
+    /** Runs {@code argv} with allow-listed host CLI env vars (never rewritten as {@code --env-file}). */
+    default Result runWithHostEnv(List<String> argv, Duration timeout, java.util.Map<String, String> hostEnv) {
+        return run(argv, timeout);
+    }
+
     /** Outcome of a CLI invocation. {@code exitCode == -1} = failed to start / timed out. */
     record Result(int exitCode, String stdout, String stderr, boolean timedOut) {
         public boolean ok() {

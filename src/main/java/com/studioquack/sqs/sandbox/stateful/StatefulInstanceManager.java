@@ -227,6 +227,10 @@ public class StatefulInstanceManager {
     public record LoadResult(String ref, String digest, String status) {
     }
 
+    /** Detailed outcome of a pull operation so callers can distinguish timeout from runtime error. */
+    public record PullResult(String ref, String digest, String status, boolean timedOut, String error) {
+    }
+
     /** {@code delete-oci-image} → {@code {ref, status}}. */
     public record DeleteResult(String ref, String status) {
     }
@@ -316,51 +320,286 @@ public class StatefulInstanceManager {
     /* pull-oci-image (ITEM 5)                                            */
     /* ------------------------------------------------------------------ */
 
+    private static final long MIN_CUDA_DISK_BYTES = 16L * 1024L * 1024L * 1024L;
+    private static final long MIN_CPU_DISK_BYTES = 8L * 1024L * 1024L * 1024L;
+    private static final long MIN_CUDA_MEM_BYTES = 2048L * 1024L * 1024L;
+    private static final long MIN_CPU_MEM_BYTES = 1024L * 1024L * 1024L;
+    private static final String PULL_CONTAINERS_CONF = "[engine]\nimage_parallel_copies = 1\n";
+    private static final java.util.regex.Pattern PLATFORM_PATTERN =
+            java.util.regex.Pattern.compile("^[a-z0-9]+/[a-z0-9_.-]+$");
+
+    private volatile String cachedRuntimePlatform;
+
     /**
-     * ITEM 5 — {@code podman pull <ref>} anonymously (no registry credentials, so the anonymous
-     * per-user rate limit applies) and resolve the pulled image's content digest. Supersedes the
-     * tarball {@link #loadImage} flow for Docker-Hub images.
+     * Pulls a public registry image anonymously with no wall-clock timeout and resolves its digest.
      */
     public LoadResult pullImage(String envId, String ref, String displayName) {
-        return pullImage(envId, ref, displayName, lifecycleTimeout());
+        PullResult p = pullImageForPlatform(envId, ref, displayName, null, Duration.ZERO);
+        return new LoadResult(p.ref(), p.digest(), p.status());
     }
 
     /**
-     * As {@link #pullImage(String, String, String)} but with a caller-chosen wall-clock budget.
-     * Daemon-managed platform images (Docling: ~4.4 GB) cannot fit the 120s lifecycle default on a
-     * slow link — the inline {@code podman run} pull was killed at exactly that ceiling and the
-     * side-car never came up (exit=-1 after ~121s, looping per reconcile).
+     * Pulls a public registry image with an explicit timeout ({@code null}, zero, or negative means
+     * no timeout).
      */
     public LoadResult pullImage(String envId, String ref, String displayName, Duration timeout) {
+        PullResult p = pullImageForPlatform(envId, ref, displayName, null, timeout);
+        return new LoadResult(p.ref(), p.digest(), p.status());
+    }
+
+    /**
+     * Pulls a public registry image for {@code platform} (e.g. {@code linux/arm64}), serialising
+     * layer copies so multi-GB downloads do not saturate host memory, I/O, or network links.
+     * {@code null}, zero, or negative {@code timeout} waits without a timeout.
+     */
+    public PullResult pullImageForPlatform(String envId, String ref, String displayName,
+                                           String platform, Duration timeout) {
         String safeRef = HardeningArgs.requireValidOciRegistryRef(ref);
         String registry = HardeningArgs.registryHost(safeRef);
         if (!com.studioquack.sqs.config.HostAllowlists.permitsRegistry(registry)) {
             log.warn("pull-oci-image refused ref={} registry={}", safeRef, registry);
-            return new LoadResult(safeRef, null, StatefulStatus.FAILED);
+            return new PullResult(safeRef, null, StatefulStatus.FAILED, false,
+                    "registry " + registry + " is not allowed");
         }
         if (!cli.available()) {
             log.warn("pull-oci-image ref={} — no container runtime available; reporting FAILED", safeRef);
-            return new LoadResult(safeRef, null, StatefulStatus.FAILED);
+            return new PullResult(safeRef, null, StatefulStatus.FAILED, false,
+                    "no container runtime available");
         }
+        Path confOverride = null;
         try {
-            // Anonymous pull — we deliberately pass NO --creds / auth so we never
-            // exceed an authenticated quota and never store a Docker Hub credential.
-            OciCli.Result r = cli.run(List.of(cli.cliPath(), "pull", "--", safeRef), timeout);
-            if (!r.ok()) {
-                log.warn("pull-oci-image ref={} exit={} err={}", safeRef, r.exitCode(), r.firstErrLine());
-                return new LoadResult(safeRef, null, StatefulStatus.FAILED);
+            List<String> argv = buildPullArgv(cli.cliPath(), safeRef, platform, cli.spawnsHostProcesses());
+            Map<String, String> hostEnv = new java.util.HashMap<>();
+            if (cli.spawnsHostProcesses()) {
+                confOverride = writePullContainersConf();
+                if (confOverride != null) {
+                    hostEnv.put("CONTAINERS_CONF_OVERRIDE", confOverride.toString());
+                }
+                if (isLinuxHost()) {
+                    String onDiskTmp = resolveOnDiskTmpDir();
+                    if (onDiskTmp != null) {
+                        hostEnv.put("TMPDIR", onDiskTmp);
+                    }
+                }
             }
-            // podman pull prints the resolved digest; fall back to inspecting the ref.
+            Duration effectiveTimeout = (timeout == null || timeout.isZero() || timeout.isNegative())
+                    ? Duration.ZERO : timeout;
+            // Anonymous pull — pass no registry credentials.
+            OciCli.Result r = cli.runWithHostEnv(argv, effectiveTimeout, hostEnv);
+            if (!r.ok()) {
+                String tail = stderrTail(r.stderr(), 10);
+                log.warn("pull-oci-image ref={} platform={} exit={} timedOut={} err={}",
+                        safeRef, platform == null ? "auto" : platform, r.exitCode(), r.timedOut(), tail);
+                return new PullResult(safeRef, null, StatefulStatus.FAILED, r.timedOut(), tail);
+            }
             String digest = parseDigest(r.stdout());
             if (digest == null) {
                 digest = inspectImageDigest(safeRef);
             }
-            log.info("pull-oci-image ref={} ACTIVE digest={}", safeRef, digest);
-            return new LoadResult(safeRef, digest, StatefulStatus.ACTIVE);
+            log.info("pull-oci-image ref={} platform={} ACTIVE digest={}",
+                    safeRef, platform == null ? "auto" : platform, digest);
+            return new PullResult(safeRef, digest, StatefulStatus.ACTIVE, false, null);
         } catch (Exception e) {
             log.warn("pull-oci-image ref={} error: {}", safeRef, e.toString());
-            return new LoadResult(safeRef, null, StatefulStatus.FAILED);
+            return new PullResult(safeRef, null, StatefulStatus.FAILED, false, e.toString());
+        } finally {
+            if (confOverride != null) {
+                try {
+                    Files.deleteIfExists(confOverride);
+                } catch (IOException ignored) {
+                }
+            }
         }
+    }
+
+    /** Returns the container runtime's normalized {@code os/arch} (for example {@code linux/arm64}). */
+    public String runtimePlatform() {
+        String hit = cachedRuntimePlatform;
+        if (hit != null) {
+            return hit;
+        }
+        if (cli.available() && cli.cliPath() != null) {
+            try {
+                OciCli.Result r = cli.run(
+                        List.of(cli.cliPath(), "info", "--format", "{{.Host.Os}}/{{.Host.Arch}}"),
+                        Duration.ofSeconds(10));
+                if (r.ok() && r.stdout() != null && !r.stdout().isBlank()) {
+                    String[] parts = r.stdout().trim().split("/");
+                    if (parts.length >= 2 && !parts[0].isBlank() && !parts[1].isBlank()) {
+                        String normalized = com.studioquack.sqs.docling.DoclingImageResolver
+                                .normalizePlatform(parts[0], parts[1]);
+                        cachedRuntimePlatform = normalized;
+                        return normalized;
+                    }
+                }
+            } catch (Exception e) {
+                log.debug("runtime platform probe failed (using JVM arch): {}", e.toString());
+            }
+        }
+        return com.studioquack.sqs.docling.DoclingImageResolver.defaultPlatform();
+    }
+
+    /**
+     * Checks native Linux disk and memory headroom before pulling a multi-GB image.
+     * Returns an actionable error message when pulling would risk exhausting host storage or RAM,
+     * or {@code null} when sufficient headroom is available or the host cannot be inspected locally.
+     */
+    public String checkHostPullHeadroom(String ref) {
+        if (!cli.spawnsHostProcesses() || !isLinuxHost()) {
+            return null;
+        }
+        boolean cuda = ref != null && ref.toLowerCase(java.util.Locale.ROOT).contains("-cu");
+        Path graphRoot = runtimeGraphRootPath();
+        return checkPullHeadroom(graphRoot, Path.of("/proc/meminfo"), cuda);
+    }
+
+    static String checkPullHeadroom(Path graphRoot, Path meminfoPath, boolean cudaVariant) {
+        long minDisk = cudaVariant ? MIN_CUDA_DISK_BYTES : MIN_CPU_DISK_BYTES;
+        if (graphRoot != null && Files.isDirectory(graphRoot)) {
+            try {
+                long usable = Files.getFileStore(graphRoot).getUsableSpace();
+                if (usable > 0 && usable < minDisk) {
+                    return String.format(java.util.Locale.ROOT,
+                            "insufficient disk space under %s for %s image pull (%.1f GiB free, need at least %.0f GiB)",
+                            graphRoot, cudaVariant ? "CUDA" : "CPU",
+                            usable / (1024.0 * 1024.0 * 1024.0),
+                            minDisk / (1024.0 * 1024.0 * 1024.0));
+                }
+            } catch (IOException | SecurityException ignored) {
+            }
+        }
+        long minMem = cudaVariant ? MIN_CUDA_MEM_BYTES : MIN_CPU_MEM_BYTES;
+        long availBytes = readMemAvailableBytes(meminfoPath);
+        if (availBytes > 0 && availBytes < minMem) {
+            return String.format(java.util.Locale.ROOT,
+                    "insufficient free host memory for %s image pull (%d MiB available, need at least %d MiB) — free memory before retrying",
+                    cudaVariant ? "CUDA" : "CPU",
+                    availBytes / (1024L * 1024L),
+                    minMem / (1024L * 1024L));
+        }
+        return null;
+    }
+
+    static List<String> buildPullArgv(String cliPath, String safeRef, String platform,
+                                      boolean throttleHostPriority) {
+        List<String> argv = new ArrayList<>();
+        if (throttleHostPriority && isLinuxHost()) {
+            String nice = com.studioquack.sqs.sandbox.runtime.CliRunner.lookPath("nice");
+            if (nice != null) {
+                argv.add(nice);
+                argv.add("-n");
+                argv.add("19");
+            }
+            String ionice = com.studioquack.sqs.sandbox.runtime.CliRunner.lookPath("ionice");
+            if (ionice != null) {
+                argv.add(ionice);
+                argv.add("-c");
+                argv.add("3");
+            }
+        }
+        argv.add(cliPath);
+        argv.add("pull");
+        if (platform != null && !platform.isBlank()) {
+            String norm = platform.trim().toLowerCase(java.util.Locale.ROOT);
+            if (PLATFORM_PATTERN.matcher(norm).matches()) {
+                argv.add("--platform");
+                argv.add(norm);
+            }
+        }
+        argv.add("--");
+        argv.add(safeRef);
+        return List.copyOf(argv);
+    }
+
+    private Path writePullContainersConf() {
+        try {
+            Path f = Files.createTempFile("sq-podman-pull-", ".conf");
+            try {
+                Files.setPosixFilePermissions(f, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+            } catch (UnsupportedOperationException | IOException ignored) {
+            }
+            Files.writeString(f, PULL_CONTAINERS_CONF, java.nio.charset.StandardCharsets.UTF_8);
+            return f;
+        } catch (IOException e) {
+            log.debug("could not write pull containers.conf override: {}", e.toString());
+            return null;
+        }
+    }
+
+    private Path runtimeGraphRootPath() {
+        if (!cli.available() || cli.cliPath() == null) {
+            return null;
+        }
+        try {
+            OciCli.Result r = cli.run(
+                    List.of(cli.cliPath(), "info", "--format", "{{.Store.GraphRoot}}"),
+                    Duration.ofSeconds(10));
+            if (r.ok() && r.stdout() != null && !r.stdout().isBlank()) {
+                return Path.of(r.stdout().trim());
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private String resolveOnDiskTmpDir() {
+        String current = System.getenv("TMPDIR");
+        Path currentPath = (current == null || current.isBlank()) ? Path.of("/var/tmp") : Path.of(current);
+        if (!isTmpfs(currentPath)) {
+            return null;
+        }
+        Path graphRoot = runtimeGraphRootPath();
+        if (graphRoot != null) {
+            Path candidate = graphRoot.resolve("tmp");
+            if (!isTmpfs(graphRoot)) {
+                try {
+                    Files.createDirectories(candidate);
+                    if (Files.isWritable(candidate)) {
+                        return candidate.toString();
+                    }
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        Path varTmp = Path.of("/var/tmp");
+        if (Files.isDirectory(varTmp) && Files.isWritable(varTmp) && !isTmpfs(varTmp)) {
+            return varTmp.toString();
+        }
+        return null;
+    }
+
+    private static boolean isTmpfs(Path path) {
+        try {
+            if (path == null || !Files.exists(path)) {
+                return false;
+            }
+            String fsType = Files.getFileStore(path).type();
+            return fsType != null && "tmpfs".equalsIgnoreCase(fsType);
+        } catch (IOException | SecurityException e) {
+            return false;
+        }
+    }
+
+    private static long readMemAvailableBytes(Path meminfoPath) {
+        if (meminfoPath == null || !Files.isRegularFile(meminfoPath)) {
+            return -1L;
+        }
+        try {
+            for (String line : Files.readAllLines(meminfoPath, java.nio.charset.StandardCharsets.UTF_8)) {
+                if (line.startsWith("MemAvailable:")) {
+                    String[] parts = line.trim().split("\\s+");
+                    if (parts.length >= 2) {
+                        return Long.parseLong(parts[1]) * 1024L;
+                    }
+                }
+            }
+        } catch (IOException | NumberFormatException | SecurityException ignored) {
+        }
+        return -1L;
+    }
+
+    private static boolean isLinuxHost() {
+        return System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("linux");
     }
 
     /**
@@ -504,6 +743,52 @@ public class StatefulInstanceManager {
             log.debug("image exists check failed ref={} (treating as absent): {}", safeRef, e.toString());
             return false;
         }
+    }
+
+    /**
+     * Returns {@code true} when {@code ref} is local and matches {@code platform} (when specified).
+     * A blank inspect result leaves an existing image accepted so minimal runtimes do not re-pull.
+     */
+    public boolean imageExistsForPlatform(String ref, String platform) {
+        if (!imageExists(ref)) {
+            return false;
+        }
+        if (platform == null || platform.isBlank()) {
+            return true;
+        }
+        try {
+            String admitted = com.studioquack.sqs.sandbox.oci.ImageAdmission.admit(
+                    HardeningArgs.requireSafeImageRef(ref));
+            OciCli.Result inspect = cli.run(
+                    List.of(cli.cliPath(), "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", "--", admitted),
+                    lifecycleTimeout());
+            if (!inspect.ok() || inspect.stdout() == null || inspect.stdout().isBlank()) {
+                return true;
+            }
+            String actual = inspect.stdout().trim();
+            boolean matches = platformMatches(platform, actual);
+            if (!matches) {
+                log.info("image {} is present locally as {} but host requires {} — re-pulling",
+                        admitted, actual, platform);
+            }
+            return matches;
+        } catch (Exception e) {
+            log.debug("image platform inspect failed ref={} (keeping local copy): {}", ref, e.toString());
+            return true;
+        }
+    }
+
+    private static boolean platformMatches(String requested, String actual) {
+        String[] want = requested.trim().split("/");
+        String[] have = actual.trim().split("/");
+        if (want.length >= 2 && have.length >= 2) {
+            String wantOs = want[0].trim().toLowerCase(java.util.Locale.ROOT);
+            String haveOs = have[0].trim().toLowerCase(java.util.Locale.ROOT);
+            String wantArch = com.studioquack.sqs.docling.DoclingImageResolver.normalizeArch(want[1]);
+            String haveArch = com.studioquack.sqs.docling.DoclingImageResolver.normalizeArch(have[1]);
+            return wantOs.equals(haveOs) && wantArch.equals(haveArch);
+        }
+        return false;
     }
 
     /** Pulls a missing registry image when the allow-list permits it. An engine-local name is not pulled. */

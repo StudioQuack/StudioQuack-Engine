@@ -487,6 +487,44 @@ class DoclingContainerTest {
         }
     }
 
+    @Test
+    void ensureRunning_repulls_when_local_image_arch_mismatches_runtime_and_surfaces_stderr_tail()
+            throws Exception {
+        int port = freePort();
+        FakeOciCli cli = new FakeOciCli();
+        cli.responder = argv -> {
+            if (argv.contains("{{.Host.Os}}/{{.Host.Arch}}")) {
+                return new OciCli.Result(0, "linux/arm64\n", "", false);
+            }
+            if (argv.contains("{{.Os}}/{{.Architecture}}")) {
+                return new OciCli.Result(0, "linux/amd64\n", "", false);
+            }
+            String sub = argv.size() > 1 ? argv.get(1) : "";
+            return switch (sub) {
+                case "image" -> new OciCli.Result(0, "", "", false);
+                case "pull" -> new OciCli.Result(125, "",
+                        "Trying to pull quay.io/docling-project/docling-serve-cpu:v1.18.0...\n"
+                                + "Error: no space left on device", false);
+                default -> new OciCli.Result(0, "", "", false);
+            };
+        };
+        DoclingContainer container = new DoclingContainer(managerOver(cli),
+                DoclingImageResolver.CPU_IMAGE,
+                port, port, 5L, 5L, 30L, true, 0, 0, 0, 4, 4, "cpu", 0, 0,
+                "http://127.0.0.1:" + port, cpuOnlyResolver(), null);
+
+        assertEquals("linux/arm64", container.platform());
+        IllegalStateException ex = org.junit.jupiter.api.Assertions.assertThrows(
+                IllegalStateException.class, container::ensureRunning);
+        assertTrue(cli.sawCallContaining("pull", "--platform", "linux/arm64",
+                DoclingImageResolver.CPU_IMAGE),
+                "wrong-arch local image must be re-pulled with the host platform");
+        assertTrue(ex.getMessage().contains("no space left on device"),
+                "stderr tail must survive instead of 'Trying to pull ...': " + ex.getMessage());
+        assertFalse(ex.getMessage().contains("within "),
+                "non-timeout failure must not report a timeout: " + ex.getMessage());
+    }
+
     /** {@code reconcile} dispatches to its own background thread — poll briefly for the call to land. */
     private void awaitCallContaining(FakeOciCli cli, String token, long timeoutMs) throws InterruptedException {
         long deadline = System.currentTimeMillis() + timeoutMs;

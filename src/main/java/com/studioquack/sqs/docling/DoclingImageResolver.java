@@ -5,12 +5,10 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Component;
 
+import java.util.Locale;
+
 /**
- * Picks the Docling side-car image + accelerator posture for THIS host, so the daemon never
- * hard-codes one image for every platform ("cpu ise cpu, gpu ise gpu"): CPU (default) —
- * {@value #CPU_IMAGE}. Multi-arch manifest (linux/amd64 + linux/arm64), so Podman resolves the
- * right layer set for an Intel/AMD host, an Apple Silicon Podman machine, or a Windows ARM WSL VM
- * from the SAME ref — no per-arch branching is needed on our side.
+ * Picks the Docling side-car image, container platform, and accelerator posture for this host.
  */
 @Component
 public class DoclingImageResolver {
@@ -34,34 +32,87 @@ public class DoclingImageResolver {
         this.gpuImage = (gpuImage == null || gpuImage.isBlank()) ? DEFAULT_GPU_IMAGE : gpuImage.trim();
     }
 
-    /** Effective image/device/gpu-count triple plus the human-readable reason it was chosen. */
-    public record DoclingPlatform(String image, String device, int gpus, String reason) { }
+    /** Effective image/device/gpu-count/platform tuple plus the human-readable reason it was chosen. */
+    public record DoclingPlatform(String image, String device, int gpus, String platform, String reason) {
+        public DoclingPlatform(String image, String device, int gpus, String reason) {
+            this(image, device, gpus, defaultPlatform(), reason);
+        }
+    }
+
+    /** Normalizes JVM or runtime CPU arch spellings to OCI platform names. */
+    public static String normalizeArch(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "amd64";
+        }
+        String norm = raw.trim().toLowerCase(Locale.ROOT);
+        return switch (norm) {
+            case "x86_64", "amd64", "x64" -> "amd64";
+            case "aarch64", "arm64", "armv8", "armv8l" -> "arm64";
+            default -> norm;
+        };
+    }
+
+    /** Normalizes runtime OS and arch to {@code <os>/<arch>} (containers always run Linux). */
+    public static String normalizePlatform(String os, String arch) {
+        String normOs = (os == null || os.isBlank()) ? "linux" : os.trim().toLowerCase(Locale.ROOT);
+        if (!"linux".equals(normOs)) {
+            normOs = "linux";
+        }
+        return normOs + "/" + normalizeArch(arch);
+    }
+
+    /** Default container platform inferred from this JVM's architecture. */
+    public static String defaultPlatform() {
+        return normalizePlatform("linux", System.getProperty("os.arch", ""));
+    }
+
+    /** Only {@code linux/amd64} and {@code linux/arm64} publish CUDA Docling images. */
+    public static boolean supportsCudaPlatform(String platform) {
+        return "linux/amd64".equals(platform) || "linux/arm64".equals(platform);
+    }
 
     /**
-     * Resolves the platform. Blank {@code explicitImage} means "auto"; a blank {@code explicitDevice}
-     * follows the image choice (cuda with the GPU image, cpu otherwise); {@code explicitGpus < 0}
-     * means "auto" (1 with the GPU image, else 0).
+     * Resolves the platform using the JVM architecture as the fallback runtime architecture.
      */
     public DoclingPlatform resolve(String explicitImage, String explicitDevice, int explicitGpus) {
+        return resolve(explicitImage, explicitDevice, explicitGpus, "linux", System.getProperty("os.arch", ""));
+    }
+
+    /**
+     * Resolves the image, device, GPU count, and OCI platform. Blank {@code explicitImage} means
+     * auto; blank {@code explicitDevice} follows the image choice; {@code explicitGpus < 0} means
+     * auto (1 with the GPU image, else 0).
+     */
+    public DoclingPlatform resolve(String explicitImage, String explicitDevice, int explicitGpus,
+                                   String runtimeOs, String runtimeArch) {
+        String platform = normalizePlatform(runtimeOs, runtimeArch);
         if (explicitImage != null && !explicitImage.isBlank()) {
             String device = (explicitDevice == null || explicitDevice.isBlank())
                     ? "cpu" : explicitDevice.trim();
             int gpus = explicitGpus >= 0 ? explicitGpus : 0;
-            return new DoclingPlatform(explicitImage.trim(), device, gpus,
+            return new DoclingPlatform(explicitImage.trim(), device, gpus, platform,
                     "explicit sqs.docling.image override");
         }
         boolean gpu = gpuProbe != null && gpuProbe.gpuPassthroughAvailable();
-        if (gpu) {
+        if (gpu && supportsCudaPlatform(platform)) {
             String device = (explicitDevice == null || explicitDevice.isBlank())
                     ? "cuda" : explicitDevice.trim();
             int gpus = explicitGpus >= 0 ? explicitGpus : 1;
-            return new DoclingPlatform(gpuImage, device, gpus,
-                    "GPU passthrough detected (CDI) — CUDA variant " + gpuImage);
+            return new DoclingPlatform(gpuImage, device, gpus, platform,
+                    "GPU passthrough detected (CDI) — CUDA variant " + gpuImage + " for " + platform);
+        }
+        if (gpu) {
+            String device = (explicitDevice == null || explicitDevice.isBlank())
+                    ? "cpu" : explicitDevice.trim();
+            int gpus = Math.max(explicitGpus, 0);
+            return new DoclingPlatform(CPU_IMAGE, device, gpus, platform,
+                    "GPU passthrough detected but no CUDA image is published for " + platform
+                            + " — multi-arch CPU variant");
         }
         String device = (explicitDevice == null || explicitDevice.isBlank())
                 ? "cpu" : explicitDevice.trim();
         int gpus = Math.max(explicitGpus, 0);
-        return new DoclingPlatform(CPU_IMAGE, device, gpus,
-                "no GPU passthrough — multi-arch CPU variant (amd64/arm64 resolved by Podman)");
+        return new DoclingPlatform(CPU_IMAGE, device, gpus, platform,
+                "no GPU passthrough — multi-arch CPU variant for " + platform);
     }
 }

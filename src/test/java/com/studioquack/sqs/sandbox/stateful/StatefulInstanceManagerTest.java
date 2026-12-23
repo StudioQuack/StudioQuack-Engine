@@ -1249,4 +1249,21 @@ class StatefulInstanceManagerTest {
                 "rootful build must attach sqs-build: " + rootfulBuild);
         assertTrue(rootfulBuild.contains("--dns"), "rootful build must keep DNS pins: " + rootfulBuild);
     }
+
+    @Test
+    void checkPullHeadroom_refuses_critically_low_memory() throws Exception {
+        Path meminfo = Files.createTempFile("sq-meminfo-", ".txt");
+        try {
+            Files.writeString(meminfo, "MemTotal:       131072000 kB\nMemAvailable:    1048576 kB\n");
+            String cudaErr = StatefulInstanceManager.checkPullHeadroom(null, meminfo, true);
+            assertNotNull(cudaErr);
+            assertTrue(cudaErr.contains("insufficient free host memory"));
+
+            String cpuErr = StatefulInstanceManager.checkPullHeadroom(null, meminfo, false);
+            org.junit.jupiter.api.Assertions.assertNull(cpuErr,
+                    "1024 MiB meets the CPU floor while falling below the 2048 MiB CUDA floor");
+        } finally {
+            Files.deleteIfExists(meminfo);
+        }
+    }
 }
