@@ -158,6 +158,14 @@ public class OverlayReversePortRelay {
         String key = (networkKey == null || networkKey.isBlank())
                 ? peerDirectory.primaryKey() : networkKey;
         registry.claim(port, claimant);
+        String bindIp = overlayIps.get(key);
+        PublishedPort existing = published.get(port);
+        if (existing != null && existing.matches(targetHost, targetPort, claimant, key, bindIp)) {
+            LinuxOverlayFirewall.syncRelayPorts(published.keySet());
+            log.debug("reverse-relay: overlay:{} -> {}:{} already published for {} on network {}",
+                    port, targetHost, targetPort, claimant, key);
+            return;
+        }
         // Same-claimant re-publish (a stateful instance restarted on a new bridge IP): close the
         // stale listener before binding the new target, so the port never points at a dead container.
         PublishedPort stale = published.remove(port);
@@ -166,7 +174,7 @@ public class OverlayReversePortRelay {
         }
         try {
             PublishedPort p = new PublishedPort(port, targetHost, targetPort, claimant, key);
-            p.bind(overlayIps.get(key));
+            p.bind(bindIp);
             published.put(port, p);
             LinuxOverlayFirewall.syncRelayPorts(published.keySet());
             log.info("reverse-relay: published overlay:{} -> {}:{} for {} on network {}",
@@ -297,17 +305,29 @@ public class OverlayReversePortRelay {
         private final int port;
         private final String targetHost;
         private final int targetPort;
+        private final String claimant;
         private final String networkKey;
         private final List<Socket> live = new CopyOnWriteArrayList<>();
         private volatile ServerSocket listener;
+        private volatile String boundIp;
+        private volatile Thread acceptThread;
 
         PublishedPort(int port, String targetHost, int targetPort, String claimant, String networkKey) {
             this.port = port;
             this.targetHost = targetHost;
             this.targetPort = targetPort;
+            this.claimant = claimant;
             this.networkKey = networkKey;
-            // claimant is tracked by the registry (it owns conflict reporting); the port
-            // itself only needs the dial target.
+        }
+
+        boolean matches(String targetHost, int targetPort, String claimant, String networkKey, String bindIp) {
+            ServerSocket server = this.listener;
+            return server != null && !server.isClosed()
+                    && this.targetPort == targetPort
+                    && java.util.Objects.equals(this.targetHost, targetHost)
+                    && java.util.Objects.equals(this.claimant, claimant)
+                    && java.util.Objects.equals(this.networkKey, networkKey)
+                    && java.util.Objects.equals(this.boundIp, bindIp);
         }
 
         void bind(String bindIp) throws IOException {
@@ -320,9 +340,11 @@ public class OverlayReversePortRelay {
             ServerSocket server = new ServerSocket();
             server.setReuseAddress(true);
             server.bind(new InetSocketAddress(InetAddress.getByName(bindIp), port), 50);
+            this.boundIp = bindIp;
             this.listener = server;
             Thread t = new Thread(this::acceptLoop, "sq-reverse-accept-" + port);
             t.setDaemon(true);
+            this.acceptThread = t;
             t.start();
         }
 
@@ -394,12 +416,23 @@ public class OverlayReversePortRelay {
 
         void closeListener() {
             ServerSocket server = listener;
+            Thread t = acceptThread;
             listener = null;
+            boundIp = null;
+            acceptThread = null;
             if (server != null) {
                 try {
                     server.close();
                 } catch (IOException ignored) {
                     // closing anyway
+                }
+            }
+            // Wait for the accept thread to exit so the OS releases the bound port before rebind.
+            if (t != null && t != Thread.currentThread()) {
+                try {
+                    t.join(2_000L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                 }
             }
         }
