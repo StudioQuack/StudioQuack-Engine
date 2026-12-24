@@ -380,9 +380,29 @@ public class DefaultTransformPipeline implements TransformPipeline {
             if (StringUtils.isEmpty(key)) {
                 continue;
             }
+            // Do not let an empty parallel branch overwrite a populated value on the same port.
+            if (out.containsKey(key) && isEmptyPortValue(in.getValue()) && !isEmptyPortValue(out.get(key))) {
+                continue;
+            }
             out.put(key, in.getValue());
         }
         return out;
+    }
+
+    private static boolean isEmptyPortValue(Object value) {
+        if (value == null) {
+            return true;
+        }
+        if (value instanceof CharSequence cs) {
+            return cs.toString().isBlank();
+        }
+        if (value instanceof java.util.Collection<?> c) {
+            return c.isEmpty();
+        }
+        if (value instanceof Map<?, ?> m) {
+            return m.isEmpty();
+        }
+        return false;
     }
 
     /**

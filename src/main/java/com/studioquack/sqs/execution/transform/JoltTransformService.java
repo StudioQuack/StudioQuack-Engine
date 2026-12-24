@@ -427,6 +427,10 @@ public class JoltTransformService {
         Map<String, Object> cur = m;
         for (int i = 0; i < segs.length; i++) {
             if (i == segs.length - 1) {
+                // Do not let an empty sibling mapping erase a populated target value.
+                if (cur.containsKey(segs[i]) && isEmptyShiftValue(value) && !isEmptyShiftValue(cur.get(segs[i]))) {
+                    return;
+                }
                 cur.put(segs[i], value);
                 return;
             }
@@ -439,6 +443,22 @@ public class JoltTransformService {
                 cur = (Map<String, Object>) next;
             }
         }
+    }
+
+    private static boolean isEmptyShiftValue(Object value) {
+        if (value == null) {
+            return true;
+        }
+        if (value instanceof CharSequence cs) {
+            return cs.toString().isBlank();
+        }
+        if (value instanceof java.util.Collection<?> c) {
+            return c.isEmpty();
+        }
+        if (value instanceof Map<?, ?> m) {
+            return m.isEmpty();
+        }
+        return false;
     }
 
     @SuppressWarnings("unchecked")

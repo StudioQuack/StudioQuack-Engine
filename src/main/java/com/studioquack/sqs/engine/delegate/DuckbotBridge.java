@@ -308,7 +308,8 @@ public class DuckbotBridge {
                 Map<String, Object> sourcePayload = new HashMap<>();
                 boolean anyMessageAttribute = false;
                 for (EdgeTransformDto edge : rows) {
-                    String sourceAttribute = StringUtils.defaultIfBlank(edge.getSourcePath(), portValue);
+                    // Publish under the root attribute so dotted leaf rows do not carry prompt text.
+                    String sourceAttribute = rootSourceAttribute(edge.getSourcePath(), portValue);
                     sourcePayload.put(sourceAttribute, sourceValueFor(sourceAttribute, edge.getTargetPath(),
                             portValue, input, attachmentFiles, voiceFiles));
                     anyMessageAttribute |= isMessagePort(sourceAttribute);
@@ -544,6 +545,12 @@ public class DuckbotBridge {
      * {@code msg}, {@code output}, …) still delivers them without a dedicated port wired. Does not
      * consult consumer ports ({@code prompt}/{@code role}).
      */
+    private static String rootSourceAttribute(String sourcePath, String fallbackPortValue) {
+        String attr = StringUtils.defaultIfBlank(sourcePath, fallbackPortValue);
+        int dot = attr.indexOf('.');
+        return dot < 0 ? attr : attr.substring(0, dot);
+    }
+
     private static boolean isMessagePort(String portShortCode) {
         return !"files".equalsIgnoreCase(portShortCode) && !"voices".equalsIgnoreCase(portShortCode);
     }

@@ -12,6 +12,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.List;
@@ -316,7 +317,9 @@ public class OverlayReversePortRelay {
                         + " is down — no engine address to publish on");
             }
             assertOverlayBindAddress(bindIp);
-            ServerSocket server = new ServerSocket(port, 50, InetAddress.getByName(bindIp));
+            ServerSocket server = new ServerSocket();
+            server.setReuseAddress(true);
+            server.bind(new InetSocketAddress(InetAddress.getByName(bindIp), port), 50);
             this.listener = server;
             Thread t = new Thread(this::acceptLoop, "sq-reverse-accept-" + port);
             t.setDaemon(true);
